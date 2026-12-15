@@ -17,15 +17,14 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use augur_core::{
     analysis::{AnalysisOutput, AnalysisSeverity, AnalysisWarning, Overlay},
-    camera::{DeviceInfo, EventCamera},
+    camera::{CameraCapabilities, CameraDriverRegistry, DeviceInfo},
     config::{CameraConfig, GlobalSettingsConfig},
     decoded_replay::DecodedEventData,
     io::{replay_pipeline_config, EventFormatRegistry, OpenedReplaySession, ReplaySourceHandle},
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::{
-        sensor_telemetry_path, spawn_pipeline, CdEvent, Evt3CorePreviewDecoder, LiveEventSource,
-        PipelineController, PipelineOptions, PipelineStatsSnapshot, PreviewFrame,
-        SensorTelemetryOptions,
+        sensor_telemetry_path, CdEvent, LiveEventSource, PipelineController, PipelineOptions,
+        PipelineStatsSnapshot, PreviewFrame, SensorTelemetryOptions,
     },
     replay::{ReplayControls, ReplayFileInfo},
     PACKED_EVENT_RECORD_BYTES,
@@ -42,7 +41,6 @@ use augur_plugin_api::{
     TableDatasetV1, CTX_GLOBAL_SETTINGS, CTX_INVESTIGATION_ACTION_REQUESTS,
     HOST_ACTION_CLUSTER_ROWS_PARAM,
 };
-use augur_prophesee::evk4::Evk4Camera;
 use augur_runtime::{
     json_value_to_toml, open_directory, AnalysisPassContext, EventHistoryMaterializationCache,
     LiveAnalysisJob, LiveAnalysisReceiver, LiveAnalysisWorker, LiveHostDatasetSnapshot,
@@ -999,6 +997,12 @@ fn camera_configuration_snapshot(config: &CameraConfig) -> CameraConfigurationSn
     }
 }
 
+fn default_camera_registry() -> CameraDriverRegistry {
+    let mut registry = CameraDriverRegistry::new();
+    registry.register(Box::new(augur_prophesee::PropheseeDriver));
+    registry
+}
+
 fn resolved_camera_configuration(mut config: CameraConfig) -> Result<CameraConfig, String> {
     config.global = config.global.normalized();
     let width = config.global.sensor_width;
@@ -1044,6 +1048,7 @@ fn camera_config_from_snapshot(
             fo: snapshot.biases.fo,
             hpf: snapshot.biases.hpf,
             refr: snapshot.biases.refr,
+            ..Default::default()
         },
         roi: augur_core::config::RoiConfig {
             x: snapshot.roi.x,
@@ -1504,6 +1509,9 @@ pub struct CameraApp {
     mask_y: u16,
     mask_file: String,
     last_error: Option<String>,
+    camera_registry: CameraDriverRegistry,
+    camera_capabilities: CameraCapabilities,
+    active_driver_id: Option<String>,
     camera_info: Option<DeviceInfo>,
     camera_status: String,
     popup_shared: Arc<Mutex<PopupSharedData>>,
@@ -1615,7 +1623,6 @@ impl CameraApp {
             .and_then(|s| s.get_string(DOCK_OPEN_STORAGE_KEY))
             .map(|s| s != "false")
             .unwrap_or(true);
-        let record_sensor_telemetry = GlobalSettingsConfig::default().record_sensor_telemetry;
         // Restore the dock tab set so views the user closed stay closed across
         // restarts. Ids whose provider is absent simply do not render.
         let dock_tabs: Vec<String> = cc
@@ -1639,7 +1646,11 @@ impl CameraApp {
             .unwrap_or(false);
 
         let plugin_scan_error = plugin_manager.scan_and_load().err();
-        let global_defaults = GlobalSettingsConfig::default();
+        let camera_registry = default_camera_registry();
+        let camera_capabilities = camera_registry.default_capabilities();
+        let default_config = CameraConfig::for_capabilities(&camera_capabilities);
+        let global_defaults = default_config.global.clone();
+        let record_sensor_telemetry = global_defaults.record_sensor_telemetry;
         let (live_analysis_worker, live_analysis_rx) = LiveAnalysisWorker::spawn(
             plugin_manager.plugins_dir().to_path_buf(),
             mib_to_bytes(global_defaults.event_store_budget_mib),
@@ -1659,7 +1670,7 @@ impl CameraApp {
         );
 
         let mut app = Self {
-            config: CameraConfig::default(),
+            config: default_config,
             output_path: format!("./output_{}.raw", format_timestamp_now()),
             always_timestamp: false,
             replay_path: None,
@@ -1742,6 +1753,9 @@ impl CameraApp {
             mask_y: 0,
             mask_file: String::new(),
             last_error: plugin_scan_error,
+            camera_registry,
+            camera_capabilities,
+            active_driver_id: None,
             camera_info: None,
             camera_status: "Camera not probed yet.".into(),
             popup_shared: Arc::new(Mutex::new(PopupSharedData::default())),
@@ -7302,10 +7316,42 @@ impl CameraApp {
         });
     }
 
+    fn apply_discovered_capabilities(
+        &mut self,
+        capabilities: CameraCapabilities,
+        sync_when_idle: bool,
+    ) {
+        let previous_width = self.sensor_width;
+        let previous_height = self.sensor_height;
+        self.camera_capabilities = capabilities;
+        if sync_when_idle && self.mode == AppMode::Idle {
+            let next_width = self.camera_capabilities.geometry.width.max(1);
+            let next_height = self.camera_capabilities.geometry.height.max(1);
+            let roi_was_full = self.config.roi.x == 0
+                && self.config.roi.y == 0
+                && self.config.roi.width == previous_width
+                && self.config.roi.height == previous_height;
+            self.sensor_width = next_width;
+            self.sensor_height = next_height;
+            if roi_was_full {
+                self.config.roi =
+                    augur_core::config::RoiConfig::full_frame_for(next_width, next_height);
+            }
+            if !self.pixel_scale_calibrated {
+                if let Some(pitch_nm) = self.camera_capabilities.default_pixel_pitch_nm {
+                    self.nm_per_pixel = pitch_nm;
+                }
+            }
+            self.sync_config_global_from_runtime();
+        }
+    }
+
     fn probe_camera(&mut self) {
-        match Evk4Camera::open_imx636() {
-            Ok(camera) => {
-                let info = camera.device_info();
+        match self.camera_registry.open_first() {
+            Ok(opened) => {
+                let info = opened.device_info().clone();
+                let capabilities = opened.capabilities().clone();
+                let driver_id = opened.descriptor.driver_id;
                 self.camera_status = format!(
                     "Ready: {} {}",
                     info.model,
@@ -7317,11 +7363,14 @@ impl CameraApp {
                 .trim()
                 .to_string();
                 self.camera_info = Some(info);
+                self.active_driver_id = Some(driver_id);
+                self.apply_discovered_capabilities(capabilities, true);
                 self.last_error = None;
             }
             Err(e) => {
                 self.camera_status = format!("Probe failed: {e}");
                 self.camera_info = None;
+                self.active_driver_id = None;
                 let msg = format!("camera probe failed: {e}");
                 self.last_error = Some(msg.clone());
                 self.toast_queue.push(msg, crate::toast::ToastTone::Error);
@@ -7942,13 +7991,24 @@ impl CameraApp {
             opts
         };
 
-        let camera = Evk4Camera::open_imx636().map_err(|e| {
+        let opened = self.camera_registry.open_first().map_err(|e| {
             let message = format!("open camera failed: {e}");
             crate::diagnostics::error(&message);
             message
         })?;
-        let camera_info = camera.device_info();
+        let camera_info = opened.device_info().clone();
+        let capabilities = opened.capabilities().clone();
+        let driver_id = opened.descriptor.driver_id.clone();
+        if let Err(e) = capabilities.validate_config_with_geometry(
+            &self.config,
+            self.sensor_width,
+            self.sensor_height,
+        ) {
+            return Err(format!("settings invalid for {}: {e}", camera_info.model));
+        }
         self.camera_info = Some(camera_info.clone());
+        self.camera_capabilities = capabilities;
+        self.active_driver_id = Some(driver_id);
         let mut options = options;
         options.plugin_event_history = self.plugins_need_retained_event_history();
         if !preview_only {
@@ -7958,13 +8018,9 @@ impl CameraApp {
             options.metadata = Some(metadata);
         }
 
-        let controller = spawn_pipeline(
-            camera,
-            Evt3CorePreviewDecoder::default(),
-            self.config.clone(),
-            options,
-        )
-        .map_err(|e| format!("pipeline start failed: {e}"))?;
+        let controller = opened
+            .spawn_pipeline(self.config.clone(), options)
+            .map_err(|e| format!("pipeline start failed: {e}"))?;
         sync_acq_time_atomic(&controller.acq_time_us, self.acq_time_ms);
         Ok(controller)
     }
@@ -8718,7 +8774,11 @@ impl CameraApp {
 
         let mut configuration_generation = None;
         if self.config_dirty {
-            if let Err(e) = self.config.validate(self.sensor_width, self.sensor_height) {
+            if let Err(e) = self.camera_capabilities.validate_config_with_geometry(
+                &self.config,
+                self.sensor_width,
+                self.sensor_height,
+            ) {
                 let msg = format!("settings invalid: {e}");
                 self.last_error = Some(msg.clone());
                 self.toast_queue
@@ -9388,8 +9448,6 @@ impl CameraApp {
     }
 
     fn copy_detected_hotpixels_to_mask(&mut self) {
-        use crate::settings::IMX636_DEM_SLOTS;
-
         if self.settings_are_locked() {
             self.toast_queue.push(
                 "Camera settings are locked by the active configuration session",
@@ -9408,6 +9466,7 @@ impl CameraApp {
             return;
         }
 
+        let max_slots = self.camera_capabilities.pixel_mask.max_slots;
         let mut added = 0;
         let mut duplicates = 0;
         let mut capacity_skipped = 0;
@@ -9417,7 +9476,7 @@ impl CameraApp {
                 duplicates += 1;
                 continue;
             }
-            if self.config.pixel_mask.masked_pixels.len() >= IMX636_DEM_SLOTS {
+            if max_slots.is_some_and(|limit| self.config.pixel_mask.masked_pixels.len() >= limit) {
                 capacity_skipped += 1;
                 continue;
             }
@@ -9429,9 +9488,13 @@ impl CameraApp {
             self.config_dirty = self.controller.is_some();
         }
 
-        let msg = format!(
-            "Mask copy: added {added}, duplicates {duplicates}, skipped by DEM limit {capacity_skipped}."
-        );
+        let msg = if capacity_skipped > 0 {
+            format!(
+                "Mask copy: added {added}, duplicates {duplicates}, skipped by mask slot limit {capacity_skipped}."
+            )
+        } else {
+            format!("Mask copy: added {added}, duplicates {duplicates}.")
+        };
         self.analysis_notice = Some(msg.clone());
         self.toast_queue.push(msg, crate::toast::ToastTone::Success);
     }
@@ -9671,9 +9734,15 @@ impl eframe::App for CameraApp {
                         {
                             self.sync_config_global_from_runtime();
                             let name = self.profile_name.trim().to_owned();
-                            match ProfileStore::in_app_config_dir()
-                                .and_then(|store| store.save(&name, &self.config, true))
-                            {
+                            match ProfileStore::in_app_config_dir().and_then(|store| {
+                                store.save_with_device(
+                                    &name,
+                                    &self.config,
+                                    self.active_driver_id.as_deref(),
+                                    self.camera_info.as_ref().map(|info| info.model.as_str()),
+                                    true,
+                                )
+                            }) {
                                 Ok(loaded) => self.toast_queue.push(
                                     format!(
                                         "Profile '{}' saved as revision {}",
@@ -9696,22 +9765,50 @@ impl eframe::App for CameraApp {
                             Ok(entries) => {
                                 for entry in entries {
                                     ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(
-                                                mode != AppMode::Recording
-                                                    && mode != AppMode::Replaying
-                                                    && !settings_locked,
-                                                egui::Button::new(format!(
-                                                    "{} (r{})",
-                                                    entry.name, entry.revision
-                                                )),
-                                            )
-                                            .clicked()
-                                        {
+                                        let mut button = ui.add_enabled(
+                                            mode != AppMode::Recording
+                                                && mode != AppMode::Replaying
+                                                && !settings_locked,
+                                            egui::Button::new(format!(
+                                                "{} (r{})",
+                                                entry.name, entry.revision
+                                            )),
+                                        );
+                                        let provenance_parts: Vec<String> = [
+                                            entry
+                                                .driver_id
+                                                .as_deref()
+                                                .map(|d| format!("Driver: {d}")),
+                                            entry
+                                                .sensor_model
+                                                .as_deref()
+                                                .map(|s| format!("Sensor: {s}")),
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect();
+                                        if !provenance_parts.is_empty() {
+                                            button =
+                                                button.on_hover_text(provenance_parts.join(" · "));
+                                        }
+                                        if button.clicked() {
                                             match ProfileStore::in_app_config_dir()
                                                 .and_then(|store| store.load(&entry.name))
                                             {
                                                 Ok(loaded) => {
+                                                    let driver_mismatch_note = match (
+                                                        loaded.profile.driver_id.as_deref(),
+                                                        self.active_driver_id.as_deref(),
+                                                    ) {
+                                                        (Some(saved_driver), Some(active_driver))
+                                                            if saved_driver != active_driver =>
+                                                        {
+                                                            Some(format!(
+                                                                "saved for driver '{saved_driver}', active '{active_driver}'"
+                                                            ))
+                                                        }
+                                                        _ => None,
+                                                    };
                                                     self.config = loaded.profile.camera;
                                                     let global = self.config.global.clone();
                                                     self.apply_global_config(&global);
@@ -9726,17 +9823,20 @@ impl eframe::App for CameraApp {
                                                     self.config_dirty = running;
                                                     self.acq_dirty = running;
                                                     self.profile_name = entry.name.clone();
+                                                    let mut msg = format!(
+                                                        "Profile '{}' loaded",
+                                                        entry.name
+                                                    );
+                                                    if let Some(note) = &driver_mismatch_note {
+                                                        msg.push_str(&format!(" ({note})"));
+                                                    }
+                                                    if running {
+                                                        msg.push_str(" — click Apply Settings");
+                                                    }
                                                     self.toast_queue.push(
-                                                        format!(
-                                                            "Profile '{}' loaded{}",
-                                                            entry.name,
-                                                            if running {
-                                                                " — click Apply Settings"
-                                                            } else {
-                                                                ""
-                                                            }
-                                                        ),
-                                                        if running {
+                                                        msg,
+                                                        if running || driver_mismatch_note.is_some()
+                                                        {
                                                             crate::toast::ToastTone::Warn
                                                         } else {
                                                             crate::toast::ToastTone::Success
@@ -9938,8 +10038,8 @@ impl eframe::App for CameraApp {
 
                 // ── Settings ────────────────────────────────────────────────
                 ui.menu_button("Settings", |ui| {
-                    const PIXEL_SCALE_TOOLTIP: &str = "Physical size of one sensor pixel in nanometers. Default is the IMX636 sensor pitch: 4860 nm (4.86 µm). Shared with plugins for coordinate conversion and used by the ruler/scale bar. Set this to the calibrated physical scale of your optical setup when measuring real-world distances.";
-                    const SENSOR_DIMENSIONS_TOOLTIP: &str = "Sensor pixel dimensions. Must match the connected camera. Defaults to IMX636 (1280x720). Used for ROI validation and plugin coordinate systems. Only editable when idle.";
+                    const PIXEL_SCALE_TOOLTIP: &str = "Physical size of one sensor pixel in nanometers. Defaults to the connected camera's reported pixel pitch when known. Shared with plugins for coordinate conversion and used by the ruler/scale bar. Set this to the calibrated physical scale of your optical setup when measuring real-world distances.";
+                    const SENSOR_DIMENSIONS_TOOLTIP: &str = "Sensor pixel dimensions. Must match the connected camera or replay source. Seeded from the active camera driver's reported geometry. Used for ROI validation and plugin coordinate systems. Only editable when idle.";
                     const ACQ_TIME_TOOLTIP: &str = "Duration of each preview frame's accumulation window. Lower values give finer temporal resolution but fewer events per frame. Higher values integrate more events for a brighter preview but reduce temporal detail.";
                     const EVENT_HISTORY_TOOLTIP: &str = "Maximum memory for retained decoded event history. Plugins can access past frames from this buffer. Increase for longer analysis windows; decrease to save RAM.";
                     const PREVIEW_UPDATE_TOOLTIP: &str = "Maximum redraw interval for the 2D preview. Lower values give a smoother display but higher CPU/GPU load. Does not affect recording or replay timing. Default 33 ms is about 30 fps.";
@@ -10739,6 +10839,7 @@ impl eframe::App for CameraApp {
                             let changed = draw_settings(
                                 ui,
                                 &mut self.config,
+                                &self.camera_capabilities,
                                 &mut self.mask_x,
                                 &mut self.mask_y,
                                 &mut self.mask_file,

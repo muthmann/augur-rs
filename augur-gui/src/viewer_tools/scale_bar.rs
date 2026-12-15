@@ -104,7 +104,7 @@ pub struct PixelScale {
 impl Default for PixelScale {
     fn default() -> Self {
         Self {
-            nm_per_pixel: 4_860.0,
+            nm_per_pixel: augur_core::config::GlobalSettingsConfig::DEFAULT_NM_PER_PIXEL,
             calibrated: false,
         }
     }

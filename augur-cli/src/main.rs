@@ -10,12 +10,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use augur_core::{
-    camera::EventCamera,
+    camera::{CameraDriverRegistry, OpenedCamera},
     config::{CameraConfig, RoiConfig},
     metadata::{RecordingAnnotations, RecordingMetadata},
-    pipeline::{spawn_pipeline, Evt3CorePreviewDecoder, PipelineOptions},
+    pipeline::PipelineOptions,
 };
-use augur_prophesee::evk4::Evk4Camera;
 use augur_runtime::{run_offline_analysis, OfflineAnalysisConfig, OfflineAnalysisOptions};
 use clap::{Parser, Subcommand};
 
@@ -23,7 +22,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "augur",
     version,
-    about = "AugurRS — Prophesee EVK4/IMX636 event camera CLI"
+    about = "AugurRS — event-based vision camera and analysis CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,14 +31,24 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// List registered camera drivers and detected devices.
+    Devices,
     Status {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        driver: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
     },
     Record {
         output: PathBuf,
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        driver: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
         #[arg(long)]
         duration_s: Option<u64>,
         #[arg(long)]
@@ -112,10 +121,17 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.cmd {
-        Command::Status { config } => status(config),
+        Command::Devices => devices(),
+        Command::Status {
+            config,
+            driver,
+            device,
+        } => status(config, driver, device),
         Command::Record {
             output,
             config,
+            driver,
+            device,
             duration_s,
             experiment_id,
             operator,
@@ -123,6 +139,8 @@ fn main() -> Result<()> {
         } => record(
             output,
             config,
+            driver,
+            device,
             duration_s,
             RecordingAnnotations {
                 experiment_id,
@@ -216,17 +234,105 @@ fn update(check_only: bool, assume_yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn status(config_path: Option<PathBuf>) -> Result<()> {
+fn default_camera_registry() -> CameraDriverRegistry {
+    let mut registry = CameraDriverRegistry::new();
+    registry.register(Box::new(augur_prophesee::PropheseeDriver));
+    registry
+}
+
+fn open_camera(
+    registry: &CameraDriverRegistry,
+    driver: Option<&str>,
+    device: Option<&str>,
+) -> Result<OpenedCamera> {
+    match (driver, device) {
+        (Some(driver_id), _) => registry
+            .open(driver_id, device)
+            .with_context(|| format!("failed opening camera on driver '{driver_id}'")),
+        (None, Some(device_id)) => {
+            if let Some(desc) = registry
+                .enumerate()
+                .into_iter()
+                .find(|d| d.device_id == device_id)
+            {
+                return registry
+                    .open(&desc.driver_id, Some(device_id))
+                    .with_context(|| {
+                        format!(
+                            "failed opening camera '{device_id}' on driver '{}'",
+                            desc.driver_id
+                        )
+                    });
+            }
+            let mut errors = Vec::new();
+            for drv in registry.drivers() {
+                match drv.open(Some(device_id)) {
+                    Ok(opened) => return Ok(opened),
+                    Err(err) => errors.push(format!("{}: {err}", drv.driver_id())),
+                }
+            }
+            anyhow::bail!(
+                "no registered camera driver matched device '{device_id}' ({})",
+                errors.join("; ")
+            )
+        }
+        (None, None) => registry.open_first().context("failed opening camera"),
+    }
+}
+
+fn devices() -> Result<()> {
+    let registry = default_camera_registry();
+    println!("registered drivers:");
+    for driver in registry.drivers() {
+        let caps = driver.default_capabilities();
+        println!(
+            "  {} — {} ({}x{})",
+            driver.driver_id(),
+            driver.display_name(),
+            caps.geometry.width,
+            caps.geometry.height
+        );
+    }
+
+    let (descriptors, errors) = registry.enumerate_with_errors();
+    println!("detected devices ({}):", descriptors.len());
+    for desc in descriptors {
+        println!(
+            "  [{}] id={} vendor={} model={} geometry={}x{} serial={}",
+            desc.driver_id,
+            desc.device_id,
+            desc.info.vendor,
+            desc.info.model,
+            desc.capabilities.geometry.width,
+            desc.capabilities.geometry.height,
+            desc.info.serial.as_deref().unwrap_or("<none>"),
+        );
+    }
+    for (driver_id, err) in errors {
+        println!("  enumeration warning [{driver_id}]: {err}");
+    }
+    Ok(())
+}
+
+fn status(
+    config_path: Option<PathBuf>,
+    driver: Option<String>,
+    device: Option<String>,
+) -> Result<()> {
     let cfg = load_config(config_path.as_deref())?;
-    let mut camera = Evk4Camera::open_imx636().context("failed opening EVK4")?;
-    let info = camera.device_info();
+    let registry = default_camera_registry();
+    let mut camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
+    let info = camera.device_info().clone();
+    let caps = camera.capabilities().clone();
 
     println!(
-        "[{} / {}]",
+        "[{} / {}] (driver: {})",
         info.model,
-        info.compatible.as_deref().unwrap_or_default()
+        info.compatible.as_deref().unwrap_or_default(),
+        camera.descriptor.driver_id
     );
     println!("vendor: {}", info.vendor);
+    println!("geometry: {}x{}", caps.geometry.width, caps.geometry.height);
     if let Some(serial) = info.serial {
         println!("serial: {serial}");
     }
@@ -237,7 +343,7 @@ fn status(config_path: Option<PathBuf>) -> Result<()> {
         "ROI: x={} y={} w={} h={}",
         cfg.roi.x, cfg.roi.y, cfg.roi.width, cfg.roi.height
     );
-    println!("DEM masked pixels: {}", cfg.pixel_mask.masked_pixels.len());
+    println!("masked pixels: {}", cfg.pixel_mask.masked_pixels.len());
     println!(
         "filters: STC={} trail={}",
         cfg.digital_filter.stc_enabled, cfg.digital_filter.trail_enabled
@@ -252,7 +358,7 @@ fn status(config_path: Option<PathBuf>) -> Result<()> {
 /// sensor. `status` deliberately does not apply the config file, so the bias
 /// codes below are whatever the device currently holds — after a fresh open
 /// that is the factory trim.
-fn print_sensor_readback(camera: &mut impl EventCamera) {
+fn print_sensor_readback(camera: &mut OpenedCamera) {
     let monitoring = match camera.read_monitoring() {
         Ok(monitoring) => monitoring,
         Err(err) => {
@@ -294,24 +400,39 @@ fn print_sensor_readback(camera: &mut impl EventCamera) {
 fn record(
     output: PathBuf,
     config_path: Option<PathBuf>,
+    driver: Option<String>,
+    device: Option<String>,
     duration_s: Option<u64>,
     annotations: RecordingAnnotations,
 ) -> Result<()> {
-    let cfg = load_config(config_path.as_deref())?;
+    let registry = default_camera_registry();
+    let camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
+    let cfg = match config_path.as_deref() {
+        Some(path) if path.exists() => {
+            CameraConfig::load_from_path(path).context("failed reading config TOML")?
+        }
+        _ => CameraConfig::for_capabilities(camera.capabilities()),
+    };
+    camera
+        .capabilities()
+        .validate_config(&cfg)
+        .context("camera configuration failed capability validation")?;
 
-    let camera = Evk4Camera::open_imx636().context("failed opening EVK4")?;
-    let info = camera.device_info();
+    let info = camera.device_info().clone();
+    let geometry = camera.capabilities().geometry;
     println!(
-        "[{} / {}]",
+        "[{} / {}] (driver: {})",
         info.model,
-        info.compatible.as_deref().unwrap_or_default()
+        info.compatible.as_deref().unwrap_or_default(),
+        camera.descriptor.driver_id
     );
     println!("Recording -> {}", output.display());
 
-    let mut options = PipelineOptions::new(&output);
+    let mut options = PipelineOptions::for_recording(&output, geometry);
     options.metadata =
         Some(RecordingMetadata::from_context(&info, &cfg).with_annotations(annotations));
-    let controller = spawn_pipeline(camera, Evt3CorePreviewDecoder::default(), cfg, options)
+    let controller = camera
+        .spawn_pipeline(cfg, options)
         .context("failed starting streaming pipeline")?;
 
     let running = Arc::new(AtomicBool::new(true));
@@ -463,16 +584,18 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
             println!("{encoded}");
         }
         ConfigCommand::SetBias { key, value, config } => {
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                anyhow::bail!(
+                    "invalid bias key '{key}': expected non-empty ASCII alphanumeric, '_' or '-'"
+                );
+            }
             let path = config.unwrap_or_else(default_config_path);
             let mut cfg = load_config(Some(&path))?;
-            match key.as_str() {
-                "diff_on" => cfg.biases.diff_on = value,
-                "diff_off" => cfg.biases.diff_off = value,
-                "fo" => cfg.biases.fo = value,
-                "hpf" => cfg.biases.hpf = value,
-                "refr" => cfg.biases.refr = value,
-                other => anyhow::bail!("unknown bias key '{other}'"),
-            }
+            cfg.biases.set(&key, value);
             cfg.save_to_path(&path)?;
             println!("updated {} in {}", key, path.display());
         }
@@ -491,7 +614,7 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
                 width,
                 height,
             };
-            cfg.validate(1280, 720)?;
+            cfg.validate(cfg.global.sensor_width, cfg.global.sensor_height)?;
             cfg.save_to_path(&path)?;
             println!("updated ROI in {}", path.display());
         }
@@ -499,7 +622,7 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
             let path = config.unwrap_or_else(default_config_path);
             let mut cfg = load_config(Some(&path))?;
             cfg.pixel_mask.masked_pixels.push((x, y));
-            cfg.validate(1280, 720)?;
+            cfg.validate(cfg.global.sensor_width, cfg.global.sensor_height)?;
             cfg.save_to_path(&path)?;
             println!("added masked pixel ({x},{y}) in {}", path.display());
         }
