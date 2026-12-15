@@ -13,7 +13,6 @@ A Rust workspace for controlling Prophesee EVK4 / IMX636 event cameras on macOS.
 | `augur-cli` | `status`, `record`, `config` commands |
 | `augur-gui` | Live preview, runtime controls, built-in hotpixel detection, and the dynamic plugin host |
 | `augur-plugin-api` | Runtime plugin ABI, safe host/plugin traits, settings schema, context bus, and host-view contract |
-| `augur-plugin-types` | Optional companion payload crates shared by runtime plugins |
 
 ## Hardware Interface
 

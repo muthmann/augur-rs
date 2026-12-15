@@ -590,7 +590,6 @@ evicts old windows.
 | `augur-gui/src/inspection_3d.rs` | WGPU 3D renderer and interaction |
 | `augur-gui/src/host_views.rs` | host dataset/view resolution, decoding, and rendering |
 | `augur-runtime/src/lib.rs` | runtime plugin bridge, retained-history projection, and live worker |
-| `augur-gui/src/plugin_loader.rs` | compatibility re-export of runtime plugin types |
 | `augur-plugin-api/src/event_store.rs` | public retained-event helper / compatibility implementation for plugin-side tests |
 | `augur-plugin-api/src/helpers.rs` | safe plugin-side wrappers (`PluginFrame`, `EventStoreHandle`, `HostContext`) |
 | `augur-plugin-api/src/context.rs` | host-view registry and dataset/view/action schema |

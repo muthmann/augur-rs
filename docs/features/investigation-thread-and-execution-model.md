@@ -402,7 +402,6 @@ preview compute pipeline.
 | `augur-gui/src/preview_renderer.rs` | WGPU compute + render pipelines for the 2D preview, encoded on the GUI thread |
 | `augur-gui/src/inspection_3d.rs` | WGPU 3D renderer, encoded on the GUI thread, output exposed as a native texture |
 | `augur-runtime/src/lib.rs` | `libloading` plugin host, retained history, FFI bridges, and live analysis worker |
-| `augur-gui/src/plugin_loader.rs` | compatibility re-export of `augur-runtime` plugin loader types |
 | `augur-gui/src/external_tools/imagej.rs` | TCP bridge worker thread + GUI-side `try_send` channel |
 
 ## Verification
@@ -416,7 +415,7 @@ preview compute pipeline.
   `pipeline.rs:33–38`.
 - Mutex / atomic ownership audited in `pipeline.rs`, `replay.rs`,
   `decoded_replay.rs`, `external_tools/imagej.rs`, and `preview.rs`.
-- Plugin call site confirmed at `app.rs:4851` and `plugin_loader.rs:602`.
+- Plugin dispatch routes through `augur-runtime` and `augur-gui/src/app.rs`.
 - Cross-check against `Cargo.toml`s confirms no `tokio` / `rayon` / `async-*`
   runtimes are linked, so the model above is exhaustive for steady-state
   threading.

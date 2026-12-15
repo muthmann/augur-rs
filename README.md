@@ -172,7 +172,7 @@ The CLI and GUI share the same config types. A TOML file saved from the GUI work
 
 ## Architecture
 
-Seven crates with explicit, enforced boundaries:
+Six crates with explicit, enforced boundaries:
 
 ```
 augur-cli ─────────────┐
@@ -180,7 +180,7 @@ augur-cli ─────────────┐
 augur-gui ─────────────┼──► augur-prophesee      (EVK4/IMX636 driver)
                         ├──► augur-runtime       (plugin host, live worker, offline analysis)
                         ├──► augur-plugin-api     (plugin FFI contract)
-runtime plugins ───────┼──► augur-plugin-types    (shared domain types)
+runtime plugins ───────┼──► augur-plugin-api     (plus external domain crates as needed)
                         └──► host-owned analysis UI in augur-gui
 ```
 

@@ -591,7 +591,6 @@ dependencies = [
  "egui_plot",
  "glam",
  "image 0.24.9",
- "libloading",
  "pollster 0.3.0",
  "rfd",
  "serde",
@@ -608,14 +607,6 @@ name = "augur-plugin-api"
 version = "2.2.1"
 dependencies = [
  "augur-event-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "augur-plugin-types"
-version = "2.2.1"
-dependencies = [
  "serde",
  "serde_json",
 ]

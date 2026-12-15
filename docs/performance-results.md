@@ -58,9 +58,9 @@ identical and records every window, CD event, trigger and total pixel count.
 Cancellation after traversal starts aborts the forward reader; it must be
 reopened before retrying, so a retry cannot silently skip consumed events.
 
-Data: [final CLI trials](./performance-offline-final-measurements.json),
-[earlier independent CLI trials](./performance-offline-measurements.json),
-[reader and other component trials](./performance-measurements.json).
+Data: [final CLI trials](./benchmarks/performance-offline-final-measurements.json),
+[earlier independent CLI trials](./benchmarks/performance-offline-measurements.json),
+[reader and other component trials](./benchmarks/performance-measurements.json).
 
 ## Buffered reads and bounded file storage
 
@@ -101,8 +101,8 @@ OS file caches and HDF5 internal decompression buffers are separate costs.
 Input timestamps must be nondecreasing; sparse BIN/HDF5 metadata probes do not
 constitute a complete ordering scan of an otherwise malformed file.
 
-Data: [final block/cache/memory trials](./performance-bulk-measurements.json),
-[initial cache and HDF5 trials](./performance-measurements.json).
+Data: [final block/cache/memory trials](./benchmarks/performance-bulk-measurements.json),
+[initial cache and HDF5 trials](./benchmarks/performance-measurements.json).
 
 ## GUI, overload and idle behavior
 
@@ -158,7 +158,7 @@ Retention reduces data traffic, but this callback experiment does **not** show
 consistent tail-latency improvement. Some split-view cases became slower, and
 p99 varied substantially between runs. No general full-GUI speedup is claimed.
 A native frame trace is needed to separate scheduling, renderer backpressure
-and panel work. Data: [all callback trials](./performance-gui-measurements.json).
+and panel work. Data: [all callback trials](./benchmarks/performance-gui-measurements.json).
 
 The backlog probe pauses consumption while submitting 64 complete frames.
 Pending payloads fell from 358,088,704 to 5,595,136 bytes. Optimized peak RSS was
@@ -186,14 +186,14 @@ shutdown took 0.807 / 0.831 / 1.128 / 1.684 ms respectively. Process CPU time
 rose by 0.03–0.04 s per minute (the worker's service ticks remain active).
 These one-run probes establish notification behavior for this fixture, not
 native window-system wakeups, GPU utilization or energy use. Data:
-[GUI idle trials](./performance-gui-idle-measurements.json).
+[GUI idle trials](./benchmarks/performance-gui-idle-measurements.json).
 
 An Instruments Activity Monitor trace of the paused/dataset fixture recorded
 **1,098 process idle wakeups in 61.45 s**, including startup, and 123.75 ms total
 CPU time. The reported steady CPU median was about 0.030% of one core. Zero
 GUI repaints therefore does **not** mean zero process wakeups: the retained
 plugin service deadline still runs. This trace has no matched baseline or direct
-energy metric. The [exported process samples](./performance-gui-activity-measurements.json)
+energy metric. The [exported process samples](./benchmarks/performance-gui-activity-measurements.json)
 retain the counters and command without unrelated process data.
 
 GUI diagnostics now expose complete root-update p95/p99, producer-to-acceptance
@@ -234,8 +234,8 @@ Eleven alternating RAW process trials showed only 1.01× for 100/1,000 windows
 and 1.04× for 10 windows, with overlapping timing ranges. This does not justify
 changing the shipping profile. Portable release defaults remain unchanged.
 
-Data: [build cost](./performance-profile-measurements.json),
-[profile runtime trials](./performance-profile-runtime-measurements.json).
+Data: [build cost](./benchmarks/performance-profile-measurements.json),
+[profile runtime trials](./benchmarks/performance-profile-runtime-measurements.json).
 
 ## Regression coverage and reproduction
 
@@ -319,7 +319,7 @@ The review distinguishes the nine proposals from later, evidence-gated options:
 The installed Instruments `Power Profiler` rejected a trace with the diagnostic
 that it does not support macOS and requires iOS/iPadOS. No energy values were
 obtained from it. The exact command and error are retained in
-[profiler availability](./performance-profiler-availability.json).
+[profiler availability](./benchmarks/performance-profiler-availability.json).
 
 Physical-camera/dark-camera runs, native GUI energy traces, cold-storage I/O
 and cross-platform timing were not performed. The available offscreen callback

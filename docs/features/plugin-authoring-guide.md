@@ -5,7 +5,7 @@
 `augur-gui` uses a runtime-only plugin model. Plugins load from `~/.augur/plugins/`, while host-owned core tools such as hotpixel detection stay in `augur-gui` and are not plugins.
 
 - `augur-plugin-api` owns the host/runtime contract
-- `augur-plugin-types` owns optional companion payload crates for domain-specific data types
+- plugin-owned domain payload crates live in external plugin repositories
 - plugin-owned GUI output flows through declarative host views instead of plugin-specific host hooks
 
 This keeps `augur-core` free of application-specific logic and keeps `augur-gui` a general-purpose recorder, preview shell, and plugin host.
@@ -17,7 +17,7 @@ Each runtime plugin ships as:
 - a `plugin.toml` manifest
 - one platform library (`.dylib`, `.so`, or `.dll`)
 - a Rust crate that depends on `augur-plugin-api`
-- optional companion payload crates such as `augur-plugin-types`
+- optional domain-specific companion payload crates maintained in external plugin repositories
 
 The manifest can declare `min_augur_version = "2.0.2"`. The loader validates
 this semantic version before opening the dynamic library and leaves an
@@ -112,7 +112,7 @@ The same cached sample may appear on multiple frames and the payload currently
 has no sample ID or error field; enforce an age limit and do not count each
 payload as a new acquisition.
 
-Domain-specific payloads live in companion crates rather than in `augur-plugin-api`. Plugins that share structured data with downstream consumers define their types in `augur-plugin-types` or their own companion crate.
+Domain-specific payloads live in external companion crates rather than in `augur-plugin-api` or the host workspace. Plugins that share structured data with downstream consumers define those types in their own companion crates.
 
 ## Frame-Independent Control (ABI v6)
 
@@ -372,10 +372,8 @@ If the plugin can degrade gracefully, prefer a runtime warning over a hard depen
 | `augur-plugin-api/src/ffi.rs` | C ABI types, `PluginCapabilities`, and flat `PluginVTable` |
 | `augur-plugin-api/src/helpers.rs` | safe plugin-author trait and host wrappers |
 | `augur-plugin-api/src/context.rs` | generic host datasets/views and `GlobalSettings` |
-| `augur-plugin-types/src/` | optional domain-specific companion payloads |
 | `augur-plugin-api/src/macros.rs` | `export_plugin!` |
 | `augur-runtime/src/lib.rs` | manifest parsing, library loading, callback bridges, retained history, and live worker |
-| `augur-gui/src/plugin_loader.rs` | compatibility re-export for the runtime loader |
 | `augur-gui/src/host_views.rs` | registry resolution, dataset decoding, host-side rendering/export |
 | `augur-gui/src/plugin_settings_ui.rs` | declarative settings and status renderer |
 | `augur-gui/src/hotpixel.rs` | host-owned built-in hotpixel tool (not part of the runtime plugin ABI) |
