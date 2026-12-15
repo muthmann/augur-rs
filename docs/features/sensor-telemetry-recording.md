@@ -71,9 +71,8 @@ claim exact simultaneity with an event.
 Offline tooling can decode the RAW stream around the recorded byte offsets and
 associate a row with the surrounding event-time interval. That remains a
 host/transport correlation: USB, firmware buffering, and register-read latency
-are not publicly bounded. A timing-critical experiment needs a hardware
-`EXT_TRIGGER` or a photodiode/modulation marker in the RAW stream; those edges
-share the event clock.
+are not publicly bounded. Timing-critical synchronization needs a hardware
+`EXT_TRIGGER` edge in the RAW stream, where the marker shares the event clock.
 
 ## Event-stream priority and failure policy
 

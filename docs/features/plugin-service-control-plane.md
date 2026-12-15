@@ -33,10 +33,9 @@ reply. The maps are bounded and evict oldest-answered-first, and reply inboxes
 addressed to disabled or unloaded plugins are pruned each tick.
 
 The same periodic result carries the live worker's host-view registries and
-generation-cached datasets. This is required for device-owned telemetry such
-as a photodiode trace: it must remain visible when the camera produces no
-preview frames. Analysis and control results have one worker-local monotonic
-snapshot sequence, so two independent result channels cannot replace a newer
+generation-cached datasets. Device-owned telemetry must remain visible when
+the camera produces no preview frames. Analysis and control results have one
+worker-local monotonic snapshot sequence, so two independent result channels cannot replace a newer
 dataset with an older one. A busy analysis queue also checks the 50 ms control
 deadline after processing commands instead of starving control publication.
 
@@ -85,9 +84,10 @@ revokes live effects before mode transitions complete and during worker
 shutdown. The GUI renders worker-owned status entries, so an inert mirror does
 not open a serial device merely to report status.
 
-For Stage-A, the intended boundary is: modulation and photodiode plugins own
-their Teensy connections; an A1 workflow sends their semantic commands and
-reads their snapshots. Stage-A payload schemas remain outside the generic host.
+Each device-owner plugin owns its connection and validates its semantic
+commands. Coordinating plugins send requests and read revisioned snapshots
+through the public contract. Device-specific commands and payload schemas
+remain outside the generic host.
 
 ## Verification
 

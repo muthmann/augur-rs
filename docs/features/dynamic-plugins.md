@@ -84,9 +84,13 @@ The loader and FFI callback bridges live in `augur-runtime`. `augur-gui` keeps a
 GUI-side plugin manager for settings and status, while live analysis uses a
 worker-owned plugin manager loaded from the same plugin directory.
 
-## Runtime Plugin Sources
+## Installing an Independent Plugin
 
-The companion [augur-plugins](https://github.com/muthmann/augur-plugins) repository hosts the plugin template, authoring docs, and community plugin implementations. Build a plugin there (or start from the template), then copy its `plugin.toml` plus release library into `~/.augur/plugins/<plugin-name>/`.
+Build the plugin against a compatible `augur-plugin-api`, then copy its
+`plugin.toml` and release library into `~/.augur/plugins/<plugin-name>/`.
+Plugin source, distribution, and application-specific documentation belong to
+the plugin project. The host requires only the manifest and library contract
+described here; see the [Plugin Authoring Guide](./plugin-authoring-guide.md).
 
 ## Troubleshooting
 

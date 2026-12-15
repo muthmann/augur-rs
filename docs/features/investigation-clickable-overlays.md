@@ -1,18 +1,16 @@
-# Clickable 2D Overlays and Failed-Fit Inspection
+# Clickable 2D Overlays and Row Inspection
 
 ## Summary
 
 Plugin marker overlays now carry an optional `source_row = (dataset_id, row_id)`
 that the host uses as the authoritative selection key on click. When a user
-clicks a diamond marker produced by `evesmlm-fitting` for a rejected fit, the
-host selects the matching row in the `rejected_fits` dataset, triggers the
-Stage 2 dim/bright emphasis across the 2D and 3D views, and auto-seeks to the
-fit's anchor timestamp — reusing the existing row-selection pipeline without
-any overlay-specific branching.
+clicks a marker backed by a dataset row, the host selects that row, emphasizes
+its contributing events across the 2D and 3D views, and auto-seeks to the row's
+anchor timestamp. Every plugin uses the same row-selection pipeline.
 
-The reason-first inspector is a direct consequence of Stage 2: the summary
-card renders the `headline`-flagged `rejection_reason` column as its heading
-whenever a `rejected_fits` row is selected.
+The summary card uses declarative display metadata: a column flagged as
+`headline` becomes its heading whenever a row is selected. A plugin can use
+this for a result label, status, or explanation without host-specific UI.
 
 ## Plugin Contract
 
@@ -33,14 +31,14 @@ plugins that have not opted in keep working.
   `marker.source_row` over the layer's dataset id when building the
   `StableRowKey`. Cross-dataset links are now expressible without the marker
   layer and the source row needing to share a dataset id.
-- Row selection flows through the existing Stage 2 path
+- Row selection flows through the shared path
   (`App::handle_viewer_output` → `set_single_selection` +
-  `maybe_auto_seek_to_row`), so clicking a rejected diamond seeks the replay
-  to the fit's anchor timestamp and dims non-contributing events in the 3D
+  `maybe_auto_seek_to_row`), so clicking a linked marker seeks the replay
+  to its row's anchor timestamp and dims non-contributing events in the 3D
   cloud.
-- Cross-span persistence comes for free from Stage 2: rejected-fit rows carry
-  `provenance` with `span_start_column`/`span_end_column`, so scrubbing within
-  the fit's span keeps the diamond visible without a per-frame cache.
+- Rows that carry `provenance` with `span_start_column`/`span_end_column` remain
+  visible while scrubbing within their declared span, without a per-frame
+  marker cache.
 
 ## Code References
 
@@ -48,10 +46,8 @@ plugins that have not opted in keep working.
 | --- | --- |
 | `augur-plugin-api/src/ffi.rs` | `FfiMarkerOverlayItem::{source_dataset_id, source_row_id}` |
 | `augur-core/src/analysis/mod.rs` | `MarkerOverlayItem::source_row` |
-| `augur-gui/src/plugin_loader.rs` | FFI → `MarkerOverlayItem::source_row` bridge in `add_marker_overlay` |
+| `augur-runtime/src/lib.rs` | FFI → `MarkerOverlayItem::source_row` bridge in `add_marker_overlay` |
 | `augur-gui/src/viewer_widget.rs` | `pick_overlay_candidate` precedence, regression test `overlay_picker_prefers_explicit_source_row_over_layer_dataset_id` |
-| `augur-plugins/plugins/evesmlm-fitting/src/lib.rs` | Populates `source_row` on accepted crosses and rejected diamonds |
-| `augur-plugins/plugins/evesmlm-postproc/src/lib.rs` | Populates `source_row` on its localization crosses |
 
 ## Related
 

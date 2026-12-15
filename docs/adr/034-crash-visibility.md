@@ -8,10 +8,9 @@
 
 ## Context
 
-Augur exited mid-run during an unattended A1 protocol survey on Windows and left
-nothing behind. No message, no file, no clue which of the survey's rows it died
-on. That is not a gap in the report — it is the accurate consequence of the
-program's design:
+Augur exited during an unattended recording on Windows and left nothing
+behind. No message, no file, no clue which run was active. That is the
+consequence of the program's design:
 
 - there was no logging of any kind: no `tracing`, no `log`, no subscriber, no
   file. `main` was a single call into the render backend.
@@ -56,10 +55,10 @@ and faulting module. Collapsing the two into one "something went wrong" line
 would destroy exactly that distinction.
 
 **The breadcrumb carries an activity line**, overwritten as the program works.
-For an unattended survey this is the difference between "it crashed sometime
-overnight" and "it crashed recording row 23 of 40". Plugin recordings set it,
-and a plugin that reports its own position in its recording metadata
-(`protocol_point_index` / `protocol_point_total`) gets that position recorded.
+For an unattended sequence this identifies the active recording rather than
+only the time of the crash. Plugin recordings set it from their generic run ID.
+The host does not interpret application-specific metadata; plugins can include
+useful progress information in their run IDs.
 
 **The log lives in per-user state**, not beside the measurement: it must exist
 before an output folder is chosen and survive choosing another. `AUGUR_LOG_DIR`
@@ -82,6 +81,6 @@ to — a diagnostic nobody can find is not a diagnostic.
   so this is left until it is a problem worth a rotation policy.
 - A breadcrumb is per-pid, so two concurrent instances do not report each other
   as crashed. A stale breadcrumb from a *running* instance would be misreported,
-  which cannot happen for the single-instance bench use this serves.
+  so breadcrumb handling must distinguish stale processes from live instances.
 - **This records deaths; it does not prevent them.** The crash that prompted the
   ADR is still unexplained. What changes is that the next one will not be.

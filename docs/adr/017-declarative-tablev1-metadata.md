@@ -15,7 +15,7 @@ and Scatter3d host views. Before this change:
 - Cell rendering was type-based only. A `u64` timestamp, a `u64` row id, and an `f64`
   measurement were all rendered with the same formatting, producing noisy tables and unreadable
   microsecond columns.
-- Cross-dataset links were implicit. A clustered-event row and its fitted localization had no
+- Cross-dataset links were implicit. A derived measurement and its source-event group had no
   discoverable join key from the host's perspective.
 
 The earlier pass also left the GUI without pagination, with cramped inline tables, and with
@@ -35,8 +35,8 @@ per-plugin UI branches:
   `width_priority`, `hidden`, and `headline`. The host uses these for cell rendering, column
   sizing, summary-card layout, and whether to hide purely structural columns.
 - Add `HostDatasetRelation { target_dataset_id, via_column, target_column }` on
-  `HostDatasetDescriptor` so the host can follow row-scoped joins (e.g. a candidate event's
-  cluster_id to its fitted localization).
+  `HostDatasetDescriptor` so the host can follow row-scoped joins (e.g. a derived measurement's
+  group ID to its source-event rows).
 - All new fields are `#[serde(default, skip_serializing_if = "...")]` so the ABI stays
   compatible with existing plugins.
 
@@ -69,8 +69,8 @@ Route the host rendering layer through these fields:
 
 ### Neutral
 
-- JSON parity of identical schemas is now a property test concern (see `evesmlm-postproc`'s
-  descriptor parity test against `evesmlm-fitting`).
+- Providers that intentionally share a dataset ID must keep serialized schema descriptors
+  identical. Shared schema builders and descriptor parity tests can enforce that contract.
 
 ## References
 

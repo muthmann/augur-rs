@@ -4,10 +4,9 @@ These notes capture feature-level behavior and implementation constraints useful
 
 ## Plugin Ecosystem
 
-This repository defines the plugin API, runtime loader, host-side analysis UI, and built-in
-tools (hotpixel detection, ROI-grid overlay). The plugin template, authoring docs, and
-community plugin implementations live in the companion
-**[augur-plugins](https://github.com/muthmann/augur-plugins)** repository.
+This repository defines the generic plugin API, runtime loader, host-side analysis UI, and
+built-in tools (hotpixel detection, ROI-grid overlay). Plugin implementations and their
+application-specific documentation are maintained independently of the host.
 
 See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the interface spec and [Dynamic Plugin Loading](./dynamic-plugins.md) for the install/reload workflow.
 
@@ -30,11 +29,12 @@ See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the interface 
 - [HDF5 File Support](./hdf5-file-support.md) — native HDF5 build requirements, ECF plugin installation, runtime environment setup
 - [Rich Recording Metadata](./rich-recording-metadata.md) — self-describing EVT3 headers, metadata sidecars, and replay provenance
 - [Replay](./raw-replay.md) — `.raw` plus decoded-event replay, seekable transport controls, persisted EOF state
+- [RAW Decoder Boundary](./raw-decoding.md) — public decoder dependency, summary sinks, compact delivery and native timestamp ownership
 - [External Triggers & Execution Context](./external-triggers.md) — EVK4 TRIG_IN enable, EXT_TRIGGER delivery to plugins through live/replay/offline paths, and the fail-closed plugin execution context (ABI v5)
 - [Absolute Setting Values](./absolute-setting-values.md) — sensor-reported refractory period, illumination, die temperature and bias codes, including calculation provenance, reliability limits, recommended logging cadence, and measurement interactions
 - [Sensor Telemetry Companion Recording](./sensor-telemetry-recording.md) — opt-in CSV persistence, selective 1.5/0.2-Hz register polling, RAW-byteoffset time correlation, and direct Capture controls
 - [Camera Configuration Profiles](./camera-configuration-profiles.md) — host-owned named camera/global profiles, atomic versioned persistence, plugin apply/readback sessions, immutable recording provenance, and confirmed restore
-- [Python Event Ingress](./python-event-ingress.md) — loopback `evt3.augur` connector support for publishing NumPy event arrays into the existing Augur preview pipeline
+- [Python Event Ingress](./python-event-ingress.md) — loopback transport and the host-owned `augur_events` client for publishing NumPy event arrays into the preview pipeline
 - [Theme-Aware GUI Status Colors](./theme-aware-gui-status-colors.md) — theme-adaptive warning/error labels plus contrast-safe success/info colors
 - [Design System](./design-system.md) — workbench palette, spacing/radius tokens, magenta/cyan polarity preview, condensed status footer, and the `theme::visuals` builder used by every panel
 - [Collapsible GUI Panels](./collapsible-panels.md) — separator-edge collapse arrows plus scrollable settings and analysis panels
@@ -46,8 +46,8 @@ See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the interface 
 - [Plugin Service Control Plane](./plugin-service-control-plane.md) — ABI v6 worker-owned semantic peer services, no-frame control ticks, runtime roles, and capability-declared recording receipts
 - [Analysis Runs](./analysis-runs.md) — deterministic range-based runs as the primary analysis workflow: run dialog, runs panel, provenance badge, CLI range flags
 - [Investigation Table Trustworthiness](./investigation-table-trustworthiness.md) — declarative TableV1 provenance/display metadata, summary card, paginated TableWindow, auto-seek on row selection
-- [Clickable 2D Overlays And Failed-Fit Inspection](./investigation-clickable-overlays.md) — marker `source_row`, rejected-fit diamond selection, reason-first inspector, cross-span persistence
-- [Investigation Action Requests](./investigation-action-requests.md) — plugin-declared dataset/row/cluster actions, host-rendered modal, request bus, re-fit/commit/discard flow
+- [Clickable 2D Overlays And Row Inspection](./investigation-clickable-overlays.md) — marker `source_row`, linked row selection, metadata-driven inspector, cross-span persistence
+- [Investigation Action Requests](./investigation-action-requests.md) — plugin-declared dataset/row/cluster actions, host-rendered modal, request delivery, and retirement
 - [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md) — host-side histogram/colormap/measurement tools plus the bundled Augur Bridge handoff path for ImageJ/Fiji
 - [Reusable Viewer Widget](./reusable-viewer-widget.md) — one shared central viewer component for the main window and popup host
 - [Viewer Toolbar And Status Layout](./viewer-toolbar-and-status-layout.md) — consistent toolbar/display-strip/footer structure across the 2D and 3D viewers
@@ -56,7 +56,4 @@ See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the interface 
 - [Host View Registry](./host-view-registry.md) — generic dataset/view descriptors, precedence rules, host-rendered tables, plots, and images
 - [Dynamic Plugin Loading](./dynamic-plugins.md) — plugin directory layout, manifest expectations, and Plugin Manager workflow
 - [Output File Timestamps](./output-file-timestamps.md) — overwrite protection and automatic timestamp suffixes for recordings
-- [Photodiode Lab Workflow (design)](./photodiode-lab-workflow-design.md) — proposal: raw export with device-clock timestamps, photodiode ⊕ modulation overlay via firmware phase markers, freeze-for-inspection, cursors/stats/FFT
-- [Session Log and Crash Visibility](./session-log-and-crash-visibility.md) — append-only session log with a panic hook and a breadcrumb that detects the crashes no hook can catch; the activity line names the protocol row a run died on (ADR 034)
-
-Community runtime plugins, the plugin template, and contributor docs are maintained in the companion [augur-plugins](https://github.com/muthmann/augur-plugins) repository.
+- [Session Log and Crash Visibility](./session-log-and-crash-visibility.md) — append-only session log with a panic hook and a breadcrumb that detects unclean exits; the activity line identifies the active run (ADR 034)

@@ -5,18 +5,15 @@
 
 ## Context
 
-Stage-A camera-calibration protocols (A1–A3) synchronize the camera to an
-external stimulus through the EVK4 `TRIG_IN` pin: the sensor inserts EVT3
-`EXT_TRIGGER` words into the event stream, timestamped on the same clock as
-CD events. `evt3-core` already decoded these words, but every pipeline path
-(live preview, RAW replay, offline analysis) discarded them before plugins
-could observe them.
+External devices can synchronize to a camera through its trigger input. The
+sensor inserts timestamped `EXT_TRIGGER` words into the same stream as CD
+events. The host must carry these observations through live preview, replay and
+offline analysis instead of discarding them.
 
-Separately, companion plugins that own laboratory hardware (Pockels-cell
-drive via a Teensy) need a host-provided guarantee that they only open
-devices in the *active live-capture worker* — never during replay, offline
-analysis, or in secondary GUI plugin instances. No such signal existed in
-the plugin ABI.
+Plugins that own hardware also need an explicit signal identifying the active
+live worker. Replay, offline analysis and secondary GUI instances must remain
+effects-free. This is a generic execution-context contract, independent of any
+instrument or protocol.
 
 Both changes touch `FfiPreviewFrame` and `FfiPluginContext`, so they are
 delivered as **one deliberate ABI bump (v4 → v5)**.
@@ -29,21 +26,19 @@ delivered as **one deliberate ABI bump (v4 → v5)**.
    ergonomic `is_rising()` accessor. The same type is used in-process and
    across the dynamic plugin boundary (`FfiExternalTriggerEvent` alias).
 
-2. **Rollover-epoch mapping for sparse secondary streams.** Trigger events
-   arrive in a separate vector from CD events and are too sparse to
-   self-unwrap across the 24-bit EVT3 rollover (~16.8 s). A
-   `SecondaryTimestampMapper` assigns each trigger the rollover candidate
-   nearest to the CD unwrapper's current reference (falling back to the last
-   mapped trigger), which is exact while packets are shorter than half a
-   period. Feeding triggers through the CD unwrapper itself is explicitly
-   rejected: it would either count spurious wraps or clamp mid-packet
-   trigger times forward to the packet's last CD timestamp.
+2. **One shared native timestamp epoch.** The decoder reconstructs observed
+   sensor rollovers for CD events and triggers. `Evt3TimestampMapper` applies
+   one fixed nonnegative seek-epoch offset to both streams, initialized from
+   the earliest CD/trigger observation in the first nonempty batch. Each stream
+   clamps regressions independently. Sparse trigger streams never infer their
+   own wraps or receive an extra epoch from the CD tail. This policy was
+   corrected on 2026-10-26 without changing the ABI.
 
 3. **Frame-scoped delivery.** `PreviewFrame` (and its FFI mirror) carries
    the trigger edges whose timestamps fall inside the frame's accumulation
-   window. Windows can open and close on trigger time alone, so
-   trigger-only streams still produce frames, and pending trigger edges are
-   flushed in a final partial frame at end of stream. CD-only partial tail
+   window. CD events open and close preview windows; trigger edges annotate those
+   windows. Pending trigger edges, including trigger-only streams, are flushed
+   in a final partial frame at end of stream. CD-only partial tail
    windows keep the historical behavior (no tail frame). Live preview
    delivery remains best-effort (a dropped preview frame drops its triggers);
    exact results are recomputed from the recorded RAW file, where
@@ -62,9 +57,8 @@ delivered as **one deliberate ABI bump (v4 → v5)**.
    fail-closed: only the live-capture worker job sets
    `LiveCapture + effects_allowed`; the synchronous GUI executor, every
    replay pass, and offline analysis are always effects-free. This is a
-   generic safety boundary, not an instrument API — AugurRs still gains no
-   Teensy or serial abstraction (device ownership stays in companion
-   plugins, per the Stage-A control-software spec).
+   generic execution boundary. Device ownership and instrument protocols stay
+   in external plugins; the host does not inspect plugin identities.
 
 5. **Sensor enable is configuration.** `CameraConfig.external_triggers`
    (`enabled`, `channel`; channel 0 only) maps to the OpenEB-derived IMX636

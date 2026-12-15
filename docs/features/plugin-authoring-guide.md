@@ -23,10 +23,9 @@ The manifest can declare `min_augur_version = "2.0.2"`. The loader validates
 this semantic version before opening the dynamic library and leaves an
 actionable error in the Plugin Manager when the installed host is too old.
 Use the oldest release that provides every context key, host command, and
-runtime behavior the plugin relies on. Do not leave a Stage-A acquisition
-plugin at a historical default when it requires newer recording provenance or
-sensor telemetry; an ABI-compatible library can still be behaviorally
-incompatible with an older host.
+runtime behavior the plugin relies on. A plugin that requires newer recording
+provenance or sensor telemetry must declare a suitable minimum host version; an
+ABI-compatible library can still be behaviorally incompatible with an older host.
 
 At startup or on rescan, `augur-gui`:
 

@@ -21,7 +21,7 @@ AugurRS is a general-purpose workbench for event-based data. It works with any t
 
 For live capture, AugurRS currently ships with a direct hardware driver for the **Prophesee EVK4 / IMX636** — no Metavision or OpenEB required. Support for additional camera backends is planned. The trait-based camera abstraction in `augur-core` makes adding new hardware straightforward.
 
-The **plugin system** turns AugurRS into a programmable analysis and laboratory-workflow surface. Plugins can process the event stream or use the worker-owned control plane to coordinate device owners during camera-less intervals. The plugin template, authoring docs, and community plugins live in the companion [**augur-plugins**](https://github.com/muthmann/augur-plugins) repository.
+The **plugin system** extends AugurRS through generic analysis and device-control contracts. Plugins can process the event stream or use the worker-owned control plane to coordinate device owners during camera-less intervals. The host provides the same interfaces to every plugin and does not implement application-specific workflows.
 
 ![Screenshot](assets/example_screenshot_driving_example.png)
 
@@ -112,7 +112,7 @@ AugurRS ships a generic, FFI-based plugin system. Analysis plugins run on decode
 
 Drop a compiled plugin into `~/.augur/plugins/` and the GUI picks it up — no recompilation of the host required.
 
-This repository ships the runtime plugin host and API crates. Plugin implementations are maintained in the companion [**augur-plugins**](https://github.com/muthmann/augur-plugins) repository.
+This repository owns the runtime plugin host and API crates. Plugins are independently developed and distributed; the recorder and built-in tools work without them.
 
 **Want to write a plugin?** See the [**Plugin Authoring Guide**](./docs/features/plugin-authoring-guide.md).
 
@@ -121,7 +121,7 @@ This repository ships the runtime plugin host and API crates. Plugin implementat
 - **Hotpixel Detection** — persistent hotpixel detection with DEM-mask copy
 - **ROI-Grid Overlay** — configurable grid overlay for spatial analysis
 - **ImageJ/Fiji Bridge** — stream live frames to ImageJ for external analysis
-- **Python Event Ingress** — publish NumPy event arrays from `evt3.augur` into the Augur preview and investigation pipeline
+- **Python Event Ingress** — publish generic NumPy event arrays with the host-owned `augur_events` Python client into the preview and investigation pipeline
 
 ---
 
@@ -347,7 +347,7 @@ Remaining rough edges:
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), and [SECURITY.md](./SECURITY.md).
 
-Plugin contributions go to the companion [augur-plugins](https://github.com/muthmann/augur-plugins) repository, which also hosts the plugin template and authoring docs.
+Contribute generic camera, recorder, viewer, and plugin-host features here. Keep application-specific algorithms and workflows in independently maintained plugins that use the public API.
 
 ---
 

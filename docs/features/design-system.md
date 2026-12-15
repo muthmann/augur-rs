@@ -652,7 +652,7 @@ surfaces:
 - `Scatter3dFromTable` descriptors now stay out of the dock, View menu, plugin-card chips, and
   deferred OS windows. They remain active as main investigation 3D scene layers.
 - Compact `AnalysisPanel` host views now render inside the owning runtime plugin card, with
-  provider/view-scoped egui ids so repeated EVE cards do not collide.
+  provider/view-scoped egui ids so repeated plugin cards do not collide.
 - Host-view chips use shortened labels plus full-title tooltips, preventing the narrow Analysis
   panel from wrapping labels into vertical strips.
 - Default dock seeding now chooses only dock-renderable host views, so candidate 3D layer
@@ -660,7 +660,7 @@ surfaces:
 
 ## Pass 7 — wrapping, alignment, and one primary per surface
 
-A screenshot review of the Idle / Split / photodiode-plugin state turned up
+A screenshot review of the Idle / Split layout with plugin views turned up
 one real layout bug and a set of alignment and duplication problems.
 
 ### The vertical-text bug
