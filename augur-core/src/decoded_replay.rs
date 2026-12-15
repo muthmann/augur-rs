@@ -3,8 +3,6 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::{Duration, Instant},
 };
 
 use augur_event_types::{EventChunk, EventSource, FetchError};
@@ -13,6 +11,7 @@ use crate::{
     camera::{DeviceInfo, EventCamera, PacketStreamCamera},
     config::CameraConfig,
     metadata::RecordingMetadata,
+    pacing::ReplayPacer,
     pipeline::{CdEvent, PreviewDecoder},
     replay::{ReplayControls, ReplayFileInfo},
     CameraError, Result,
@@ -21,14 +20,10 @@ use crate::{
 #[cfg(feature = "hdf5")]
 use hdf5::types::{VarLenAscii, VarLenUnicode};
 
-const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const THROTTLE_SLEEP_SLICE: Duration = Duration::from_millis(10);
 const BIN_MAGIC: &[u8; 8] = b"EVT3BIN\0";
 const BIN_HEADER_BYTES: usize = 28;
 const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
 const NPY_RECORD_BYTES: usize = 16;
-const DEFAULT_NPY_WIDTH: u32 = 1280;
-const DEFAULT_NPY_HEIGHT: u32 = 720;
 pub const PACKED_EVENT_RECORD_BYTES: usize = 14;
 const FILE_READ_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -51,11 +46,7 @@ pub struct DecodedEventFileCamera {
     event_idx: usize,
     info: DeviceInfo,
     controls: ReplayControls,
-    session_start_ts_us: u64,
-    last_speed_epoch: u32,
-    playback_started_at: Option<Instant>,
-    paused_at: Option<Instant>,
-    total_paused: Duration,
+    pacer: ReplayPacer,
 }
 
 #[derive(Debug, Clone)]
@@ -144,50 +135,28 @@ impl DecodedEventFileCamera {
             .min(events.len() as u64) as usize;
         let start_bytes = start_event_idx as u64 * PACKED_EVENT_RECORD_BYTES as u64;
         let controls = ReplayControls::new(info, start_bytes);
-        controls.current_timestamp_us.store(
-            events
-                .event_at(start_event_idx)?
-                .or_else(|| events.last())
-                .map(|event| event.timestamp)
-                .unwrap_or(info.first_timestamp_us),
-            Ordering::Relaxed,
-        );
+        let session_start_ts_us = events
+            .event_at(start_event_idx)?
+            .or_else(|| events.last())
+            .map(|event| event.timestamp)
+            .unwrap_or(info.first_timestamp_us);
+        controls
+            .current_timestamp_us
+            .store(session_start_ts_us, Ordering::Relaxed);
 
         Ok((
             Self {
-                session_start_ts_us: events
-                    .event_at(start_event_idx)?
-                    .or_else(|| events.last())
-                    .map(|event| event.timestamp)
-                    .unwrap_or(info.first_timestamp_us),
                 events,
                 event_idx: start_event_idx,
                 info: decoded_device_info(),
+                pacer: ReplayPacer::new(
+                    controls.speed_epoch.load(Ordering::Relaxed),
+                    session_start_ts_us,
+                ),
                 controls: controls.clone(),
-                last_speed_epoch: controls.speed_epoch.load(Ordering::Relaxed),
-                playback_started_at: None,
-                paused_at: None,
-                total_paused: Duration::ZERO,
             },
             controls,
         ))
-    }
-
-    fn mark_paused(&mut self, now: Instant) {
-        if self.paused_at.is_none() {
-            self.paused_at = Some(now);
-        }
-    }
-
-    fn mark_resumed(&mut self, now: Instant) {
-        if let Some(paused_at) = self.paused_at.take() {
-            self.total_paused += now.saturating_duration_since(paused_at);
-        }
-        self.playback_started_at.get_or_insert(now);
-    }
-
-    fn speed_multiplier(&self) -> f32 {
-        f32::from_bits(self.controls.speed_bits.load(Ordering::Relaxed))
     }
 
     fn current_event_timestamp_us(&self) -> Result<u64> {
@@ -199,65 +168,22 @@ impl DecodedEventFileCamera {
             .unwrap_or(self.controls.first_timestamp_us))
     }
 
-    fn reset_timing_baseline(&mut self, now: Instant, current_ts: u64) {
-        self.session_start_ts_us = current_ts;
-        self.playback_started_at = Some(now);
-        self.total_paused = Duration::ZERO;
-        self.paused_at = None;
-    }
-
-    fn reset_throttle_baseline_if_needed(&mut self, now: Instant) -> Result<()> {
-        let epoch = self.controls.speed_epoch.load(Ordering::Relaxed);
-        if epoch == self.last_speed_epoch {
-            return Ok(());
-        }
-
-        self.last_speed_epoch = epoch;
-        let current_ts = self.current_event_timestamp_us()?;
-        self.reset_timing_baseline(now, current_ts);
-        Ok(())
-    }
-
     fn throttle_to_current_progress(&mut self) -> Result<()> {
-        let speed = self.speed_multiplier();
+        let speed = ReplayPacer::speed_multiplier(&self.controls);
         if !speed.is_finite() || speed <= 0.0 {
             return Ok(());
         }
 
-        let now = Instant::now();
-        self.reset_throttle_baseline_if_needed(now)?;
+        let now = std::time::Instant::now();
+        if let Some(reset_now) = self.pacer.check_speed_epoch(&self.controls) {
+            let current_ts = self.current_event_timestamp_us()?;
+            self.pacer.reset_timing_baseline(reset_now, current_ts);
+        }
 
         let current_ts = self.current_event_timestamp_us()?;
-        let event_elapsed_us = current_ts.saturating_sub(self.session_start_ts_us);
-        if event_elapsed_us == 0 {
-            return Ok(());
-        }
-
-        let started_at = *self.playback_started_at.get_or_insert(now);
-        loop {
-            let now = Instant::now();
-            if self.controls.paused.load(Ordering::Relaxed) {
-                self.mark_paused(now);
-                thread::sleep(PAUSE_POLL_INTERVAL);
-                return Err(CameraError::Timeout("replay paused".into()));
-            }
-
-            self.mark_resumed(now);
-            let active_elapsed = now
-                .saturating_duration_since(started_at)
-                .saturating_sub(self.total_paused);
-            let desired_elapsed_s = event_elapsed_us as f64 / (speed as f64 * 1_000_000.0);
-            let remaining_s = desired_elapsed_s - active_elapsed.as_secs_f64();
-            if remaining_s <= 0.0 {
-                break;
-            }
-
-            thread::sleep(Duration::from_secs_f64(
-                remaining_s.min(THROTTLE_SLEEP_SLICE.as_secs_f64()),
-            ));
-        }
-
-        Ok(())
+        let event_elapsed_us = current_ts.saturating_sub(self.pacer.session_start_ts_us);
+        self.pacer
+            .throttle_elapsed(&self.controls, now, event_elapsed_us)
     }
 }
 
@@ -267,7 +193,7 @@ impl EventCamera for DecodedEventFileCamera {
     }
 
     fn start_streaming(&mut self) -> Result<()> {
-        self.playback_started_at.get_or_insert_with(Instant::now);
+        self.pacer.mark_started();
         Ok(())
     }
 
@@ -282,12 +208,7 @@ impl EventCamera for DecodedEventFileCamera {
 
 impl PacketStreamCamera for DecodedEventFileCamera {
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let now = Instant::now();
-        if self.controls.paused.load(Ordering::Relaxed) {
-            self.mark_paused(now);
-            thread::sleep(PAUSE_POLL_INTERVAL);
-            return Err(CameraError::Timeout("replay paused".into()));
-        }
+        self.pacer.check_paused(&self.controls)?;
 
         let events_per_packet = buf.len() / PACKED_EVENT_RECORD_BYTES;
         if events_per_packet == 0 {
@@ -300,7 +221,6 @@ impl PacketStreamCamera for DecodedEventFileCamera {
             return Err(CameraError::Eof);
         }
 
-        self.mark_resumed(now);
         self.throttle_to_current_progress()?;
 
         let events_to_write = (self.events.len() - self.event_idx).min(events_per_packet);
@@ -444,7 +364,7 @@ fn parse_csv(path: &Path) -> Result<(Vec<CdEvent>, u16, u16)> {
         let mut fields = line.split(',');
         let x = parse_csv_u16(fields.next(), "x", line_idx + 1, path)?;
         let y = parse_csv_u16(fields.next(), "y", line_idx + 1, path)?;
-        let polarity = parse_csv_u8(fields.next(), "polarity", line_idx + 1, path)?;
+        let polarity = parse_csv_i16(fields.next(), "polarity", line_idx + 1, path)?;
         let timestamp = parse_csv_u64(fields.next(), "timestamp", line_idx + 1, path)?;
         if fields.next().is_some() {
             return Err(CameraError::Config(format!(
@@ -457,7 +377,7 @@ fn parse_csv(path: &Path) -> Result<(Vec<CdEvent>, u16, u16)> {
         events.push(CdEvent {
             x,
             y,
-            polarity: polarity != 0,
+            polarity: polarity > 0,
             timestamp,
         });
     }
@@ -575,7 +495,7 @@ fn parse_npy_reader(
         file.read_exact(&mut record)?;
         let x = u16::from_le_bytes([record[0], record[1]]);
         let y = u16::from_le_bytes([record[2], record[3]]);
-        let polarity = i16::from_le_bytes([record[4], record[5]]) != 0;
+        let polarity = i16::from_le_bytes([record[4], record[5]]) > 0;
         let timestamp = i64::from_le_bytes([
             record[8], record[9], record[10], record[11], record[12], record[13], record[14],
             record[15],
@@ -597,16 +517,8 @@ fn parse_npy_reader(
         });
     }
 
-    let width = parse_geometry_u16(
-        "width",
-        (max_x.saturating_add(1)).max(DEFAULT_NPY_WIDTH),
-        path,
-    )?;
-    let height = parse_geometry_u16(
-        "height",
-        (max_y.saturating_add(1)).max(DEFAULT_NPY_HEIGHT),
-        path,
-    )?;
+    let width = parse_geometry_u16("width", max_x.saturating_add(1).max(1), path)?;
+    let height = parse_geometry_u16("height", max_y.saturating_add(1).max(1), path)?;
 
     Ok((events, width, height))
 }
@@ -744,7 +656,7 @@ fn parse_csv_u16(raw: Option<&str>, label: &str, line: usize, path: &Path) -> Re
     })
 }
 
-fn parse_csv_u8(raw: Option<&str>, label: &str, line: usize, path: &Path) -> Result<u8> {
+fn parse_csv_i16(raw: Option<&str>, label: &str, line: usize, path: &Path) -> Result<i16> {
     raw.ok_or_else(|| {
         CameraError::Config(format!(
             "csv replay file {} line {line} is missing {label}",
@@ -752,7 +664,7 @@ fn parse_csv_u8(raw: Option<&str>, label: &str, line: usize, path: &Path) -> Res
         ))
     })?
     .trim()
-    .parse::<u8>()
+    .parse::<i16>()
     .map_err(|err| {
         CameraError::Config(format!(
             "csv replay file {} line {line} has invalid {label}: {err}",
@@ -887,7 +799,7 @@ mod tests {
     use std::{
         env, fs,
         path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     #[cfg(feature = "hdf5")]
@@ -1145,14 +1057,61 @@ mod tests {
 
         let (_camera, _controls, info, shared_events) =
             DecodedEventFileCamera::open(&path).expect("npy replay must open");
-        assert_eq!(info.width, 1280);
-        assert_eq!(info.height, 720);
+        assert_eq!(info.width, 13);
+        assert_eq!(info.height, 23);
         assert_eq!(
             shared_events.read_events(0, shared_events.len()).unwrap(),
             events
         );
 
         fs::remove_file(path).expect("temp file must be removed");
+    }
+
+    #[test]
+    fn signed_polarity_maps_minus_one_to_off_in_npy_and_csv() {
+        let csv_path = temp_path("csv");
+        std::fs::write(
+            &csv_path,
+            "%geometry:16,16\n1,2,-1,100\n3,4,0,200\n5,6,1,300\n",
+        )
+        .unwrap();
+        let (_, _, csv_info, csv_events) = DecodedEventFileCamera::open(&csv_path).unwrap();
+        assert_eq!((csv_info.width, csv_info.height), (16, 16));
+        let loaded_csv = csv_events.read_events(0, csv_events.len()).unwrap();
+        assert!(!loaded_csv[0].polarity);
+        assert!(!loaded_csv[1].polarity);
+        assert!(loaded_csv[2].polarity);
+        fs::remove_file(csv_path).unwrap();
+
+        let npy_path = temp_path("npy");
+        let raw_header = "{'descr': [('x', '<u2'), ('y', '<u2'), ('p', '<i2'), ('', '|V2'), ('t', '<i8')], 'fortran_order': False, 'shape': (3,), }";
+        let mut header = raw_header.as_bytes().to_vec();
+        let preamble_len = NPY_MAGIC.len() + 2 + 2;
+        while !(preamble_len + header.len() + 1).is_multiple_of(16) {
+            header.push(b' ');
+        }
+        header.push(b'\n');
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(NPY_MAGIC);
+        bytes.push(1);
+        bytes.push(0);
+        bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        for (x, y, p, t) in [(1_u16, 2_u16, -1_i16, 100_i64), (3, 4, 0, 200), (5, 6, 1, 300)] {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            bytes.extend_from_slice(&p.to_le_bytes());
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        std::fs::write(&npy_path, bytes).unwrap();
+        let (_, _, npy_info, npy_events) = DecodedEventFileCamera::open(&npy_path).unwrap();
+        assert_eq!((npy_info.width, npy_info.height), (6, 7));
+        let loaded_npy = npy_events.read_events(0, npy_events.len()).unwrap();
+        assert!(!loaded_npy[0].polarity);
+        assert!(!loaded_npy[1].polarity);
+        assert!(loaded_npy[2].polarity);
+        fs::remove_file(npy_path).unwrap();
     }
 
     #[test]
@@ -1164,22 +1123,23 @@ mod tests {
         let (mut camera, controls, _info, _shared_events) =
             DecodedEventFileCamera::open(&path).expect("csv replay must open");
         camera.event_idx = 2;
-        camera.session_start_ts_us = events[0].timestamp;
-        camera.playback_started_at = Some(Instant::now() - Duration::from_secs(2));
-        camera.paused_at = Some(Instant::now());
-        camera.total_paused = Duration::from_millis(250);
+        camera.pacer.session_start_ts_us = events[0].timestamp;
+        camera.pacer.playback_started_at = Some(Instant::now() - Duration::from_secs(2));
+        camera.pacer.paused_at = Some(Instant::now());
+        camera.pacer.total_paused = Duration::from_millis(250);
 
         controls.speed_epoch.fetch_add(1, Ordering::Relaxed);
         camera
             .throttle_to_current_progress()
             .expect("speed-change throttle reset must succeed");
 
-        assert_eq!(camera.session_start_ts_us, events[2].timestamp);
-        assert_eq!(camera.last_speed_epoch, 1);
-        assert_eq!(camera.total_paused, Duration::ZERO);
-        assert!(camera.paused_at.is_none());
+        assert_eq!(camera.pacer.session_start_ts_us, events[2].timestamp);
+        assert_eq!(camera.pacer.last_speed_epoch, 1);
+        assert_eq!(camera.pacer.total_paused, Duration::ZERO);
+        assert!(camera.pacer.paused_at.is_none());
         assert!(
             camera
+                .pacer
                 .playback_started_at
                 .expect("baseline must be reset")
                 .elapsed()

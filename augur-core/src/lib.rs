@@ -5,6 +5,7 @@ pub mod decoded_replay;
 pub mod error;
 mod evt3_timestamps;
 pub mod metadata;
+mod pacing;
 pub mod pipeline;
 pub mod replay;
 

@@ -2674,7 +2674,7 @@ where
                     &error_preview,
                     &stop_preview,
                     "preview",
-                    format!("EVT3 decode failed: {e}"),
+                    format!("stream decode failed: {e}"),
                 );
                 break;
             }

@@ -542,7 +542,7 @@ fn decode_npy_record(record: &[u8]) -> Result<CdEvent> {
     Ok(CdEvent {
         x: u16::from_le_bytes([record[0], record[1]]),
         y: u16::from_le_bytes([record[2], record[3]]),
-        polarity: i16::from_le_bytes([record[4], record[5]]) != 0,
+        polarity: i16::from_le_bytes([record[4], record[5]]) > 0,
         timestamp: u64::try_from(i64::from_le_bytes(
             record[8..16].try_into().expect("timestamp bytes"),
         ))
@@ -568,7 +568,7 @@ fn parse_csv_line(line: &str, line_number: usize, path: &Path) -> Result<Option<
     let event = CdEvent {
         x: parse_csv_u16(fields.next(), "x", line_number, path)?,
         y: parse_csv_u16(fields.next(), "y", line_number, path)?,
-        polarity: parse_csv_u8(fields.next(), "polarity", line_number, path)? != 0,
+        polarity: parse_csv_i16(fields.next(), "polarity", line_number, path)? > 0,
         timestamp: parse_csv_u64(fields.next(), "timestamp", line_number, path)?,
     };
     if fields.next().is_some() {
@@ -674,12 +674,7 @@ fn open_fixed(
         }
         "npy" => {
             let (count, offset) = read_npy_layout(path, &mut reader, size)?;
-            (
-                count,
-                offset,
-                (DEFAULT_NPY_WIDTH as u16, DEFAULT_NPY_HEIGHT as u16),
-                true,
-            )
+            (count, offset, (1, 1), true)
         }
         ext => {
             return Err(CameraError::Config(format!(
@@ -721,16 +716,8 @@ fn open_fixed(
             }
         }
         geometry = (
-            parse_geometry_u16(
-                "width",
-                max_x.saturating_add(1).max(DEFAULT_NPY_WIDTH),
-                path,
-            )?,
-            parse_geometry_u16(
-                "height",
-                max_y.saturating_add(1).max(DEFAULT_NPY_HEIGHT),
-                path,
-            )?,
+            parse_geometry_u16("width", max_x.saturating_add(1).max(1), path)?,
+            parse_geometry_u16("height", max_y.saturating_add(1).max(1), path)?,
         );
     } else {
         for position in (0..len).step_by(stride) {
@@ -972,12 +959,12 @@ fn open_hdf5(
     }
     let width = parse_geometry_u16(
         "width",
-        geometry.map_or_else(|| max_x.saturating_add(1).max(DEFAULT_NPY_WIDTH), |g| g.0),
+        geometry.map_or_else(|| max_x.saturating_add(1).max(1), |g| g.0),
         path,
     )?;
     let height = parse_geometry_u16(
         "height",
-        geometry.map_or_else(|| max_y.saturating_add(1).max(DEFAULT_NPY_HEIGHT), |g| g.1),
+        geometry.map_or_else(|| max_y.saturating_add(1).max(1), |g| g.1),
         path,
     )?;
     if eager {
@@ -1063,6 +1050,52 @@ mod tests {
         assert!(!data.is_file_backed());
         assert_eq!(data.cache_stats().resident_events, 4);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_backed_csv_and_npy_map_minus_one_polarity_to_off() {
+        let csv_path = temp_path("csv");
+        std::fs::write(
+            &csv_path,
+            "%geometry:16,16\n1,2,-1,100\n3,4,0,200\n5,6,1,300\n",
+        )
+        .unwrap();
+        let csv_data = force_open(&csv_path);
+        let loaded_csv = csv_data.read_events(0, 3).unwrap();
+        assert!(!loaded_csv[0].polarity);
+        assert!(!loaded_csv[1].polarity);
+        assert!(loaded_csv[2].polarity);
+        std::fs::remove_file(csv_path).unwrap();
+
+        let npy_path = temp_path("npy");
+        let raw_header = "{'descr': [('x', '<u2'), ('y', '<u2'), ('p', '<i2'), ('', '|V2'), ('t', '<i8')], 'fortran_order': False, 'shape': (3,), }";
+        let mut header = raw_header.as_bytes().to_vec();
+        let preamble_len = NPY_MAGIC.len() + 2 + 2;
+        while !(preamble_len + header.len() + 1).is_multiple_of(16) {
+            header.push(b' ');
+        }
+        header.push(b'\n');
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(NPY_MAGIC);
+        bytes.push(1);
+        bytes.push(0);
+        bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        for (x, y, p, t) in [(1_u16, 2_u16, -1_i16, 100_i64), (3, 4, 0, 200), (5, 6, 1, 300)] {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            bytes.extend_from_slice(&p.to_le_bytes());
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        std::fs::write(&npy_path, bytes).unwrap();
+        let (npy_data, width, height) = open_with_limit(&npy_path, &AtomicBool::new(false), 0).unwrap();
+        assert_eq!((width, height), (6, 7));
+        let loaded_npy = npy_data.read_events(0, 3).unwrap();
+        assert!(!loaded_npy[0].polarity);
+        assert!(!loaded_npy[1].polarity);
+        assert!(loaded_npy[2].polarity);
+        std::fs::remove_file(npy_path).unwrap();
     }
 
     #[test]
@@ -1493,6 +1526,7 @@ mod error_tests {
 mod measurements {
     use super::super::tests::{temp_path, write_bin, write_npy};
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn buffering_preserves_parser_outputs_and_reduces_underlying_reads() {
@@ -1651,7 +1685,10 @@ mod measurements {
 mod memory_measurements {
     use super::super::tests::temp_path;
     use super::*;
-    use std::io::{BufWriter, Write};
+    use std::{
+        io::{BufWriter, Write},
+        time::Instant,
+    };
 
     /// Run the test binary itself under `/usr/bin/time -l` in separate processes
     /// with AUGUR_DECODED_MEMORY_MODE=eager/backed to compare peak process RSS.

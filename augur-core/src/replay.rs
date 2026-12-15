@@ -7,8 +7,6 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
-    thread,
-    time::{Duration, Instant},
 };
 
 use augur_event_types::{CompactEvent, EventChunk, EventSource, ExternalTriggerEvent, FetchError};
@@ -19,12 +17,11 @@ use crate::{
     config::CameraConfig,
     evt3_timestamps::{Evt3TimestampMapper, EVT3_TIMESTAMP_PERIOD_US},
     metadata::RecordingMetadata,
+    pacing::ReplayPacer,
     CameraError, Result,
 };
 
 const HEADER_END: &str = "% end";
-const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const THROTTLE_SLEEP_SLICE: Duration = Duration::from_millis(10);
 const FAST_SCAN_WINDOW_BYTES: u64 = 128 * 1024;
 const FORWARD_READ_BYTES: usize = 128 * 1024;
 
@@ -376,13 +373,9 @@ pub struct RawFileCamera {
     info: DeviceInfo,
     controls: ReplayControls,
     bytes_read: u64,
-    session_start_ts_us: u64,
+    pacer: ReplayPacer,
     timing_decoder: Evt3Decoder,
     timestamps: Evt3TimestampMapper,
-    last_speed_epoch: u32,
-    playback_started_at: Option<Instant>,
-    paused_at: Option<Instant>,
-    total_paused: Duration,
     timestamp_hint_active: bool,
 }
 
@@ -548,100 +541,37 @@ impl RawFileCamera {
                 info: device_info,
                 controls: controls.clone(),
                 bytes_read: start_data_bytes,
-                session_start_ts_us: 0,
+                pacer: ReplayPacer::new(controls.speed_epoch.load(Ordering::Relaxed), 0),
                 timing_decoder: Evt3Decoder::default(),
                 timestamps: Evt3TimestampMapper::with_expected_timestamp(initial_timestamp_us),
-                last_speed_epoch: controls.speed_epoch.load(Ordering::Relaxed),
-                playback_started_at: None,
-                paused_at: None,
-                total_paused: Duration::ZERO,
                 timestamp_hint_active: true,
             },
             controls,
         ))
     }
 
-    fn mark_paused(&mut self, now: Instant) {
-        if self.paused_at.is_none() {
-            self.paused_at = Some(now);
-        }
-    }
-
-    fn mark_resumed(&mut self, now: Instant) {
-        if let Some(paused_at) = self.paused_at.take() {
-            self.total_paused += now.saturating_duration_since(paused_at);
-        }
-        self.playback_started_at.get_or_insert(now);
-    }
-
-    fn speed_multiplier(&self) -> f32 {
-        f32::from_bits(self.controls.speed_bits.load(Ordering::Relaxed))
-    }
-
-    fn reset_timing_baseline(&mut self, now: Instant, current_ts: u64) {
-        self.session_start_ts_us = current_ts;
-        self.playback_started_at = Some(now);
-        self.total_paused = Duration::ZERO;
-        self.paused_at = None;
-    }
-
-    fn reset_throttle_baseline_if_needed(&mut self, now: Instant, current_ts: u64) {
-        let epoch = self.controls.speed_epoch.load(Ordering::Relaxed);
-        if epoch == self.last_speed_epoch {
-            return;
-        }
-
-        self.last_speed_epoch = epoch;
-        self.reset_timing_baseline(now, current_ts);
-    }
-
     fn throttle_to_current_progress(&mut self) -> Result<()> {
-        let speed = self.speed_multiplier();
+        let speed = ReplayPacer::speed_multiplier(&self.controls);
         if !speed.is_finite() || speed <= 0.0 {
             return Ok(());
         }
 
-        let now = Instant::now();
+        let now = std::time::Instant::now();
         let current_ts = self.controls.current_timestamp_us.load(Ordering::Relaxed);
-        self.reset_throttle_baseline_if_needed(now, current_ts);
+        if let Some(reset_now) = self.pacer.check_speed_epoch(&self.controls) {
+            self.pacer.reset_timing_baseline(reset_now, current_ts);
+        }
 
         if current_ts == 0 {
             return Ok(());
         }
-        if self.session_start_ts_us == 0 {
-            self.reset_timing_baseline(now, current_ts);
+        if self.pacer.session_start_ts_us == 0 {
+            self.pacer.reset_timing_baseline(now, current_ts);
         }
 
-        let event_elapsed_us = current_ts.saturating_sub(self.session_start_ts_us);
-        if event_elapsed_us == 0 {
-            return Ok(());
-        }
-
-        let started_at = *self.playback_started_at.get_or_insert(now);
-        loop {
-            let now = Instant::now();
-            if self.controls.paused.load(Ordering::Relaxed) {
-                self.mark_paused(now);
-                thread::sleep(PAUSE_POLL_INTERVAL);
-                return Err(CameraError::Timeout("replay paused".into()));
-            }
-
-            self.mark_resumed(now);
-            let active_elapsed = now
-                .saturating_duration_since(started_at)
-                .saturating_sub(self.total_paused);
-            let desired_elapsed_s = event_elapsed_us as f64 / (speed as f64 * 1_000_000.0);
-            let remaining_s = desired_elapsed_s - active_elapsed.as_secs_f64();
-            if remaining_s <= 0.0 {
-                break;
-            }
-
-            thread::sleep(Duration::from_secs_f64(
-                remaining_s.min(THROTTLE_SLEEP_SLICE.as_secs_f64()),
-            ));
-        }
-
-        Ok(())
+        let event_elapsed_us = current_ts.saturating_sub(self.pacer.session_start_ts_us);
+        self.pacer
+            .throttle_elapsed(&self.controls, now, event_elapsed_us)
     }
 
     fn update_current_timestamp_from_packet(&mut self, bytes: &[u8]) {
@@ -666,10 +596,7 @@ impl RawFileCamera {
                 .current_timestamp_us
                 .store(last_timestamp_us, Ordering::Relaxed);
             if self.timestamp_hint_active {
-                self.session_start_ts_us = 0;
-                self.playback_started_at = None;
-                self.total_paused = Duration::ZERO;
-                self.paused_at = None;
+                self.pacer.clear_baseline();
                 self.timestamp_hint_active = false;
             }
         }
@@ -682,7 +609,7 @@ impl EventCamera for RawFileCamera {
     }
 
     fn start_streaming(&mut self) -> Result<()> {
-        self.playback_started_at.get_or_insert_with(Instant::now);
+        self.pacer.mark_started();
         Ok(())
     }
 
@@ -697,14 +624,7 @@ impl EventCamera for RawFileCamera {
 
 impl PacketStreamCamera for RawFileCamera {
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let now = Instant::now();
-        if self.controls.paused.load(Ordering::Relaxed) {
-            self.mark_paused(now);
-            thread::sleep(PAUSE_POLL_INTERVAL);
-            return Err(CameraError::Timeout("replay paused".into()));
-        }
-
-        self.mark_resumed(now);
+        self.pacer.check_paused(&self.controls)?;
         self.throttle_to_current_progress()?;
 
         let n = self.file.read(buf)?;
@@ -1085,8 +1005,8 @@ mod tests {
     use super::*;
 
     use std::{
-        env, fs,
-        time::{SystemTime, UNIX_EPOCH},
+        env, fs, thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     fn write_forward_fixture(path: &Path, timestamps: &[u64], triggers: bool) -> ReplayFileInfo {
@@ -1930,22 +1850,23 @@ mod tests {
         controls
             .current_timestamp_us
             .store(24_000, Ordering::Relaxed);
-        camera.session_start_ts_us = 2_000;
-        camera.playback_started_at = Some(Instant::now() - Duration::from_secs(2));
-        camera.paused_at = Some(Instant::now());
-        camera.total_paused = Duration::from_millis(250);
+        camera.pacer.session_start_ts_us = 2_000;
+        camera.pacer.playback_started_at = Some(Instant::now() - Duration::from_secs(2));
+        camera.pacer.paused_at = Some(Instant::now());
+        camera.pacer.total_paused = Duration::from_millis(250);
 
         controls.speed_epoch.fetch_add(1, Ordering::Relaxed);
         camera
             .throttle_to_current_progress()
             .expect("speed-change throttle reset must succeed");
 
-        assert_eq!(camera.session_start_ts_us, 24_000);
-        assert_eq!(camera.last_speed_epoch, 1);
-        assert_eq!(camera.total_paused, Duration::ZERO);
-        assert!(camera.paused_at.is_none());
+        assert_eq!(camera.pacer.session_start_ts_us, 24_000);
+        assert_eq!(camera.pacer.last_speed_epoch, 1);
+        assert_eq!(camera.pacer.total_paused, Duration::ZERO);
+        assert!(camera.pacer.paused_at.is_none());
         assert!(
             camera
+                .pacer
                 .playback_started_at
                 .expect("baseline must be reset")
                 .elapsed()
