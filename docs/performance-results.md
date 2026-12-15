@@ -353,4 +353,3 @@ Verification status for the complete request:
 - Conditional later changes retain their evidence gates; this work does not
   assert that arbitrary seeking, PGO, SIMD, new allocators or plugin concurrency
   are required or justified.
-
