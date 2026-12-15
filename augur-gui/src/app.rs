@@ -20,14 +20,15 @@ use augur_core::{
     camera::{DeviceInfo, EventCamera},
     config::{CameraConfig, GlobalSettingsConfig},
     decoded_replay::DecodedEventData,
+    io::{replay_pipeline_config, EventFormatRegistry, OpenedReplaySession, ReplaySourceHandle},
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::{
         sensor_telemetry_path, spawn_pipeline, CdEvent, Evt3CorePreviewDecoder, LiveEventSource,
         PipelineController, PipelineOptions, PipelineStatsSnapshot, PreviewFrame,
         SensorTelemetryOptions,
     },
-    replay::{align_relative_evt3_word_offset, RawFileCamera, ReplayControls, ReplayFileInfo},
-    DecodedEventFileCamera, PackedEventPreviewDecoder, PACKED_EVENT_RECORD_BYTES,
+    replay::{ReplayControls, ReplayFileInfo},
+    PACKED_EVENT_RECORD_BYTES,
 };
 use augur_event_types::{BackpressureBehavior, CursorId, CursorPolicy, ExternalTriggerEvent};
 use augur_plugin_api::{
@@ -726,18 +727,10 @@ struct SavedLiveState {
     camera_info: Option<DeviceInfo>,
 }
 
-struct OpenedReplay {
-    controller: PipelineController,
-    controls: ReplayControls,
-    info: ReplayFileInfo,
-    replay_info: DeviceInfo,
-    decoded_events: Option<DecodedEventData>,
-}
-
 struct ReplayOpenTask {
     path: PathBuf,
     saved_live_state: SavedLiveState,
-    rx: mpsc::Receiver<Result<OpenedReplay, String>>,
+    rx: mpsc::Receiver<Result<OpenedReplaySession, String>>,
     _cancel: ReplayOpenCancel,
 }
 
@@ -1435,7 +1428,7 @@ pub struct CameraApp {
     last_preview_process_at: Option<Instant>,
     replay_controls: Option<ReplayControls>,
     replay_file_info: Option<ReplayFileInfo>,
-    replay_decoded_events: Option<DecodedEventData>,
+    replay_source: Option<ReplaySourceHandle>,
     replay_paused: bool,
     replay_finished: bool,
     replay_pause_after_seek_frame: bool,
@@ -1688,7 +1681,7 @@ impl CameraApp {
             last_preview_process_at: None,
             replay_controls: None,
             replay_file_info: None,
-            replay_decoded_events: None,
+            replay_source: None,
             replay_paused: false,
             replay_finished: false,
             replay_pause_after_seek_frame: false,
@@ -3091,21 +3084,15 @@ impl CameraApp {
 
         let stream_label = python_ingress_dataset_label(&info);
         let replay_info = python_ingress_replay_info(&info, events.as_slice());
-        let events = Arc::new(events);
-        let (camera, controls) =
-            DecodedEventFileCamera::open_at(Arc::clone(&events), &replay_info, 0)
-                .map_err(|err| format!("Python ingress replay open failed: {err}"))?;
+        let events_data: DecodedEventData = Arc::new(events).into();
+        let source = ReplaySourceHandle::from_decoded_events(events_data, replay_info.clone());
 
         let mut options = PipelineOptions::preview_only(replay_info.width, replay_info.height);
         options.plugin_event_history = self.plugins_need_retained_event_history();
         let config = python_ingress_pipeline_config(&info, self.acq_time_ms, self.nm_per_pixel);
-        let controller = spawn_pipeline(
-            camera,
-            PackedEventPreviewDecoder::default(),
-            config.clone(),
-            options,
-        )
-        .map_err(|err| format!("Python ingress pipeline start failed: {err}"))?;
+        let (controller, controls) = source
+            .open_batch_pipeline(self.acq_time_ms, options)
+            .map_err(|err| format!("Python ingress replay open failed: {err}"))?;
         sync_acq_time_atomic(&controller.acq_time_us, self.acq_time_ms);
         self.sync_pipeline_requirements(&controller);
 
@@ -3140,7 +3127,7 @@ impl CameraApp {
         self.replay_path = Some(format!("Python: {stream_label}"));
         self.replay_controls = Some(controls);
         self.replay_file_info = Some(replay_info);
-        self.replay_decoded_events = Some(events.into());
+        self.replay_source = Some(source);
         self.replay_paused = true;
         self.replay_finished = false;
         self.replay_pause_after_seek_frame = true;
@@ -7440,8 +7427,9 @@ impl CameraApp {
 
         self.sync_config_global_from_runtime();
 
+        let extensions = EventFormatRegistry::default_registry().supported_read_extensions();
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Replay Files", &["raw", "csv", "bin", "npy", "h5", "hdf5"])
+            .add_filter("Replay Files", &extensions)
             .pick_file()
         else {
             return;
@@ -7453,108 +7441,53 @@ impl CameraApp {
             camera_info: self.camera_info.clone(),
         };
 
-        let extension = replay_file_extension(&path);
         let replay_acq_time_ms = self.acq_time_ms;
         let plugin_event_history = self.plugins_need_retained_event_history();
-        let open_result = match extension.as_deref() {
-            Some("raw") => match RawFileCamera::open(&path) {
-                Ok((camera, controls, info)) => {
-                    let replay_info = camera.device_info();
-                    let mut options = PipelineOptions::preview_only(info.width, info.height);
-                    options.plugin_event_history = plugin_event_history;
-                    spawn_pipeline(
-                        camera,
-                        Evt3CorePreviewDecoder::default(),
-                        replay_pipeline_config(&info, replay_acq_time_ms),
-                        options,
-                    )
-                    .map(|controller| OpenedReplay {
-                        controller,
-                        controls,
-                        info,
-                        replay_info,
-                        decoded_events: None,
-                    })
-                    .map_err(|err| format!("pipeline start failed: {err}"))
-                }
-                Err(err) => Err(format!("open replay file failed: {err}")),
-            },
-            Some("csv") | Some("bin") | Some("npy") | Some("h5") | Some("hdf5") => {
-                let (tx, rx) = mpsc::channel();
-                let path_for_thread = path.clone();
-                let cancel = Arc::new(AtomicBool::new(false));
-                let worker_cancel = Arc::clone(&cancel);
-                thread::spawn(move || {
-                    let result = match DecodedEventFileCamera::open_with_cancel(
-                        &path_for_thread,
-                        &worker_cancel,
-                    ) {
-                        Ok((camera, controls, info, decoded_events)) => {
-                            let replay_info = camera.device_info();
-                            let mut options =
-                                PipelineOptions::preview_only(info.width, info.height);
-                            options.plugin_event_history = plugin_event_history;
-                            spawn_pipeline(
-                                camera,
-                                PackedEventPreviewDecoder::default(),
-                                replay_pipeline_config(&info, replay_acq_time_ms),
-                                options,
-                            )
-                            .map(|controller| OpenedReplay {
-                                controller,
-                                controls,
-                                info,
-                                replay_info,
-                                decoded_events: Some(decoded_events),
-                            })
-                            .map_err(|err| format!("pipeline start failed: {err}"))
-                        }
-                        Err(err) => Err(format!("open replay file failed: {err}")),
-                    };
-                    let _ = tx.send(result);
-                });
-                self.replay_open_task = Some(ReplayOpenTask {
-                    path: path.clone(),
-                    saved_live_state,
-                    rx,
-                    _cancel: ReplayOpenCancel(cancel),
-                });
-                self.replay_notice = Some("Opening replay...".into());
-                self.last_error = None;
-                self.camera_status = format!(
-                    "Opening {}…",
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string())
-                );
-                return;
-            }
-            Some(ext) => Err(format!("unsupported replay file extension: .{ext}")),
-            None => Err("replay file is missing an extension".into()),
-        };
-        let opened = match open_result {
-            Ok(result) => result,
-            Err(err) => {
-                self.last_error = Some(err.clone());
-                self.toast_queue.push(err, crate::toast::ToastTone::Error);
-                return;
-            }
-        };
-        self.finish_opened_replay(path, saved_live_state, opened);
+        let (tx, rx) = mpsc::channel();
+        let path_for_thread = path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        thread::spawn(move || {
+            let mut options = PipelineOptions::preview_only(1, 1);
+            options.plugin_event_history = plugin_event_history;
+            let result = EventFormatRegistry::default_registry()
+                .open_replay_session(
+                    &path_for_thread,
+                    replay_acq_time_ms,
+                    options,
+                    Some(&worker_cancel),
+                )
+                .map_err(|err| format!("open replay file failed: {err}"));
+            let _ = tx.send(result);
+        });
+        self.replay_open_task = Some(ReplayOpenTask {
+            path: path.clone(),
+            saved_live_state,
+            rx,
+            _cancel: ReplayOpenCancel(cancel),
+        });
+        self.replay_notice = Some("Opening replay...".into());
+        self.last_error = None;
+        self.camera_status = format!(
+            "Opening {}…",
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        );
     }
 
     fn finish_opened_replay(
         &mut self,
         path: PathBuf,
         saved_live_state: SavedLiveState,
-        opened: OpenedReplay,
+        opened: OpenedReplaySession,
     ) {
-        let OpenedReplay {
+        let OpenedReplaySession {
             controller,
             controls,
             info,
-            replay_info,
-            decoded_events,
+            device_info: replay_info,
+            source,
         } = opened;
         let (display_config, display_mask_file, replay_notice) =
             self.load_replay_display_settings(&path, &info);
@@ -7585,7 +7518,7 @@ impl CameraApp {
         self.replay_path = Some(path.display().to_string());
         self.replay_controls = Some(controls);
         self.replay_file_info = Some(info);
-        self.replay_decoded_events = decoded_events;
+        self.replay_source = Some(source);
         self.replay_paused = false;
         self.replay_finished = false;
         self.replay_pause_after_seek_frame = false;
@@ -7606,12 +7539,7 @@ impl CameraApp {
             format!("Loaded replay: {filename}"),
             crate::toast::ToastTone::Success,
         );
-        self.camera_status = format!(
-            "Replaying {}.",
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string())
-        );
+        self.camera_status = format!("Replaying {filename}.");
     }
 
     fn poll_replay_open_task(&mut self) {
@@ -7647,24 +7575,9 @@ impl CameraApp {
     }
 
     fn current_export_event_source(&self) -> Result<ExportEventSource, String> {
-        if let Some(events) = &self.replay_decoded_events {
-            return Ok(ExportEventSource::Decoded(events.clone()));
-        }
-
-        let path = self
-            .replay_path
-            .as_ref()
-            .map(PathBuf::from)
-            .ok_or_else(|| "replay path is missing".to_owned())?;
-        let info = self
-            .replay_file_info
-            .as_ref()
-            .ok_or_else(|| "replay file metadata is missing".to_owned())?;
-
-        Ok(ExportEventSource::RawEvt3 {
-            path,
-            data_offset: info.data_offset,
-        })
+        self.replay_source
+            .clone()
+            .ok_or_else(|| "replay source is missing".to_owned())
     }
 
     fn open_tiff_stack_export_dialog(&mut self) {
@@ -8387,15 +8300,11 @@ impl CameraApp {
     }
 
     fn reopen_replay_at_fraction(&mut self, fraction: f32, desired_paused: bool) {
-        let Some(path) = self.replay_path.as_ref().map(PathBuf::from) else {
-            self.last_error = Some("replay path is missing".into());
+        let Some(source) = self.replay_source.clone() else {
+            self.last_error = Some("replay source is missing".into());
             return;
         };
-        let Some(info) = self.replay_file_info.clone() else {
-            self.last_error = Some("replay file metadata is missing".into());
-            return;
-        };
-        let decoded_events = self.replay_decoded_events.clone();
+        let info = source.info().clone();
         self.clear_replay_frame_history();
 
         if let Some(controller) = self.controller.take() {
@@ -8406,7 +8315,6 @@ impl CameraApp {
             }
         }
 
-        let data_len = info.data_len();
         let fraction = fraction.clamp(0.0, 1.0);
         let target_time_us = replay_time_from_fraction(fraction, info.total_duration_us);
         let target_timestamp_us = info.first_timestamp_us.saturating_add(target_time_us);
@@ -8424,44 +8332,11 @@ impl CameraApp {
         };
         let decode_time_us = target_time_us.saturating_sub(lookback_us);
         let decode_fraction = replay_fraction_from_time(decode_time_us, info.total_duration_us);
-        let target_rel = ((data_len as f64 * decode_fraction as f64) as u64).min(data_len);
-        let reopen_result = if let Some(decoded_events) = decoded_events {
-            let target_byte = target_rel - (target_rel % PACKED_EVENT_RECORD_BYTES as u64);
-            match DecodedEventFileCamera::open_at(decoded_events, &info, target_byte) {
-                Ok((camera, controls)) => {
-                    let mut options = PipelineOptions::preview_only(info.width, info.height);
-                    options.plugin_event_history = self.plugins_need_retained_event_history();
-                    spawn_pipeline(
-                        camera,
-                        PackedEventPreviewDecoder::default(),
-                        replay_pipeline_config(&info, self.acq_time_ms),
-                        options,
-                    )
-                    .map(|controller| (controller, controls))
-                    .map_err(|err| format!("seek pipeline start failed: {err}"))
-                }
-                Err(err) => Err(format!("seek failed: {err}")),
-            }
-        } else {
-            let target_data_bytes = align_relative_evt3_word_offset(target_rel);
-            let target_byte = info.data_offset + target_data_bytes;
-            let timestamp_hint_us = info.estimated_timestamp_us_for_data_bytes(target_data_bytes);
-            match RawFileCamera::open_at(&path, &info, target_byte) {
-                Ok((camera, controls)) => {
-                    let mut options = PipelineOptions::preview_only(info.width, info.height);
-                    options.plugin_event_history = self.plugins_need_retained_event_history();
-                    spawn_pipeline(
-                        camera,
-                        Evt3CorePreviewDecoder::with_expected_timestamp(timestamp_hint_us),
-                        replay_pipeline_config(&info, self.acq_time_ms),
-                        options,
-                    )
-                    .map(|controller| (controller, controls))
-                    .map_err(|err| format!("seek pipeline start failed: {err}"))
-                }
-                Err(err) => Err(format!("seek failed: {err}")),
-            }
-        };
+        let mut options = PipelineOptions::preview_only(info.width, info.height);
+        options.plugin_event_history = self.plugins_need_retained_event_history();
+        let reopen_result = source
+            .reopen_at_fraction(decode_fraction, self.acq_time_ms, options)
+            .map_err(|err| format!("seek pipeline start failed: {err}"));
         let (controller, controls) = match reopen_result {
             Ok(result) => result,
             Err(err) => {
@@ -8508,9 +8383,13 @@ impl CameraApp {
         self.with_active_viewer_mut(ViewerState::clear_session_state);
         self.camera_status = format!(
             "Replaying {}.",
-            path.file_name()
+            self.replay_path
+                .as_deref()
+                .map(Path::new)
+                .and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string())
+                .or_else(|| self.replay_path.clone())
+                .unwrap_or_else(|| "stream".to_owned())
         );
         self.preview_renderer.reset();
         self.investigation_scene_cache = None;
@@ -8534,7 +8413,7 @@ impl CameraApp {
     fn clear_replay_state(&mut self) {
         self.replay_controls = None;
         self.replay_file_info = None;
-        self.replay_decoded_events = None;
+        self.replay_source = None;
         self.replay_paused = false;
         self.replay_finished = false;
         self.replay_pause_after_seek_frame = false;
@@ -12642,19 +12521,6 @@ fn analysis_info_color() -> egui::Color32 {
     crate::theme::Palette::light().status_info
 }
 
-fn replay_pipeline_config(info: &ReplayFileInfo, acq_time_ms: u64) -> CameraConfig {
-    let mut config = CameraConfig::default();
-    config.roi.width = info.width;
-    config.roi.height = info.height;
-    config.global.sensor_width = info.width;
-    config.global.sensor_height = info.height;
-    config.global.acq_time_ms = acq_time_ms.max(1);
-    if let Some(pixel_pitch_nm) = info.metadata.pixel_pitch_nm {
-        config.global.nm_per_pixel = pixel_pitch_nm;
-    }
-    config
-}
-
 fn python_ingress_pipeline_config(
     info: &PythonIngressDatasetInfo,
     acq_time_ms: u64,
@@ -12762,12 +12628,6 @@ fn python_ingress_replay_info(
         first_timestamp_us,
         nominal_bytes_per_sec,
     }
-}
-
-fn replay_file_extension(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
 }
 
 fn replay_config_path(raw_path: &Path) -> Option<PathBuf> {

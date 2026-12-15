@@ -5,14 +5,14 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use augur_event_types::{EventChunk, EventSource, FetchError};
+use augur_event_types::{CompactEvent, EventBatch, EventChunk, EventSource, FetchError};
 
 use crate::{
     camera::{DeviceInfo, EventCamera, PacketStreamCamera},
     config::CameraConfig,
     metadata::RecordingMetadata,
     pacing::ReplayPacer,
-    pipeline::{CdEvent, PreviewDecoder},
+    pipeline::{CdEvent, EventBatchReader, PreviewDecoder},
     replay::{ReplayControls, ReplayFileInfo},
     CameraError, Result,
 };
@@ -247,6 +247,46 @@ impl PacketStreamCamera for DecodedEventFileCamera {
             Ordering::Relaxed,
         );
         Ok(bytes_to_write)
+    }
+}
+
+impl EventBatchReader for DecodedEventFileCamera {
+    fn start(&mut self) -> Result<()> {
+        self.pacer.mark_started();
+        Ok(())
+    }
+
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+        const BATCH_EVENTS: usize = 4_096;
+        out.clear();
+        self.pacer.check_paused(&self.controls)?;
+
+        if self.event_idx >= self.events.len() {
+            return Ok(false);
+        }
+
+        self.throttle_to_current_progress()?;
+
+        let count = (self.events.len() - self.event_idx).min(BATCH_EVENTS);
+        let mut last_timestamp = self.controls.first_timestamp_us;
+        self.events
+            .visit_events(self.event_idx, self.event_idx + count, |events| {
+                out.events.reserve(events.len());
+                for event in events {
+                    out.events.push(CompactEvent::from(*event));
+                    last_timestamp = event.timestamp;
+                }
+            })?;
+
+        self.event_idx += count;
+        self.controls
+            .current_timestamp_us
+            .store(last_timestamp, Ordering::Relaxed);
+        self.controls.bytes_read.store(
+            self.event_idx as u64 * PACKED_EVENT_RECORD_BYTES as u64,
+            Ordering::Relaxed,
+        );
+        Ok(true)
     }
 }
 
@@ -1097,7 +1137,11 @@ mod tests {
         bytes.push(0);
         bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&header);
-        for (x, y, p, t) in [(1_u16, 2_u16, -1_i16, 100_i64), (3, 4, 0, 200), (5, 6, 1, 300)] {
+        for (x, y, p, t) in [
+            (1_u16, 2_u16, -1_i16, 100_i64),
+            (3, 4, 0, 200),
+            (5, 6, 1, 300),
+        ] {
             bytes.extend_from_slice(&x.to_le_bytes());
             bytes.extend_from_slice(&y.to_le_bytes());
             bytes.extend_from_slice(&p.to_le_bytes());

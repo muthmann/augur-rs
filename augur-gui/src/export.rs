@@ -1,14 +1,11 @@
 use std::{
     fs::File,
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    io::{BufWriter, Seek, Write},
+    path::PathBuf,
 };
 
-use augur_core::{
-    config::RoiConfig,
-    decoded_replay::DecodedEventData,
-    pipeline::{CdEvent, Evt3CorePreviewDecoder, PreviewDecoder, BUF_SIZE},
-};
+use augur_core::{config::RoiConfig, io::ReplaySourceHandle, pipeline::CdEvent};
+use augur_event_types::EventBatch;
 use tiff::encoder::{colortype::Gray16, TiffEncoder};
 
 #[derive(Debug, Clone)]
@@ -22,11 +19,7 @@ pub(crate) struct TiffStackExportParams {
     pub(crate) height: u16,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum ExportEventSource {
-    Decoded(DecodedEventData),
-    RawEvt3 { path: PathBuf, data_offset: u64 },
-}
+pub(crate) type ExportEventSource = ReplaySourceHandle;
 
 pub(crate) fn estimate_tiff_stack_frames(start_us: u64, end_us: u64, acq_time_us: u64) -> usize {
     if end_us <= start_us || acq_time_us == 0 {
@@ -50,21 +43,18 @@ pub(crate) fn export_tiff_stack(
     let writer = BufWriter::new(file);
     let mut exporter = TiffStackWriter::new(writer, validated)?;
 
-    match source {
-        ExportEventSource::Decoded(events) => {
-            'chunks: for start in (0..events.len()).step_by(16_384) {
-                let chunk = events
-                    .read_events(start, (start + 16_384).min(events.len()))
-                    .map_err(|err| format!("reading decoded export events failed: {err}"))?;
-                for event in chunk {
-                    if !exporter.process_event(event)? {
-                        break 'chunks;
-                    }
-                }
+    let mut reader = source
+        .open_reader(None)
+        .map_err(|err| format!("opening export source failed: {err}"))?;
+    let mut batch = EventBatch::default();
+    'chunks: while reader
+        .read_next_batch(16_384, &mut batch)
+        .map_err(|err| format!("reading export events failed: {err}"))?
+    {
+        for event in batch.events.iter().copied().map(CdEvent::from) {
+            if !exporter.process_event(event)? {
+                break 'chunks;
             }
-        }
-        ExportEventSource::RawEvt3 { path, data_offset } => {
-            export_raw_evt3_events(&path, data_offset, &mut exporter)?;
         }
     }
 
@@ -225,46 +215,6 @@ where
     }
 }
 
-fn export_raw_evt3_events<W>(
-    path: &Path,
-    data_offset: u64,
-    exporter: &mut TiffStackWriter<W>,
-) -> Result<(), String>
-where
-    W: Write + Seek,
-{
-    let mut file =
-        File::open(path).map_err(|err| format!("opening {} failed: {err}", path.display()))?;
-    file.seek(SeekFrom::Start(data_offset))
-        .map_err(|err| format!("seeking {} failed: {err}", path.display()))?;
-
-    let mut decoder = Evt3CorePreviewDecoder::default();
-    let mut read_buf = vec![0_u8; BUF_SIZE];
-    let mut events = Vec::new();
-    loop {
-        let bytes_read = file
-            .read(&mut read_buf)
-            .map_err(|err| format!("reading {} failed: {err}", path.display()))?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        decoder
-            .decode_bytes(&read_buf[..bytes_read], &mut events)
-            .map_err(|err| format!("decoding {} failed: {err}", path.display()))?;
-        for event in events.iter().copied() {
-            if !exporter.process_event(event)? {
-                return Ok(());
-            }
-        }
-    }
-
-    decoder
-        .finish_stream()
-        .map_err(|err| format!("finalizing {} decode failed: {err}", path.display()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -280,7 +230,9 @@ mod tests {
     use super::{
         estimate_tiff_stack_frames, export_tiff_stack, ExportEventSource, TiffStackExportParams,
     };
-    use augur_core::{config::RoiConfig, pipeline::CdEvent};
+    use augur_core::{
+        config::RoiConfig, metadata::RecordingMetadata, pipeline::CdEvent, replay::ReplayFileInfo,
+    };
 
     #[test]
     fn estimated_frame_count_rounds_up_partial_windows() {
@@ -321,8 +273,21 @@ mod tests {
             height: 3,
         };
 
-        let frame_count =
-            export_tiff_stack(ExportEventSource::Decoded(events.into()), &params).unwrap();
+        let info = ReplayFileInfo {
+            file_size: 0,
+            data_offset: 0,
+            width: 4,
+            height: 3,
+            metadata: RecordingMetadata::default(),
+            total_duration_us: 100_000,
+            first_timestamp_us: 0,
+            nominal_bytes_per_sec: None,
+        };
+        let frame_count = export_tiff_stack(
+            ExportEventSource::from_decoded_events(events.into(), info),
+            &params,
+        )
+        .unwrap();
         assert_eq!(frame_count, 2);
 
         let mut decoder = Decoder::new(BufReader::new(File::open(&output_path).unwrap())).unwrap();
@@ -344,6 +309,59 @@ mod tests {
         assert_eq!(pages[0], vec![0, 0, 0, 1]);
         assert_eq!(pages[1], vec![1, 0, 0, 0]);
 
+        fs::remove_file(output_path).unwrap();
+    }
+
+    #[test]
+    fn raw_export_writes_multi_page_tiff_via_format_registry() {
+        let raw_path = std::env::temp_dir().join(format!(
+            "raw_export_input_{}_{}.raw",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output_path = unique_temp_path("raw_stack");
+        let mut raw_bytes =
+            b"% format EVT3;width=4;height=4\n% geometry 4x4\n% evt 3.0\n% end\n".to_vec();
+        let words: [u16; 7] = [
+            0x8000,                 // TIME_HIGH = 0
+            0x6000 | 10,            // TIME_LOW = 10
+            1,                      // ADDR_Y = 1
+            0x2000 | (1 << 11) | 2, // ADDR_X = 2, ON
+            0x6000 | 60,            // TIME_LOW = 60
+            2,                      // ADDR_Y = 2
+            0x2000 | 3,             // ADDR_X = 3, OFF
+        ];
+        for word in words {
+            raw_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        fs::write(&raw_path, raw_bytes).unwrap();
+
+        let session = augur_core::io::EventFormatRegistry::default_registry()
+            .open_replay_session(
+                &raw_path,
+                50,
+                augur_core::pipeline::PipelineOptions::preview_only(4, 4),
+                None,
+            )
+            .unwrap();
+        session.controller.shutdown().unwrap();
+
+        let params = TiffStackExportParams {
+            acq_time_us: 50,
+            start_us: 0,
+            end_us: 100,
+            roi: None,
+            output_path: output_path.clone(),
+            width: 4,
+            height: 4,
+        };
+        let frame_count = export_tiff_stack(session.source, &params).unwrap();
+        assert_eq!(frame_count, 2);
+
+        fs::remove_file(raw_path).unwrap();
         fs::remove_file(output_path).unwrap();
     }
 

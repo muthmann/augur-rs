@@ -211,7 +211,7 @@ impl DecodedEventData {
         }
     }
 
-    pub(super) fn visit_events(
+    pub(crate) fn visit_events(
         &self,
         start: usize,
         end: usize,
@@ -1081,7 +1081,11 @@ mod tests {
         bytes.push(0);
         bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&header);
-        for (x, y, p, t) in [(1_u16, 2_u16, -1_i16, 100_i64), (3, 4, 0, 200), (5, 6, 1, 300)] {
+        for (x, y, p, t) in [
+            (1_u16, 2_u16, -1_i16, 100_i64),
+            (3, 4, 0, 200),
+            (5, 6, 1, 300),
+        ] {
             bytes.extend_from_slice(&x.to_le_bytes());
             bytes.extend_from_slice(&y.to_le_bytes());
             bytes.extend_from_slice(&p.to_le_bytes());
@@ -1089,7 +1093,8 @@ mod tests {
             bytes.extend_from_slice(&t.to_le_bytes());
         }
         std::fs::write(&npy_path, bytes).unwrap();
-        let (npy_data, width, height) = open_with_limit(&npy_path, &AtomicBool::new(false), 0).unwrap();
+        let (npy_data, width, height) =
+            open_with_limit(&npy_path, &AtomicBool::new(false), 0).unwrap();
         assert_eq!((width, height), (6, 7));
         let loaded_npy = npy_data.read_events(0, 3).unwrap();
         assert!(!loaded_npy[0].polarity);

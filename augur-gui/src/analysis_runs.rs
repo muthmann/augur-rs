@@ -511,8 +511,10 @@ impl AnalysisDialog {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Browse…").clicked() {
+                    let extensions = augur_core::io::EventFormatRegistry::default_registry()
+                        .supported_read_extensions();
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Replay Files", &["raw", "csv", "bin", "npy", "h5", "hdf5"])
+                        .add_filter("Replay Files", &extensions)
                         .pick_file()
                     {
                         self.set_input(path, None, next_run_id);

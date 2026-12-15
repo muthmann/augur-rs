@@ -10,11 +10,11 @@ use std::{
 };
 
 use augur_core::{
-    decoded_replay::{DecodedEventFileCamera, DecodedReplayEventSource},
+    io::{EventFormatRegistry, EventReader},
     pipeline::accumulate_compact_analysis_frame,
-    replay::{RawFileCamera, RawReplayReadStats, RawReplayReader, ReplayFileInfo},
+    replay::{RawReplayReadStats, ReplayFileInfo},
 };
-use augur_event_types::{CompactEvent, EventSource, ExternalTriggerEvent, FetchError};
+use augur_event_types::{CompactEvent, ExternalTriggerEvent, FetchError};
 use augur_plugin_api::{
     ExecutionContext, ExecutionMode, GlobalSettings, HostDatasetKind, Image2dV1, PluginInput,
     PluginRuntimeRole, Series1dV1, TableColumnValues, TableDatasetV1, TableSchema,
@@ -169,17 +169,8 @@ pub struct OfflineAnalysisSummary {
     pub raw_read_stats: Option<RawReplayReadStats>,
 }
 
-enum OfflineInput {
-    Decoded {
-        source: DecodedReplayEventSource,
-        info: ReplayFileInfo,
-        first_event_ts_us: u64,
-        last_event_ts_us: u64,
-    },
-    Raw {
-        source: Box<RawReplayReader>,
-        info: ReplayFileInfo,
-    },
+struct OfflineInput {
+    reader: Box<dyn EventReader>,
 }
 
 impl OfflineInput {
@@ -191,72 +182,25 @@ impl OfflineInput {
         if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
             return Err("offline analysis cancelled".into());
         }
-        match path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("raw") => {
-                let (_camera, _controls, info) = RawFileCamera::open(path)
-                    .map_err(|err| format!("opening raw replay failed: {err}"))?;
-                Ok(Self::Raw {
-                    source: Box::new(
-                        RawReplayReader::open(path, &info)
-                            .map_err(|err| format!("opening RAW analysis reader failed: {err}"))?,
-                    ),
-                    info,
-                })
-            }
-            _ => {
-                let opened = match stop {
-                    Some(stop) => DecodedEventFileCamera::open_with_cancel(path, stop),
-                    None => DecodedEventFileCamera::open(path),
-                };
-                let (_camera, _controls, info, events) =
-                    opened.map_err(|err| format!("opening decoded replay failed: {err}"))?;
-                let first_event_ts_us = events
-                    .first()
-                    .map(|event| event.timestamp)
-                    .ok_or_else(|| "decoded replay contains no events".to_owned())?;
-                let last_event_ts_us = events
-                    .last()
-                    .map(|event| event.timestamp)
-                    .unwrap_or(first_event_ts_us);
-                Ok(Self::Decoded {
-                    source: DecodedReplayEventSource::new(events),
-                    info,
-                    first_event_ts_us,
-                    last_event_ts_us,
-                })
-            }
+        let reader = EventFormatRegistry::default_registry()
+            .open_reader(path, stop)
+            .map_err(|err| format!("opening replay failed: {err}"))?;
+        if reader.event_count() == Some(0) {
+            return Err("decoded replay contains no events".into());
         }
+        Ok(Self { reader })
     }
 
     fn info(&self) -> &ReplayFileInfo {
-        match self {
-            Self::Decoded { info, .. } | Self::Raw { info, .. } => info,
-        }
+        self.reader.info()
     }
 
     fn first_event_ts_us(&self) -> u64 {
-        match self {
-            Self::Decoded {
-                first_event_ts_us, ..
-            } => *first_event_ts_us,
-            Self::Raw { info, .. } => info.first_timestamp_us,
-        }
+        self.reader.first_event_ts_us()
     }
 
     fn last_event_ts_us(&self) -> u64 {
-        match self {
-            Self::Decoded {
-                last_event_ts_us, ..
-            } => *last_event_ts_us,
-            Self::Raw { info, .. } => info
-                .first_timestamp_us
-                .saturating_add(info.total_duration_us),
-        }
+        self.reader.last_event_ts_us()
     }
 
     fn fetch_half_open(
@@ -268,15 +212,7 @@ impl OfflineInput {
         if start_us >= end_us {
             return Ok((Vec::new(), Vec::new()));
         }
-        let inclusive_end = end_us.saturating_sub(1);
-        let chunk = match self {
-            Self::Decoded { source, .. } => match stop {
-                Some(stop) => source.fetch_range_with_cancel(start_us, inclusive_end, stop),
-                None => source.fetch_range(start_us, inclusive_end),
-            },
-            Self::Raw { source, .. } => source.fetch_half_open(start_us, end_us, stop),
-        };
-        match chunk {
+        match self.reader.fetch_half_open(start_us, end_us, stop) {
             Ok(chunk) => {
                 let events = chunk
                     .events
@@ -301,10 +237,7 @@ impl OfflineInput {
     }
 
     fn raw_read_stats(&self) -> Option<RawReplayReadStats> {
-        match self {
-            Self::Raw { source, .. } => Some(source.read_stats()),
-            Self::Decoded { .. } => None,
-        }
+        self.reader.raw_read_stats()
     }
 }
 
@@ -849,6 +782,8 @@ fn slugify(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use augur_core::replay::RawFileCamera;
+    use augur_event_types::EventSource;
     use std::{
         fs,
         path::{Path, PathBuf},

@@ -9,7 +9,9 @@ use std::{
     },
 };
 
-use augur_event_types::{CompactEvent, EventChunk, EventSource, ExternalTriggerEvent, FetchError};
+use augur_event_types::{
+    CompactEvent, EventBatch, EventChunk, EventSource, ExternalTriggerEvent, FetchError,
+};
 use evt3_core::{EventSink, Evt3Decoder};
 
 use crate::{
@@ -207,6 +209,36 @@ impl RawReplayReader {
 
     pub fn read_stats(&self) -> RawReplayReadStats {
         self.stats
+    }
+
+    /// Stream the next bounded batch of decoded events and triggers sequentially.
+    pub fn read_next_batch(&mut self, max_events: usize, out: &mut EventBatch) -> Result<bool> {
+        out.clear();
+        let max_events = max_events.max(1);
+        while self.events.is_empty() && self.triggers.is_empty() && !self.eof {
+            self.read_block(None).map_err(|err| match err {
+                FetchError::Io(io) => CameraError::Io(io),
+                other => CameraError::Other(other.to_string()),
+            })?;
+        }
+        if self.events.is_empty() && self.triggers.is_empty() {
+            return Ok(false);
+        }
+        let take_events = self.events.len().min(max_events);
+        out.events.extend(self.events.drain(..take_events));
+        if self.events.is_empty() {
+            out.triggers.extend(self.triggers.drain(..));
+        } else if let Some(last_ts) = out.events.last().map(|event| event.timestamp_us()) {
+            while self
+                .triggers
+                .front()
+                .is_some_and(|trigger| trigger.timestamp_us <= last_ts)
+            {
+                out.triggers
+                    .push(self.triggers.pop_front().expect("front exists"));
+            }
+        }
+        Ok(true)
     }
 
     /// Fetch `[start_us, end_us)`, consuming earlier observations.

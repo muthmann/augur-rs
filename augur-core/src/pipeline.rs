@@ -13,8 +13,9 @@ use std::{
 };
 
 use augur_event_types::{
-    BackpressureBehavior, CompactEvent, ConsumerCursor, CursorId, CursorPolicy, EventChunk,
-    EventRing, EventSource, ExternalTriggerEvent, FetchError, FrameWindowEntry, RingAppendError,
+    BackpressureBehavior, CompactEvent, ConsumerCursor, CursorId, CursorPolicy, EventBatch,
+    EventChunk, EventRing, EventSource, ExternalTriggerEvent, FetchError, FrameWindowEntry,
+    RingAppendError,
 };
 use crossbeam_channel::{
     bounded, select, Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError,
@@ -351,6 +352,22 @@ pub trait PreviewDecoder: Send + 'static {
         let _ = bytes;
         0
     }
+}
+
+/// Streaming reader yielding already-decoded event batches directly into the
+/// preview/analysis pipeline without intermediate wire-format serialization.
+pub trait EventBatchReader: Send {
+    fn start(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Fill `out` with the next decoded batch. Returns `Ok(false)` at EOF, or
+    /// `Err(CameraError::Timeout(_))` when paused/idle so the worker polls stop.
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool>;
 }
 
 #[derive(Debug, Default)]
@@ -2206,6 +2223,334 @@ impl PipelineController {
     }
 }
 
+struct PreviewAccumulator {
+    width: u16,
+    height: u16,
+    pixel_count: usize,
+    frame_events: Vec<CdEvent>,
+    pending_triggers: Vec<ExternalTriggerEvent>,
+    frame_buffers: PreviewFrameBuffers,
+    on_count: u64,
+    off_count: u64,
+    frame_start_ts: Option<u64>,
+    last_event_ts: Option<u64>,
+    frame_tx: Sender<PreviewFrame>,
+    stats_preview: Arc<Mutex<PipelineStatsInner>>,
+    event_source_preview: LiveEventSource,
+    recording_event_cursor: Option<CursorId>,
+    acq_preview: Arc<AtomicU64>,
+    raw_events_preview: Arc<AtomicBool>,
+}
+
+impl PreviewAccumulator {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        width: u16,
+        height: u16,
+        frame_tx: Sender<PreviewFrame>,
+        stats_preview: Arc<Mutex<PipelineStatsInner>>,
+        event_source_preview: LiveEventSource,
+        recording_event_cursor: Option<CursorId>,
+        acq_preview: Arc<AtomicU64>,
+        raw_events_preview: Arc<AtomicBool>,
+    ) -> Self {
+        let pixel_count = width as usize * height as usize;
+        Self {
+            width,
+            height,
+            pixel_count,
+            frame_events: Vec::with_capacity(8_192),
+            pending_triggers: Vec::with_capacity(64),
+            frame_buffers: take_preview_frame_buffers(pixel_count),
+            on_count: 0,
+            off_count: 0,
+            frame_start_ts: None,
+            last_event_ts: None,
+            frame_tx,
+            stats_preview,
+            event_source_preview,
+            recording_event_cursor,
+            acq_preview,
+            raw_events_preview,
+        }
+    }
+
+    fn push_cd_and_triggers(
+        &mut self,
+        events: &[CdEvent],
+        packet_triggers: &[ExternalTriggerEvent],
+    ) {
+        self.pending_triggers.extend_from_slice(packet_triggers);
+        if let Ok(mut s) = self.stats_preview.lock() {
+            let now = Instant::now();
+            s.record_packet(now, 0, events.len() as u64);
+            s.record_triggers(now, packet_triggers.len());
+            let first = events
+                .first()
+                .map(|event| event.timestamp)
+                .into_iter()
+                .chain(packet_triggers.first().map(|t| t.timestamp_us))
+                .min();
+            let last = events
+                .last()
+                .map(|event| event.timestamp)
+                .into_iter()
+                .chain(packet_triggers.last().map(|t| t.timestamp_us))
+                .max();
+            if let (Some(first), Some(last)) = (first, last) {
+                s.record_event_timestamps(first, last);
+            }
+        }
+        let dropped = bound_pending_triggers(&mut self.pending_triggers);
+        if dropped > 0 {
+            if let Ok(mut s) = self.stats_preview.lock() {
+                s.record_dropped_triggers(dropped);
+            }
+        }
+        let accumulate_started = Instant::now();
+        let capture_raw_events = self.raw_events_preview.load(Ordering::Relaxed);
+        for ev in events {
+            if ev.x >= self.width || ev.y >= self.height {
+                continue;
+            }
+            if capture_raw_events {
+                self.frame_events.push(*ev);
+            }
+            let idx = ev.y as usize * self.width as usize + ev.x as usize;
+            let old_total = self.frame_buffers.pixels[idx];
+            let new_total = old_total.saturating_add(1);
+            self.frame_buffers.pixels[idx] = new_total;
+            transition_histogram_bin(
+                &mut self.frame_buffers.total_histogram,
+                old_total,
+                new_total,
+            );
+            let old_on = self.frame_buffers.pixels_on[idx];
+            let old_off = self.frame_buffers.pixels_off[idx];
+            if ev.polarity {
+                self.frame_buffers.pixels_on[idx] = old_on.saturating_add(1);
+                self.on_count += 1;
+            } else {
+                self.frame_buffers.pixels_off[idx] = old_off.saturating_add(1);
+                self.off_count += 1;
+            }
+            let new_on = self.frame_buffers.pixels_on[idx];
+            let new_off = self.frame_buffers.pixels_off[idx];
+            transition_histogram_bin(
+                &mut self.frame_buffers.signed_histogram,
+                old_on.abs_diff(old_off),
+                new_on.abs_diff(new_off),
+            );
+            self.frame_start_ts.get_or_insert(ev.timestamp);
+            self.last_event_ts = Some(ev.timestamp);
+
+            if self.frame_start_ts.is_some_and(|t0| {
+                ev.timestamp.saturating_sub(t0) >= self.acq_preview.load(Ordering::Relaxed)
+            }) {
+                emit_preview_frame(
+                    &self.frame_tx,
+                    &self.stats_preview,
+                    &self.event_source_preview,
+                    self.recording_event_cursor,
+                    &mut self.frame_buffers,
+                    &mut self.frame_events,
+                    &mut self.pending_triggers,
+                    capture_raw_events,
+                    &mut self.on_count,
+                    &mut self.off_count,
+                    &mut self.frame_start_ts,
+                    self.width,
+                    self.height,
+                    self.pixel_count,
+                    ev.timestamp,
+                );
+            }
+        }
+        let accumulate_elapsed = accumulate_started.elapsed();
+        if let Ok(mut s) = self.stats_preview.lock() {
+            s.record_preview_accumulate_time(accumulate_elapsed);
+        }
+    }
+
+    fn flush_eof(&mut self, trailing_triggers: &[ExternalTriggerEvent]) {
+        self.pending_triggers.extend_from_slice(trailing_triggers);
+        if self.frame_start_ts.is_none() {
+            self.frame_start_ts = self.pending_triggers.first().map(|t| t.timestamp_us);
+        }
+        if let (Some(t0), false) = (self.frame_start_ts, self.pending_triggers.is_empty()) {
+            let window_end_us = self
+                .pending_triggers
+                .last()
+                .map(|t| t.timestamp_us)
+                .into_iter()
+                .chain(self.last_event_ts)
+                .max()
+                .unwrap_or(t0)
+                .max(t0);
+            emit_preview_frame(
+                &self.frame_tx,
+                &self.stats_preview,
+                &self.event_source_preview,
+                self.recording_event_cursor,
+                &mut self.frame_buffers,
+                &mut self.frame_events,
+                &mut self.pending_triggers,
+                self.raw_events_preview.load(Ordering::Relaxed),
+                &mut self.on_count,
+                &mut self.off_count,
+                &mut self.frame_start_ts,
+                self.width,
+                self.height,
+                self.pixel_count,
+                window_end_us,
+            );
+        }
+    }
+}
+
+pub fn spawn_batch_pipeline<R>(
+    mut reader: R,
+    initial_config: CameraConfig,
+    options: PipelineOptions,
+) -> Result<PipelineController>
+where
+    R: EventBatchReader + 'static,
+{
+    initial_config.validate(options.sensor_width, options.sensor_height)?;
+    if options.output_path.is_some() {
+        return Err(CameraError::Config(
+            "decoded batch pipeline does not write raw EVT3 recordings".into(),
+        ));
+    }
+    if options.sensor_telemetry.is_some() {
+        return Err(CameraError::Config(
+            "sensor telemetry requires a camera with an independent control thread".into(),
+        ));
+    }
+
+    let PipelineOptions {
+        sensor_width,
+        sensor_height,
+        event_ring_capacity_events,
+        plugin_event_history,
+        ..
+    } = options;
+
+    let (preview_shutdown_tx, _preview_shutdown_rx) = bounded::<()>(1);
+    let (frame_tx, frame_rx) = bounded::<PreviewFrame>(PREVIEW_FRAME_QUEUE_CAPACITY);
+    let (settings_tx, _settings_rx) = bounded::<CameraConfig>(8);
+    let (tracked_settings_tx, _tracked_settings_rx) = bounded::<CameraSettingsUpdate>(8);
+    let (error_tx, error_rx) = bounded::<String>(32);
+
+    let acq_time_us = Arc::new(AtomicU64::new(
+        initial_config
+            .global
+            .acq_time_ms
+            .max(1)
+            .saturating_mul(1_000),
+    ));
+    let raw_events_needed = Arc::new(AtomicBool::new(false));
+    let sensor_monitoring_needed = Arc::new(AtomicBool::new(false));
+    let next_configuration_generation = Arc::new(AtomicU64::new(0));
+    let sensor_monitoring = Arc::new(Mutex::new(None::<SensorMonitoringState>));
+    let sensor_telemetry_state = Arc::new(Mutex::new(SensorTelemetrySnapshot::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(Mutex::new(PipelineStatsInner::new()));
+    let event_source = LiveEventSource::with_capacity(event_ring_capacity_events);
+    let plugin_event_cursor = plugin_event_history.then(|| {
+        event_source.register_cursor(
+            "plugin-runtime",
+            CursorPolicy::Lossless {
+                backpressure: BackpressureBehavior::FailLoud,
+            },
+        )
+    });
+
+    let stop_worker = Arc::clone(&stop);
+    let stats_worker = Arc::clone(&stats);
+    let acq_worker = Arc::clone(&acq_time_us);
+    let raw_events_worker = Arc::clone(&raw_events_needed);
+    let error_worker = error_tx.clone();
+    let event_source_worker = event_source.clone();
+
+    let worker_thread = thread::spawn(move || {
+        if let Err(err) = reader.start() {
+            report_pipeline_error(
+                &error_worker,
+                &stop_worker,
+                "stream",
+                format!("batch stream start failed: {err}"),
+            );
+            return;
+        }
+
+        let mut accumulator = PreviewAccumulator::new(
+            sensor_width,
+            sensor_height,
+            frame_tx,
+            stats_worker,
+            event_source_worker,
+            None,
+            acq_worker,
+            raw_events_worker,
+        );
+        let mut batch = EventBatch::default();
+        let mut cd_events = Vec::<CdEvent>::with_capacity(4_096);
+
+        while !stop_worker.load(Ordering::Relaxed) {
+            match reader.read_batch(&mut batch) {
+                Ok(true) => {
+                    cd_events.clear();
+                    cd_events.extend(batch.events.iter().copied().map(CdEvent::from));
+                    accumulator.push_cd_and_triggers(&cd_events, &batch.triggers);
+                }
+                Ok(false) => break,
+                Err(CameraError::Timeout(_)) => {}
+                Err(err) => {
+                    report_pipeline_error(
+                        &error_worker,
+                        &stop_worker,
+                        "stream",
+                        format!("batch read failed: {err}"),
+                    );
+                    break;
+                }
+            }
+        }
+
+        accumulator.flush_eof(&[]);
+        if let Err(err) = reader.stop() {
+            report_pipeline_error(
+                &error_worker,
+                &stop_worker,
+                "stream",
+                format!("batch stream stop failed: {err}"),
+            );
+        }
+    });
+
+    Ok(PipelineController {
+        frame_rx,
+        settings_tx,
+        tracked_settings_tx,
+        next_configuration_generation,
+        acq_time_us,
+        raw_events_needed,
+        sensor_monitoring_needed,
+        event_source,
+        plugin_event_cursor,
+        error_rx,
+        stop,
+        preview_shutdown_tx,
+        stats,
+        sensor_monitoring,
+        sensor_telemetry: sensor_telemetry_state,
+        recording_sidecar: None,
+        threads: vec![worker_thread],
+        sensor_telemetry_thread: None,
+    })
+}
+
 pub fn spawn_pipeline<C, D>(
     camera: C,
     mut decoder: D,
@@ -2642,20 +2987,21 @@ where
         threads.push(disk_thread);
     }
 
-    let width = sensor_width;
-    let height = sensor_height;
-    let pixel_count = width as usize * height as usize;
     let preview_pool_tx_preview = preview_pool_tx.clone();
     let event_source_preview = event_source.clone();
     let preview_thread = thread::spawn(move || {
         let mut events = Vec::<CdEvent>::with_capacity(4_096);
-        let mut frame_events = Vec::<CdEvent>::with_capacity(8_192);
-        let mut pending_triggers = Vec::<ExternalTriggerEvent>::with_capacity(64);
-        let mut frame_buffers = take_preview_frame_buffers(pixel_count);
-        let mut on_count = 0_u64;
-        let mut off_count = 0_u64;
-        let mut frame_start_ts: Option<u64> = None;
-        let mut last_event_ts: Option<u64> = None;
+        let mut packet_triggers = Vec::<ExternalTriggerEvent>::with_capacity(64);
+        let mut accumulator = PreviewAccumulator::new(
+            sensor_width,
+            sensor_height,
+            frame_tx,
+            stats_preview.clone(),
+            event_source_preview,
+            recording_event_cursor,
+            acq_preview,
+            raw_events_preview,
+        );
         let mut shutdown_requested = false;
 
         while let Some(chunk) =
@@ -2678,115 +3024,9 @@ where
                 );
                 break;
             }
-            let pending_trigger_watermark = pending_triggers.len();
-            decoder.take_triggers(&mut pending_triggers);
-            let packet_triggers = &pending_triggers[pending_trigger_watermark..];
-            if let Ok(mut s) = stats_preview.lock() {
-                let now = Instant::now();
-                s.record_packet(now, 0, events.len() as u64);
-                s.record_triggers(now, packet_triggers.len());
-                let first = events
-                    .first()
-                    .map(|event| event.timestamp)
-                    .into_iter()
-                    .chain(packet_triggers.first().map(|t| t.timestamp_us))
-                    .min();
-                let last = events
-                    .last()
-                    .map(|event| event.timestamp)
-                    .into_iter()
-                    .chain(packet_triggers.last().map(|t| t.timestamp_us))
-                    .max();
-                if let (Some(first), Some(last)) = (first, last) {
-                    s.record_event_timestamps(first, last);
-                }
-            }
-            // Triggers are annotations on the live preview: CD events
-            // alone open and close frame windows, and edges ride along
-            // on whichever frame their timestamp falls in (attached in
-            // `emit_preview_frame` via `split_frame_triggers`). We
-            // deliberately do NOT open or force-close windows on trigger
-            // time here — doing so injected empty/partial black frames
-            // whenever an edge ran ahead of a sparse CD stream, which
-            // showed up as preview flicker. Exact trigger-only windows
-            // for timestamped inputs come from the replay /
-            // offline `fetch_range` path, not this live preview.
-            //
-            // Because only a CD-driven frame or the EOF flush drains
-            // this buffer, a stream with no CD events (dark box) would
-            // otherwise accumulate edges for the whole session. Cap it
-            // and drop oldest-first: the recent tail is what a frame
-            // would annotate anyway, and the drop is reported in stats
-            // rather than being silent.
-            let dropped = bound_pending_triggers(&mut pending_triggers);
-            if dropped > 0 {
-                if let Ok(mut s) = stats_preview.lock() {
-                    s.record_dropped_triggers(dropped);
-                }
-            }
-            let accumulate_started = Instant::now();
-            let capture_raw_events = raw_events_preview.load(Ordering::Relaxed);
-            for ev in &events {
-                if ev.x >= width || ev.y >= height {
-                    continue;
-                }
-                if capture_raw_events {
-                    frame_events.push(*ev);
-                }
-                let idx = ev.y as usize * width as usize + ev.x as usize;
-                let old_total = frame_buffers.pixels[idx];
-                let new_total = old_total.saturating_add(1);
-                frame_buffers.pixels[idx] = new_total;
-                transition_histogram_bin(&mut frame_buffers.total_histogram, old_total, new_total);
-                let old_on = frame_buffers.pixels_on[idx];
-                let old_off = frame_buffers.pixels_off[idx];
-                if ev.polarity {
-                    frame_buffers.pixels_on[idx] = old_on.saturating_add(1);
-                    on_count += 1;
-                } else {
-                    frame_buffers.pixels_off[idx] = old_off.saturating_add(1);
-                    off_count += 1;
-                }
-                let new_on = frame_buffers.pixels_on[idx];
-                let new_off = frame_buffers.pixels_off[idx];
-                transition_histogram_bin(
-                    &mut frame_buffers.signed_histogram,
-                    old_on.abs_diff(old_off),
-                    new_on.abs_diff(new_off),
-                );
-                frame_start_ts.get_or_insert(ev.timestamp);
-                last_event_ts = Some(ev.timestamp);
-
-                if frame_start_ts.is_some_and(|t0| {
-                    ev.timestamp.saturating_sub(t0) >= acq_preview.load(Ordering::Relaxed)
-                }) {
-                    emit_preview_frame(
-                        &frame_tx,
-                        &stats_preview,
-                        &event_source_preview,
-                        recording_event_cursor,
-                        &mut frame_buffers,
-                        &mut frame_events,
-                        &mut pending_triggers,
-                        capture_raw_events,
-                        &mut on_count,
-                        &mut off_count,
-                        &mut frame_start_ts,
-                        width,
-                        height,
-                        pixel_count,
-                        ev.timestamp,
-                    );
-                }
-            }
-            // (Intentionally no trigger-driven window close here — see
-            // the annotations-only note above. Trailing edges past the
-            // last CD frame are carried on the next CD frame, or flushed
-            // at EOF below so they are never silently dropped.)
-            let accumulate_elapsed = accumulate_started.elapsed();
-            if let Ok(mut s) = stats_preview.lock() {
-                s.record_preview_accumulate_time(accumulate_elapsed);
-            }
+            packet_triggers.clear();
+            decoder.take_triggers(&mut packet_triggers);
+            accumulator.push_cd_and_triggers(&events, &packet_triggers);
         }
 
         if let Err(err) = decoder.finish_stream() {
@@ -2798,42 +3038,9 @@ where
             );
         }
 
-        // End of stream: flush the final partial window when it carries
-        // pending trigger edges, so triggers are never silently discarded
-        // at EOF (trigger-only recordings depend on this to be visible at
-        // all). CD-only partial windows keep the historical behavior of not
-        // emitting a below-acq-width tail frame.
-        decoder.take_triggers(&mut pending_triggers);
-        if frame_start_ts.is_none() {
-            frame_start_ts = pending_triggers.first().map(|t| t.timestamp_us);
-        }
-        if let (Some(t0), false) = (frame_start_ts, pending_triggers.is_empty()) {
-            let window_end_us = pending_triggers
-                .last()
-                .map(|t| t.timestamp_us)
-                .into_iter()
-                .chain(last_event_ts)
-                .max()
-                .unwrap_or(t0)
-                .max(t0);
-            emit_preview_frame(
-                &frame_tx,
-                &stats_preview,
-                &event_source_preview,
-                recording_event_cursor,
-                &mut frame_buffers,
-                &mut frame_events,
-                &mut pending_triggers,
-                raw_events_preview.load(Ordering::Relaxed),
-                &mut on_count,
-                &mut off_count,
-                &mut frame_start_ts,
-                width,
-                height,
-                pixel_count,
-                window_end_us,
-            );
-        }
+        packet_triggers.clear();
+        decoder.take_triggers(&mut packet_triggers);
+        accumulator.flush_eof(&packet_triggers);
     });
 
     threads.push(preview_thread);
