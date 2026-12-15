@@ -1,4 +1,13 @@
-use crate::{config::CameraConfig, Result};
+use serde::{Deserialize, Serialize};
+
+pub use augur_event_types::SensorGeometry;
+
+use crate::{
+    config::{
+        CameraConfig, ExternalTriggerConfig, GlobalSettingsConfig, PixelMaskConfig, RoiConfig,
+    },
+    CameraError, Result,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct DeviceInfo {
@@ -32,6 +41,19 @@ pub struct BiasReadback {
     pub current: BiasCodes,
     /// Factory-trimmed defaults, i.e. the codes that correspond to offset 0.
     pub factory_default: BiasCodes,
+}
+
+impl BiasReadback {
+    pub fn code_by_key(&self, key: &str) -> Option<(u8, u8)> {
+        match key {
+            "diff_on" => Some((self.current.diff_on, self.factory_default.diff_on)),
+            "diff_off" => Some((self.current.diff_off, self.factory_default.diff_off)),
+            "fo" => Some((self.current.fo, self.factory_default.fo)),
+            "hpf" => Some((self.current.hpf, self.factory_default.hpf)),
+            "refr" => Some((self.current.refr, self.factory_default.refr)),
+            _ => None,
+        }
+    }
 }
 
 /// Hardware-measured absolute values for settings the configuration can only
@@ -129,11 +151,219 @@ impl SensorMonitoringSelection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiasParameterSpec {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub min: i32,
+    pub max: i32,
+    pub default_offset: i32,
+    pub monitored_quantity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigitalFilterCapabilities {
+    pub supports_stc: bool,
+    pub supports_trail: bool,
+    pub stc_and_trail_mutually_exclusive: bool,
+    pub stc_threshold_min_us: u32,
+    pub stc_threshold_max_us: u32,
+    pub summary: String,
+}
+
+impl DigitalFilterCapabilities {
+    pub fn any_supported(&self) -> bool {
+        self.supports_stc || self.supports_trail
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerChannelSpec {
+    pub channel: u8,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelMaskCapabilities {
+    pub supported: bool,
+    pub max_slots: Option<usize>,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorMonitoringCapabilities {
+    pub pixel_dead_time: bool,
+    pub illumination: bool,
+    pub temperature: bool,
+    pub bias_codes: bool,
+}
+
+impl SensorMonitoringCapabilities {
+    pub fn any_supported(&self) -> bool {
+        self.pixel_dead_time || self.illumination || self.temperature || self.bias_codes
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraParameterSchema {
+    pub biases_summary: String,
+    pub biases: Vec<BiasParameterSpec>,
+    pub digital_filters: DigitalFilterCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraCapabilities {
+    pub geometry: SensorGeometry,
+    pub default_pixel_pitch_nm: Option<f64>,
+    pub supports_roi: bool,
+    pub pixel_mask: PixelMaskCapabilities,
+    pub trigger_channels: Vec<TriggerChannelSpec>,
+    pub triggers_changeable_while_streaming: bool,
+    pub monitoring: SensorMonitoringCapabilities,
+    pub parameters: CameraParameterSchema,
+}
+
+impl Default for CameraCapabilities {
+    fn default() -> Self {
+        Self::generic_unknown(SensorGeometry::new(
+            GlobalSettingsConfig::DEFAULT_SENSOR_WIDTH,
+            GlobalSettingsConfig::DEFAULT_SENSOR_HEIGHT,
+        ))
+    }
+}
+
+impl CameraCapabilities {
+    pub fn generic_unknown(geometry: SensorGeometry) -> Self {
+        Self {
+            geometry,
+            default_pixel_pitch_nm: None,
+            supports_roi: false,
+            pixel_mask: PixelMaskCapabilities::default(),
+            trigger_channels: Vec::new(),
+            triggers_changeable_while_streaming: false,
+            monitoring: SensorMonitoringCapabilities::default(),
+            parameters: CameraParameterSchema::default(),
+        }
+    }
+
+    pub fn validate_config(&self, config: &CameraConfig) -> Result<()> {
+        self.validate_config_with_geometry(config, self.geometry.width, self.geometry.height)
+    }
+
+    pub fn validate_config_with_geometry(
+        &self,
+        config: &CameraConfig,
+        max_width: u16,
+        max_height: u16,
+    ) -> Result<()> {
+        config.validate(max_width, max_height)?;
+
+        if self.pixel_mask.supported {
+            if let Some(max_slots) = self.pixel_mask.max_slots {
+                if config.pixel_mask.masked_pixels.len() > max_slots {
+                    return Err(CameraError::Config(format!(
+                        "{} supports up to {max_slots} masked pixels, got {}",
+                        self.pixel_mask.label,
+                        config.pixel_mask.masked_pixels.len()
+                    )));
+                }
+            }
+        }
+
+        for bias in &self.parameters.biases {
+            if let Some(val) = config.biases.get(&bias.key) {
+                if val < bias.min || val > bias.max {
+                    return Err(CameraError::Config(format!(
+                        "bias '{}' value {} out of range [{}..={}]",
+                        bias.key, val, bias.min, bias.max
+                    )));
+                }
+            }
+        }
+
+        let filters = &self.parameters.digital_filters;
+        if config.digital_filter.stc_enabled && !filters.supports_stc {
+            return Err(CameraError::Config(
+                "STC digital filter is not supported by this camera".into(),
+            ));
+        }
+        if config.digital_filter.trail_enabled && !filters.supports_trail {
+            return Err(CameraError::Config(
+                "Trail digital filter is not supported by this camera".into(),
+            ));
+        }
+        if filters.stc_and_trail_mutually_exclusive
+            && config.digital_filter.stc_enabled
+            && config.digital_filter.trail_enabled
+        {
+            return Err(CameraError::Config(
+                "STC and Trail cannot both be enabled".into(),
+            ));
+        }
+        if (config.digital_filter.stc_enabled || config.digital_filter.trail_enabled)
+            && filters.stc_threshold_max_us > 0
+        {
+            let min = filters.stc_threshold_min_us;
+            let max = filters.stc_threshold_max_us;
+            if config.digital_filter.stc_threshold_us < min
+                || config.digital_filter.stc_threshold_us > max
+            {
+                return Err(CameraError::Config(format!(
+                    "stc_threshold_us must be in [{min}, {max}]"
+                )));
+            }
+        }
+
+        if config.external_triggers.enabled
+            && !self
+                .trigger_channels
+                .iter()
+                .any(|c| c.channel == config.external_triggers.channel)
+        {
+            return Err(CameraError::Config(format!(
+                "external trigger channel {} is not supported",
+                config.external_triggers.channel
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+pub trait RoiControl {
+    fn set_roi(&mut self, roi: &RoiConfig) -> Result<()>;
+}
+
+pub trait PixelMaskControl {
+    fn set_pixel_mask(&mut self, mask: &PixelMaskConfig) -> Result<()>;
+    fn max_pixel_mask_slots(&self) -> Option<usize>;
+}
+
+pub trait ExternalTriggerControl {
+    fn set_external_trigger(&mut self, cfg: &ExternalTriggerConfig) -> Result<()>;
+    fn supported_trigger_channels(&self) -> &[TriggerChannelSpec];
+}
+
+pub trait SensorMonitoringControl {
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring>;
+    fn read_monitoring_selected(
+        &mut self,
+        selection: SensorMonitoringSelection,
+    ) -> Result<SensorMonitoring>;
+}
+
 pub trait EventCamera: Send {
     fn configure(&mut self, config: &CameraConfig) -> Result<()>;
     fn start_streaming(&mut self) -> Result<()>;
     fn stop_streaming(&mut self) -> Result<()>;
     fn device_info(&self) -> DeviceInfo;
+
+    fn capabilities(&self) -> CameraCapabilities {
+        CameraCapabilities::generic_unknown(SensorGeometry::default())
+    }
 
     /// Reads the sensor's monitoring block for absolute counterparts to the
     /// abstract settings in [`CameraConfig`].
@@ -200,5 +430,434 @@ pub trait PacketStreamCamera: EventCamera {
     /// camera FIFO and leaves gaps in the recording).
     fn split_stream_reader(&mut self) -> Option<Box<dyn PacketStreamReader>> {
         None
+    }
+}
+
+impl EventCamera for Box<dyn PacketStreamCamera> {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        (**self).configure(config)
+    }
+
+    fn start_streaming(&mut self) -> Result<()> {
+        (**self).start_streaming()
+    }
+
+    fn stop_streaming(&mut self) -> Result<()> {
+        (**self).stop_streaming()
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        (**self).device_info()
+    }
+
+    fn capabilities(&self) -> CameraCapabilities {
+        (**self).capabilities()
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        (**self).read_monitoring()
+    }
+
+    fn read_monitoring_selected(
+        &mut self,
+        selection: SensorMonitoringSelection,
+    ) -> Result<SensorMonitoring> {
+        (**self).read_monitoring_selected(selection)
+    }
+}
+
+impl PacketStreamCamera for Box<dyn PacketStreamCamera> {
+    fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
+        (**self).read_packet(buf)
+    }
+
+    fn split_stream_reader(&mut self) -> Option<Box<dyn PacketStreamReader>> {
+        (**self).split_stream_reader()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CameraDescriptor {
+    pub driver_id: String,
+    pub display_name: String,
+    pub device_id: String,
+    pub info: DeviceInfo,
+    pub capabilities: CameraCapabilities,
+}
+
+pub enum CameraStream {
+    NativePackets {
+        camera: Box<dyn PacketStreamCamera>,
+        decoder: Box<dyn crate::pipeline::PreviewDecoder>,
+        write_evt3_header: bool,
+    },
+    DecodedBatches {
+        reader: Box<dyn crate::pipeline::EventBatchReader>,
+        geometry: SensorGeometry,
+    },
+}
+
+pub struct OpenedCamera {
+    pub descriptor: CameraDescriptor,
+    pub stream: CameraStream,
+}
+
+impl OpenedCamera {
+    pub fn device_info(&self) -> &DeviceInfo {
+        &self.descriptor.info
+    }
+
+    pub fn capabilities(&self) -> &CameraCapabilities {
+        &self.descriptor.capabilities
+    }
+
+    pub fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        match &mut self.stream {
+            CameraStream::NativePackets { camera, .. } => camera.read_monitoring(),
+            CameraStream::DecodedBatches { .. } => Ok(SensorMonitoring::default()),
+        }
+    }
+
+    pub fn spawn_pipeline(
+        self,
+        initial_config: CameraConfig,
+        mut options: crate::pipeline::PipelineOptions,
+    ) -> Result<crate::pipeline::PipelineController> {
+        match self.stream {
+            CameraStream::NativePackets {
+                camera,
+                decoder,
+                write_evt3_header,
+            } => {
+                if options.output_path.is_some() {
+                    options.write_evt3_header &= write_evt3_header;
+                }
+                crate::pipeline::spawn_pipeline(camera, decoder, initial_config, options)
+            }
+            CameraStream::DecodedBatches { reader, .. } => {
+                crate::pipeline::spawn_batch_pipeline(reader, initial_config, options)
+            }
+        }
+    }
+}
+
+pub trait CameraDriver: Send + Sync {
+    fn driver_id(&self) -> &'static str;
+    fn display_name(&self) -> &'static str;
+    fn default_capabilities(&self) -> CameraCapabilities;
+    fn enumerate(&self) -> Result<Vec<CameraDescriptor>>;
+    fn open(&self, device_id: Option<&str>) -> Result<OpenedCamera>;
+}
+
+#[derive(Default)]
+pub struct CameraDriverRegistry {
+    drivers: Vec<Box<dyn CameraDriver>>,
+}
+
+impl CameraDriverRegistry {
+    pub fn new() -> Self {
+        Self {
+            drivers: Vec::new(),
+        }
+    }
+
+    pub fn register(&mut self, driver: Box<dyn CameraDriver>) {
+        self.drivers.push(driver);
+    }
+
+    pub fn drivers(&self) -> &[Box<dyn CameraDriver>] {
+        &self.drivers
+    }
+
+    pub fn driver(&self, driver_id: &str) -> Option<&dyn CameraDriver> {
+        self.drivers
+            .iter()
+            .find(|driver| driver.driver_id() == driver_id)
+            .map(AsRef::as_ref)
+    }
+
+    pub fn default_capabilities(&self) -> CameraCapabilities {
+        self.drivers
+            .first()
+            .map(|driver| driver.default_capabilities())
+            .unwrap_or_default()
+    }
+
+    pub fn enumerate_with_errors(&self) -> (Vec<CameraDescriptor>, Vec<(String, CameraError)>) {
+        let mut descriptors = Vec::new();
+        let mut errors = Vec::new();
+        for driver in &self.drivers {
+            match driver.enumerate() {
+                Ok(found) => descriptors.extend(found),
+                Err(err) => errors.push((driver.driver_id().to_owned(), err)),
+            }
+        }
+        (descriptors, errors)
+    }
+
+    pub fn enumerate(&self) -> Vec<CameraDescriptor> {
+        self.enumerate_with_errors().0
+    }
+
+    pub fn open_first(&self) -> Result<OpenedCamera> {
+        if self.drivers.is_empty() {
+            return Err(CameraError::Config("no camera drivers registered".into()));
+        }
+        let mut errors = Vec::new();
+        for driver in &self.drivers {
+            match driver.open(None) {
+                Ok(opened) => return Ok(opened),
+                Err(err) => errors.push(format!("{}: {err}", driver.driver_id())),
+            }
+        }
+        Err(CameraError::Transport(format!(
+            "no camera available across registered drivers ({})",
+            errors.join("; ")
+        )))
+    }
+
+    pub fn open(&self, driver_id: &str, device_id: Option<&str>) -> Result<OpenedCamera> {
+        let driver = self
+            .driver(driver_id)
+            .ok_or_else(|| CameraError::Config(format!("unknown camera driver '{driver_id}'")))?;
+        driver.open(device_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{EventBatchReader, PipelineOptions, PreviewDecoder};
+    use augur_event_types::{CompactEvent, EventBatch};
+
+    fn test_capabilities() -> CameraCapabilities {
+        CameraCapabilities {
+            geometry: SensorGeometry::new(320, 240),
+            default_pixel_pitch_nm: Some(12_000.0),
+            supports_roi: true,
+            pixel_mask: PixelMaskCapabilities {
+                supported: true,
+                max_slots: Some(2),
+                label: "Test Mask".into(),
+                description: String::new(),
+            },
+            trigger_channels: vec![TriggerChannelSpec {
+                channel: 2,
+                label: "Ch2".into(),
+                description: String::new(),
+            }],
+            triggers_changeable_while_streaming: false,
+            monitoring: SensorMonitoringCapabilities::default(),
+            parameters: CameraParameterSchema {
+                biases_summary: String::new(),
+                biases: vec![BiasParameterSpec {
+                    key: "gain".into(),
+                    label: "Gain".into(),
+                    description: String::new(),
+                    min: -10,
+                    max: 10,
+                    default_offset: 0,
+                    monitored_quantity: None,
+                }],
+                digital_filters: DigitalFilterCapabilities {
+                    supports_stc: true,
+                    supports_trail: true,
+                    stc_and_trail_mutually_exclusive: true,
+                    stc_threshold_min_us: 500,
+                    stc_threshold_max_us: 10_000,
+                    summary: String::new(),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn capabilities_validate_config_enforces_schema_and_unlimited_masks() {
+        let caps = test_capabilities();
+        let valid = CameraConfig::for_capabilities(&caps);
+        caps.validate_config(&valid).expect("valid config");
+
+        let mut bad_mask = valid.clone();
+        bad_mask.pixel_mask.masked_pixels = vec![(0, 0), (1, 1), (2, 2)];
+        assert!(caps.validate_config(&bad_mask).is_err());
+
+        let mut unlimited = caps.clone();
+        unlimited.pixel_mask.max_slots = None;
+        unlimited
+            .validate_config(&bad_mask)
+            .expect("unlimited mask slots should allow arbitrary pixels");
+
+        let mut bad_bias = valid.clone();
+        bad_bias.biases.set("gain", 11);
+        assert!(caps.validate_config(&bad_bias).is_err());
+
+        let mut bad_filter = valid.clone();
+        bad_filter.digital_filter.stc_enabled = true;
+        bad_filter.digital_filter.trail_enabled = true;
+        assert!(caps.validate_config(&bad_filter).is_err());
+
+        let mut bad_threshold = valid.clone();
+        bad_threshold.digital_filter.stc_enabled = true;
+        bad_threshold.digital_filter.stc_threshold_us = 100;
+        assert!(caps.validate_config(&bad_threshold).is_err());
+
+        let mut bad_trigger = valid;
+        bad_trigger.external_triggers.enabled = true;
+        bad_trigger.external_triggers.channel = 0;
+        assert!(caps.validate_config(&bad_trigger).is_err());
+    }
+
+    struct MockPacketCamera;
+    impl EventCamera for MockPacketCamera {
+        fn configure(&mut self, _config: &CameraConfig) -> Result<()> {
+            Ok(())
+        }
+        fn start_streaming(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn stop_streaming(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn device_info(&self) -> DeviceInfo {
+            DeviceInfo {
+                vendor: "MockVendor".into(),
+                model: "PacketCam".into(),
+                ..Default::default()
+            }
+        }
+    }
+    impl PacketStreamCamera for MockPacketCamera {
+        fn read_packet(&mut self, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    struct MockPacketDecoder;
+    impl PreviewDecoder for MockPacketDecoder {
+        fn decode_bytes(
+            &mut self,
+            _bytes: &[u8],
+            out: &mut Vec<crate::pipeline::CdEvent>,
+        ) -> Result<()> {
+            out.clear();
+            Ok(())
+        }
+    }
+
+    struct MockBatchReader {
+        sent: bool,
+    }
+    impl EventBatchReader for MockBatchReader {
+        fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+            if self.sent {
+                return Ok(false);
+            }
+            self.sent = true;
+            out.clear();
+            out.events.push(CompactEvent::new(10, 20, 100, 1));
+            Ok(true)
+        }
+    }
+
+    struct MockPacketDriver;
+    impl CameraDriver for MockPacketDriver {
+        fn driver_id(&self) -> &'static str {
+            "mock-packet"
+        }
+        fn display_name(&self) -> &'static str {
+            "Mock Packet"
+        }
+        fn default_capabilities(&self) -> CameraCapabilities {
+            test_capabilities()
+        }
+        fn enumerate(&self) -> Result<Vec<CameraDescriptor>> {
+            Ok(vec![CameraDescriptor {
+                driver_id: self.driver_id().into(),
+                display_name: self.display_name().into(),
+                device_id: "pkt-0".into(),
+                info: MockPacketCamera.device_info(),
+                capabilities: self.default_capabilities(),
+            }])
+        }
+        fn open(&self, device_id: Option<&str>) -> Result<OpenedCamera> {
+            if let Some(id) = device_id {
+                if id != "pkt-0" {
+                    return Err(CameraError::Transport("unknown pkt device".into()));
+                }
+            }
+            Ok(OpenedCamera {
+                descriptor: self.enumerate()?.remove(0),
+                stream: CameraStream::NativePackets {
+                    camera: Box::new(MockPacketCamera),
+                    decoder: Box::new(MockPacketDecoder),
+                    write_evt3_header: true,
+                },
+            })
+        }
+    }
+
+    struct MockBatchDriver;
+    impl CameraDriver for MockBatchDriver {
+        fn driver_id(&self) -> &'static str {
+            "mock-batch"
+        }
+        fn display_name(&self) -> &'static str {
+            "Mock Batch"
+        }
+        fn default_capabilities(&self) -> CameraCapabilities {
+            CameraCapabilities::generic_unknown(SensorGeometry::new(160, 120))
+        }
+        fn enumerate(&self) -> Result<Vec<CameraDescriptor>> {
+            Ok(vec![CameraDescriptor {
+                driver_id: self.driver_id().into(),
+                display_name: self.display_name().into(),
+                device_id: "batch-0".into(),
+                info: DeviceInfo {
+                    vendor: "MockVendor".into(),
+                    model: "BatchCam".into(),
+                    ..Default::default()
+                },
+                capabilities: self.default_capabilities(),
+            }])
+        }
+        fn open(&self, _device_id: Option<&str>) -> Result<OpenedCamera> {
+            Ok(OpenedCamera {
+                descriptor: self.enumerate()?.remove(0),
+                stream: CameraStream::DecodedBatches {
+                    reader: Box::new(MockBatchReader { sent: false }),
+                    geometry: SensorGeometry::new(160, 120),
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn driver_registry_enumerates_opens_and_spawns_both_stream_paths() {
+        let mut registry = CameraDriverRegistry::new();
+        registry.register(Box::new(MockPacketDriver));
+        registry.register(Box::new(MockBatchDriver));
+
+        let listed = registry.enumerate();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].device_id, "pkt-0");
+        assert_eq!(listed[1].device_id, "batch-0");
+
+        let pkt_opened = registry
+            .open("mock-packet", Some("pkt-0"))
+            .expect("open packet camera");
+        let pkt_cfg = CameraConfig::for_capabilities(pkt_opened.capabilities());
+        let pkt_ctrl = pkt_opened
+            .spawn_pipeline(pkt_cfg, PipelineOptions::preview_only(320, 240))
+            .expect("spawn native packet pipeline");
+        pkt_ctrl.shutdown().expect("shutdown packet pipeline");
+
+        let batch_opened = registry
+            .open("mock-batch", None)
+            .expect("open batch camera");
+        let batch_cfg = CameraConfig::for_capabilities(batch_opened.capabilities());
+        let batch_ctrl = batch_opened
+            .spawn_pipeline(batch_cfg, PipelineOptions::preview_only(160, 120))
+            .expect("spawn decoded batch pipeline");
+        batch_ctrl.shutdown().expect("shutdown batch pipeline");
     }
 }

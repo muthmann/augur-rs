@@ -28,7 +28,7 @@ use crate::{
         EventCamera, PacketStreamCamera, PacketStreamReader, SensorMonitoring,
         SensorMonitoringSelection,
     },
-    config::CameraConfig,
+    config::{CameraConfig, GlobalSettingsConfig},
     evt3_timestamps::Evt3TimestampMapper,
     metadata::{RecordingMetadata, RecordingSidecar},
     CameraError, Result,
@@ -354,6 +354,20 @@ pub trait PreviewDecoder: Send + 'static {
     }
 }
 
+impl PreviewDecoder for Box<dyn PreviewDecoder> {
+    fn decode_bytes(&mut self, bytes: &[u8], out: &mut Vec<CdEvent>) -> Result<()> {
+        (**self).decode_bytes(bytes, out)
+    }
+
+    fn take_triggers(&mut self, out: &mut Vec<ExternalTriggerEvent>) {
+        (**self).take_triggers(out);
+    }
+
+    fn finish_stream(&mut self) -> Result<()> {
+        (**self).finish_stream()
+    }
+}
+
 /// Streaming reader yielding already-decoded event batches directly into the
 /// preview/analysis pipeline without intermediate wire-format serialization.
 pub trait EventBatchReader: Send {
@@ -368,6 +382,20 @@ pub trait EventBatchReader: Send {
     /// Fill `out` with the next decoded batch. Returns `Ok(false)` at EOF, or
     /// `Err(CameraError::Timeout(_))` when paused/idle so the worker polls stop.
     fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool>;
+}
+
+impl EventBatchReader for Box<dyn EventBatchReader> {
+    fn start(&mut self) -> Result<()> {
+        (**self).start()
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        (**self).stop()
+    }
+
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+        (**self).read_batch(out)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -682,8 +710,8 @@ impl PipelineOptions {
     pub fn new(output_path: impl Into<PathBuf>) -> Self {
         Self {
             output_path: Some(output_path.into()),
-            sensor_width: 1280,
-            sensor_height: 720,
+            sensor_width: GlobalSettingsConfig::DEFAULT_SENSOR_WIDTH,
+            sensor_height: GlobalSettingsConfig::DEFAULT_SENSOR_HEIGHT,
             write_evt3_header: true,
             disk_writer_buffer_bytes: DEFAULT_DISK_WRITER_BUFFER_BYTES,
             event_ring_capacity_events: DEFAULT_EVENT_RING_CAPACITY_EVENTS,
@@ -691,6 +719,16 @@ impl PipelineOptions {
             sensor_telemetry: None,
             metadata: None,
         }
+    }
+
+    pub fn for_recording(
+        output_path: impl Into<PathBuf>,
+        geometry: augur_event_types::SensorGeometry,
+    ) -> Self {
+        let mut opts = Self::new(output_path);
+        opts.sensor_width = geometry.width.max(1);
+        opts.sensor_height = geometry.height.max(1);
+        opts
     }
 
     pub fn preview_only(width: u16, height: u16) -> Self {

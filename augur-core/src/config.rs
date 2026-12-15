@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -34,22 +34,40 @@ impl Default for CameraConfig {
 }
 
 impl CameraConfig {
+    pub fn for_capabilities(capabilities: &crate::camera::CameraCapabilities) -> Self {
+        let mut config = Self::default();
+        config.global.sensor_width = capabilities.geometry.width.max(1);
+        config.global.sensor_height = capabilities.geometry.height.max(1);
+        config.global.nm_per_pixel = capabilities
+            .default_pixel_pitch_nm
+            .unwrap_or(GlobalSettingsConfig::DEFAULT_NM_PER_PIXEL);
+        config.roi =
+            RoiConfig::full_frame_for(config.global.sensor_width, config.global.sensor_height);
+        for spec in &capabilities.parameters.biases {
+            config.biases.set(&spec.key, spec.default_offset);
+        }
+        if let Some(ch) = capabilities.trigger_channels.first() {
+            config.external_triggers.channel = ch.channel;
+        }
+        let filters = &capabilities.parameters.digital_filters;
+        if filters.supports_stc && filters.stc_threshold_min_us > 0 {
+            let max_us = filters
+                .stc_threshold_max_us
+                .max(filters.stc_threshold_min_us);
+            config.digital_filter.stc_threshold_us = config
+                .digital_filter
+                .stc_threshold_us
+                .clamp(filters.stc_threshold_min_us, max_us);
+        }
+        config
+    }
+
     pub fn validate(&self, max_width: u16, max_height: u16) -> Result<()> {
         self.roi.validate(max_width, max_height)?;
         self.pixel_mask.validate(max_width, max_height)?;
-        if self.digital_filter.stc_enabled && self.digital_filter.trail_enabled {
-            return Err(CameraError::Config(
-                "STC and Trail cannot both be enabled".into(),
-            ));
-        }
-        if self.digital_filter.stc_threshold_us == 0 {
+        if self.digital_filter.stc_enabled && self.digital_filter.stc_threshold_us == 0 {
             return Err(CameraError::Config(
                 "stc_threshold_us must be greater than 0".into(),
-            ));
-        }
-        if self.external_triggers.channel != 0 {
-            return Err(CameraError::Config(
-                "only external trigger channel 0 is supported".into(),
             ));
         }
         Ok(())
@@ -73,10 +91,9 @@ pub struct GlobalSettingsConfig {
     pub nm_per_pixel: f64,
     /// Whether `nm_per_pixel` describes the sample plane of *this* setup.
     ///
-    /// The default is the bare IMX636 pixel pitch, which is only the true
-    /// sample-plane scale for direct detection. Behind any optics it is off by
-    /// the magnification, so measurements derived from it (scale bar, ruler)
-    /// stay labelled as uncalibrated until someone states otherwise.
+    /// Behind any imaging optics the bare sensor pixel pitch is scaled by
+    /// magnification, so measurements derived from it (scale bar, ruler) stay
+    /// labelled as uncalibrated until someone confirms the calibrated scale.
     #[serde(default)]
     pub pixel_scale_calibrated: bool,
     pub sensor_width: u16,
@@ -95,13 +112,19 @@ pub struct GlobalSettingsConfig {
     pub record_sensor_telemetry: bool,
 }
 
+impl GlobalSettingsConfig {
+    pub const DEFAULT_NM_PER_PIXEL: f64 = 1_000.0;
+    pub const DEFAULT_SENSOR_WIDTH: u16 = 640;
+    pub const DEFAULT_SENSOR_HEIGHT: u16 = 480;
+}
+
 impl Default for GlobalSettingsConfig {
     fn default() -> Self {
         Self {
-            nm_per_pixel: 4_860.0,
+            nm_per_pixel: Self::DEFAULT_NM_PER_PIXEL,
             pixel_scale_calibrated: false,
-            sensor_width: 1280,
-            sensor_height: 720,
+            sensor_width: Self::DEFAULT_SENSOR_WIDTH,
+            sensor_height: Self::DEFAULT_SENSOR_HEIGHT,
             acq_time_ms: 50,
             event_store_budget_mib: 100,
             preview_interval_ms: 33,
@@ -127,13 +150,58 @@ impl GlobalSettingsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct BiasConfig {
+    #[serde(default)]
     pub diff_on: i32,
+    #[serde(default)]
     pub diff_off: i32,
+    #[serde(default)]
     pub fo: i32,
+    #[serde(default)]
     pub hpf: i32,
+    #[serde(default)]
     pub refr: i32,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, i32>,
+}
+
+impl BiasConfig {
+    pub fn get(&self, key: &str) -> Option<i32> {
+        match key {
+            "diff_on" => Some(self.diff_on),
+            "diff_off" => Some(self.diff_off),
+            "fo" => Some(self.fo),
+            "hpf" => Some(self.hpf),
+            "refr" => Some(self.refr),
+            _ => self.extra.get(key).copied(),
+        }
+    }
+
+    pub fn get_mut_or_insert(&mut self, key: &str, default: i32) -> &mut i32 {
+        match key {
+            "diff_on" => &mut self.diff_on,
+            "diff_off" => &mut self.diff_off,
+            "fo" => &mut self.fo,
+            "hpf" => &mut self.hpf,
+            "refr" => &mut self.refr,
+            _ => self.extra.entry(key.to_owned()).or_insert(default),
+        }
+    }
+
+    pub fn set(&mut self, key: &str, value: i32) {
+        *self.get_mut_or_insert(key, value) = value;
+    }
+
+    pub fn entries(&self) -> BTreeMap<String, i32> {
+        let mut map = self.extra.clone();
+        map.insert("diff_on".to_owned(), self.diff_on);
+        map.insert("diff_off".to_owned(), self.diff_off);
+        map.insert("fo".to_owned(), self.fo);
+        map.insert("hpf".to_owned(), self.hpf);
+        map.insert("refr".to_owned(), self.refr);
+        map
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -146,11 +214,18 @@ pub struct RoiConfig {
 
 impl RoiConfig {
     pub fn full_frame() -> Self {
+        Self::full_frame_for(
+            GlobalSettingsConfig::DEFAULT_SENSOR_WIDTH,
+            GlobalSettingsConfig::DEFAULT_SENSOR_HEIGHT,
+        )
+    }
+
+    pub fn full_frame_for(width: u16, height: u16) -> Self {
         Self {
             x: 0,
             y: 0,
-            width: 1280,
-            height: 720,
+            width: width.max(1),
+            height: height.max(1),
         }
     }
 
@@ -255,9 +330,9 @@ impl Default for DigitalFilterConfig {
     }
 }
 
-/// External trigger input (EVK4 TRIG_IN). When enabled, the sensor inserts
-/// EVT3 `EXT_TRIGGER` events into the stream on each edge of the selected
-/// channel, timestamped on the same clock as CD events.
+/// External hardware trigger input. When enabled, the sensor inserts
+/// external trigger edge events into the stream on the selected channel,
+/// timestamped on the same clock as change-detection events.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ExternalTriggerConfig {
     pub enabled: bool,
@@ -311,32 +386,116 @@ mod tests {
     }
 
     #[test]
-    fn rejects_conflicting_filter_config() {
+    fn generic_validate_allows_non_exclusive_filters_and_arbitrary_trigger_channels() {
         let cfg = CameraConfig {
             digital_filter: DigitalFilterConfig {
                 stc_enabled: true,
                 stc_threshold_us: 1_000,
                 trail_enabled: true,
             },
-            ..CameraConfig::default()
-        };
-
-        let err = cfg.validate(1280, 720).expect_err("must reject");
-        assert!(err.to_string().contains("cannot both be enabled"));
-    }
-
-    #[test]
-    fn rejects_unsupported_external_trigger_channel() {
-        let cfg = CameraConfig {
             external_triggers: ExternalTriggerConfig {
                 enabled: true,
-                channel: 1,
+                channel: 2,
             },
             ..CameraConfig::default()
         };
 
-        let err = cfg.validate(1280, 720).expect_err("must reject");
-        assert!(err.to_string().contains("channel 0"));
+        cfg.validate(
+            GlobalSettingsConfig::DEFAULT_SENSOR_WIDTH,
+            GlobalSettingsConfig::DEFAULT_SENSOR_HEIGHT,
+        )
+        .expect("generic config validation must not encode IMX636 constraints");
+    }
+
+    #[test]
+    fn generic_validate_rejects_zero_stc_threshold_when_stc_enabled() {
+        let cfg = CameraConfig {
+            digital_filter: DigitalFilterConfig {
+                stc_enabled: true,
+                stc_threshold_us: 0,
+                trail_enabled: false,
+            },
+            ..CameraConfig::default()
+        };
+
+        let err = cfg
+            .validate(
+                GlobalSettingsConfig::DEFAULT_SENSOR_WIDTH,
+                GlobalSettingsConfig::DEFAULT_SENSOR_HEIGHT,
+            )
+            .expect_err("must reject zero STC threshold when enabled");
+        assert!(err.to_string().contains("stc_threshold_us"));
+    }
+
+    #[test]
+    fn bias_config_preserves_extra_keys_through_toml_roundtrip() {
+        let mut biases = BiasConfig::default();
+        biases.set("diff_on", 12);
+        biases.set("custom_threshold", 42);
+        assert_eq!(biases.get("custom_threshold"), Some(42));
+        assert_eq!(biases.entries().get("custom_threshold"), Some(&42));
+
+        let cfg = CameraConfig {
+            biases,
+            ..CameraConfig::default()
+        };
+        let encoded = toml::to_string_pretty(&cfg).expect("encode config");
+        let decoded: CameraConfig = toml::from_str(&encoded).expect("decode config");
+        assert_eq!(decoded.biases.diff_on, 12);
+        assert_eq!(decoded.biases.get("custom_threshold"), Some(42));
+    }
+
+    #[test]
+    fn camera_config_for_capabilities_seeds_geometry_and_defaults() {
+        use crate::camera::{
+            BiasParameterSpec, CameraCapabilities, CameraParameterSchema,
+            DigitalFilterCapabilities, PixelMaskCapabilities, SensorGeometry,
+            SensorMonitoringCapabilities, TriggerChannelSpec,
+        };
+
+        let caps = CameraCapabilities {
+            geometry: SensorGeometry::new(346, 260),
+            default_pixel_pitch_nm: Some(18_500.0),
+            supports_roi: true,
+            pixel_mask: PixelMaskCapabilities::default(),
+            trigger_channels: vec![TriggerChannelSpec {
+                channel: 3,
+                label: "Trigger In".into(),
+                description: String::new(),
+            }],
+            triggers_changeable_while_streaming: true,
+            monitoring: SensorMonitoringCapabilities::default(),
+            parameters: CameraParameterSchema {
+                biases_summary: String::new(),
+                biases: vec![BiasParameterSpec {
+                    key: "custom_bias".into(),
+                    label: "Custom".into(),
+                    description: String::new(),
+                    min: -10,
+                    max: 20,
+                    default_offset: 7,
+                    monitored_quantity: None,
+                }],
+                digital_filters: DigitalFilterCapabilities {
+                    supports_stc: true,
+                    stc_threshold_min_us: 2_000,
+                    stc_threshold_max_us: 50_000,
+                    ..Default::default()
+                },
+            },
+        };
+
+        let cfg = CameraConfig::for_capabilities(&caps);
+        assert_eq!(cfg.global.sensor_width, 346);
+        assert_eq!(cfg.global.sensor_height, 260);
+        assert_eq!(cfg.global.nm_per_pixel, 18_500.0);
+        assert_eq!(
+            (cfg.roi.x, cfg.roi.y, cfg.roi.width, cfg.roi.height),
+            (0, 0, 346, 260)
+        );
+        assert_eq!(cfg.biases.get("custom_bias"), Some(7));
+        assert_eq!(cfg.external_triggers.channel, 3);
+        assert_eq!(cfg.digital_filter.stc_threshold_us, 2_000);
     }
 
     #[test]
