@@ -8,7 +8,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ use augur_runtime::{
     json_value_to_toml, open_directory, AnalysisPassContext, EventHistoryMaterializationCache,
     LiveAnalysisJob, LiveAnalysisReceiver, LiveAnalysisWorker, LiveHostDatasetSnapshot,
     LivePluginControlStatus, LivePluginHostSnapshot, LivePluginState, LivePluginStateSnapshot,
-    OfflineAnalysisConfig, OfflinePluginConfig,
+    OfflineAnalysisConfig, OfflinePluginConfig, PluginEventHistory, PluginManager,
 };
 
 use crate::{
@@ -81,11 +81,10 @@ use crate::{
     },
     investigation::{
         coordinate_2d_for_row, coordinate_3d_for_row, dataset_layer_id, filtered_row_indices,
-        retain_rows_in_frame_span, row_index_for_key as investigation_row_index_for_key,
-        row_key_for_row, stable_row_id_value, AnalysisRoi, Investigation2dPoint,
-        InvestigationLayerStyle, InvestigationLayout, InvestigationState, StableRowKey,
+        retain_rows_in_frame_span, row_key_for_row, stable_row_id_value, AnalysisRoi,
+        Investigation2dPoint, InvestigationLayerStyle, InvestigationLayout, InvestigationState,
+        StableRowKey,
     },
-    plugin_loader::{PluginEventHistory, PluginManager},
     plugin_settings_ui::render_plugin_settings,
     preview::{
         cached_frame_histogram, compute_auto_contrast_max, compute_frame_histogram,
@@ -167,7 +166,6 @@ struct RawEventSceneInput<'a> {
     active_roi: Option<AnalysisRoi>,
     on_style: Option<InvestigationLayerStyle>,
     off_style: Option<InvestigationLayerStyle>,
-    selected_event_ids: &'a HashSet<u64>,
     investigation: &'a InvestigationState,
     sensor_width: u16,
     sensor_height: u16,
@@ -1201,32 +1199,16 @@ fn configuration_readback_verdict(
 }
 
 fn format_timestamp_now() -> String {
-    let dur = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let total_secs = dur.as_secs();
-    let secs_per_day: u64 = 86400;
-    let days = total_secs / secs_per_day;
-    let day_secs = total_secs % secs_per_day;
-    let h = day_secs / 3600;
-    let m = (day_secs % 3600) / 60;
-    let s = day_secs % 60;
-    let (y, mo, d) = civil_from_days(days as i64);
-    format!("{y:04}{mo:02}{d:02}_{h:02}{m:02}{s:02}")
-}
-
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y as i32, m, d)
+    let now = OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+    )
 }
 
 fn insert_timestamp_suffix(path: &Path) -> PathBuf {
@@ -4779,141 +4761,6 @@ impl CameraApp {
         points
     }
 
-    fn candidate_event_id(timestamp: u64, x: u16, y: u16, polarity: bool, occurrence: u32) -> u64 {
-        timestamp
-            ^ u64::from(x).rotate_left(11)
-            ^ u64::from(y).rotate_left(23)
-            ^ u64::from(polarity as u8).rotate_left(37)
-            ^ u64::from(occurrence).rotate_left(47)
-    }
-
-    fn resolve_related_event_ids_for_row(
-        &mut self,
-        row_key: &StableRowKey,
-        visited: &mut HashSet<StableRowKey>,
-        out: &mut HashSet<u64>,
-    ) {
-        if !visited.insert(row_key.clone()) {
-            return;
-        }
-        self.ensure_host_view_dataset_cached(&row_key.dataset_id);
-        let Some(dataset) = self
-            .host_view_registry
-            .dataset(&row_key.dataset_id)
-            .cloned()
-        else {
-            return;
-        };
-        let HostDatasetKind::TableV1(schema) = &dataset.descriptor.kind else {
-            return;
-        };
-        let cache_entry = self.host_view_dataset_cache.get(&row_key.dataset_id);
-        let generation = cache_entry
-            .map(|entry| entry.effective_generation)
-            .unwrap_or(0);
-        let Ok(Some(table)) = cached_table(cache_entry) else {
-            return;
-        };
-        let Some(row_idx) = investigation_row_index_for_key(
-            &row_key.dataset_id,
-            table,
-            schema,
-            generation,
-            row_key,
-        ) else {
-            return;
-        };
-
-        if let Some(event_ids) = table
-            .column("event_id")
-            .and_then(|column| match &column.values {
-                TableColumnValues::U64(values) => values.get(row_idx).copied(),
-                _ => None,
-            })
-        {
-            out.insert(event_ids);
-            return;
-        }
-
-        let pending_relations: Vec<_> = dataset
-            .descriptor
-            .relations
-            .iter()
-            .filter_map(|relation| {
-                let source_values = table
-                    .column(&relation.via_column)
-                    .map(|column| &column.values)?;
-                let source_value = Self::table_value_key(source_values, row_idx)?;
-                Some((
-                    relation.target_dataset_id.clone(),
-                    relation.target_column.clone(),
-                    source_value,
-                ))
-            })
-            .collect();
-
-        for (target_dataset_id, target_column, source_value) in pending_relations {
-            self.ensure_host_view_dataset_cached(&target_dataset_id);
-            let Some(target_dataset) = self.host_view_registry.dataset(&target_dataset_id).cloned()
-            else {
-                continue;
-            };
-            let HostDatasetKind::TableV1(target_schema) = &target_dataset.descriptor.kind else {
-                continue;
-            };
-            let target_cache = self.host_view_dataset_cache.get(&target_dataset_id);
-            let target_generation = target_cache
-                .map(|entry| entry.effective_generation)
-                .unwrap_or(0);
-            let Ok(Some(target_table)) = cached_table(target_cache) else {
-                continue;
-            };
-            let Some(target_values) = target_table
-                .column(&target_column)
-                .map(|column| &column.values)
-            else {
-                continue;
-            };
-            let target_keys: Vec<_> = (0..target_table.row_count())
-                .filter(|target_row| {
-                    Self::table_value_key(target_values, *target_row).as_deref()
-                        == Some(source_value.as_str())
-                })
-                .map(|target_row| {
-                    row_key_for_row(
-                        &target_dataset_id,
-                        target_generation,
-                        target_schema,
-                        target_table,
-                        target_row,
-                    )
-                })
-                .collect();
-            for target_key in target_keys {
-                self.resolve_related_event_ids_for_row(&target_key, visited, out);
-            }
-        }
-    }
-
-    /// Resolve the current selection to stable accepted-event ids. Row types
-    /// that already expose `event_id` contribute directly; derived rows walk
-    /// their declared `HostDatasetRelation`s until they reach event rows.
-    fn resolve_selection_event_ids(&mut self) -> HashSet<u64> {
-        let selected: Vec<StableRowKey> = self.with_active_viewer(|viewer| {
-            viewer.investigation.selected_rows.iter().cloned().collect()
-        });
-        if selected.is_empty() {
-            return HashSet::new();
-        }
-
-        let mut result = HashSet::new();
-        let mut visited = HashSet::new();
-        for key in selected {
-            self.resolve_related_event_ids_for_row(&key, &mut visited, &mut result);
-        }
-        result
-    }
-
     fn build_investigation_scene_3d(&mut self) -> Arc<Investigation3dScene> {
         self.sync_active_analysis_roi();
         self.sync_investigation_layers();
@@ -4971,7 +4818,6 @@ impl CameraApp {
             }
         }
 
-        let selected_event_ids = self.resolve_selection_event_ids();
         let (layer_styles, layer_visibility, active_analysis_roi, table_views) = self
             .with_active_viewer(|viewer| {
                 let inv = &viewer.investigation;
@@ -5133,7 +4979,6 @@ impl CameraApp {
                     active_roi,
                     on_style,
                     off_style,
-                    selected_event_ids: &selected_event_ids,
                     investigation: &investigation,
                     sensor_width,
                     sensor_height,
@@ -5159,7 +5004,6 @@ impl CameraApp {
             active_roi,
             on_style,
             off_style,
-            selected_event_ids,
             investigation,
             sensor_width,
             sensor_height,
@@ -5178,31 +5022,6 @@ impl CameraApp {
             )
         });
 
-        let selection_active = !selected_event_ids.is_empty();
-        // Event-id disambiguation (per-event hashing plus an occurrence map)
-        // only matters when a selection needs to be matched; skip it entirely
-        // on the common unselected path.
-        let raw_event_ids: Option<Vec<u64>> = selection_active.then(|| {
-            let mut seen_occurrences = HashMap::new();
-            raw_events
-                .iter()
-                .map(|event| {
-                    let occurrence = seen_occurrences
-                        .entry((event.timestamp, event.x, event.y, event.polarity))
-                        .or_insert(0u32);
-                    let event_id = Self::candidate_event_id(
-                        event.timestamp,
-                        event.x,
-                        event.y,
-                        event.polarity,
-                        *occurrence,
-                    );
-                    *occurrence = occurrence.saturating_add(1);
-                    event_id
-                })
-                .collect()
-        });
-
         let mut layers = Vec::new();
         for (layer_id, polarity, style) in [
             (RAW_EVENTS_ON_LAYER_ID, true, on_style),
@@ -5217,17 +5036,14 @@ impl CameraApp {
 
             let point_label: std::sync::Arc<str> = style.title.as_str().into();
             let mut points = Vec::with_capacity(raw_events.len());
-            for (index, event) in raw_events.iter().enumerate() {
+            for event in raw_events.iter() {
                 if event.polarity != polarity {
                     continue;
                 }
                 let inside_focus = focus_roi
                     .as_ref()
                     .is_none_or(|roi| roi.contains(f64::from(event.x), f64::from(event.y)));
-                let is_selected = raw_event_ids
-                    .as_ref()
-                    .is_some_and(|ids| selected_event_ids.contains(&ids[index]));
-                let emphasised = inside_focus && (!selection_active || is_selected);
+                let emphasised = inside_focus;
                 let mut color = style.color;
                 color[3] = if emphasised {
                     style.color[3]
@@ -10243,7 +10059,7 @@ impl eframe::App for CameraApp {
 
                 // ── Settings ────────────────────────────────────────────────
                 ui.menu_button("Settings", |ui| {
-                    const PIXEL_SCALE_TOOLTIP: &str = "Physical size of one sensor pixel in nanometers. Default is the IMX636 sensor pitch: 4860 nm (4.86 µm). Shared with plugins for coordinate conversion and used by the ruler/scale bar. In optical setups with magnification, replace it with the effective sample-plane calibration.";
+                    const PIXEL_SCALE_TOOLTIP: &str = "Physical size of one sensor pixel in nanometers. Default is the IMX636 sensor pitch: 4860 nm (4.86 µm). Shared with plugins for coordinate conversion and used by the ruler/scale bar. Set this to the calibrated physical scale of your optical setup when measuring real-world distances.";
                     const SENSOR_DIMENSIONS_TOOLTIP: &str = "Sensor pixel dimensions. Must match the connected camera. Defaults to IMX636 (1280x720). Used for ROI validation and plugin coordinate systems. Only editable when idle.";
                     const ACQ_TIME_TOOLTIP: &str = "Duration of each preview frame's accumulation window. Lower values give finer temporal resolution but fewer events per frame. Higher values integrate more events for a brighter preview but reduce temporal detail.";
                     const EVENT_HISTORY_TOOLTIP: &str = "Maximum memory for retained decoded event history. Plugins can access past frames from this buffer. Increase for longer analysis windows; decrease to save RAM.";
@@ -10327,17 +10143,16 @@ impl eframe::App for CameraApp {
                                 !camera_configuration_workflow_active,
                                 egui::DragValue::new(&mut self.nm_per_pixel)
                                     .speed(1.0)
-                                    .range(1.0..=10_000.0),
+                                    .range(0.1..=1_000_000_000.0),
                             )
                             .on_hover_text(PIXEL_SCALE_TOOLTIP);
                         if response.changed() {
                             global_settings_changed = true;
                         }
-                        // Every micrometre this app prints comes from this
-                        // number. The default is the bare sensor pitch, which
-                        // is the sample-plane scale only for direct detection,
-                        // so readouts stay marked until someone states that it
-                        // holds for their setup.
+                        // Physical length readouts come from this scale. The
+                        // default is the bare sensor pitch, which only matches
+                        // unmagnified/direct sensor coordinates, so readouts
+                        // stay marked until calibrated for the active setup.
                         if ui
                             .add_enabled(
                                 !camera_configuration_workflow_active,
@@ -10347,10 +10162,9 @@ impl eframe::App for CameraApp {
                                 ),
                             )
                             .on_hover_text(
-                                "Tick this once the value above is the real sample-plane scale \
-                                 (sensor pitch divided by the optical magnification). Until then \
-                                 the scale bar, ruler and line profile mark their micrometre \
-                                 readings as uncalibrated.",
+                                "Tick this once the value above reflects your calibrated physical \
+                                 pixel scale. Until then, the scale bar, ruler, and line profile \
+                                 mark their physical length readings as uncalibrated.",
                             )
                             .changed()
                         {
@@ -12562,11 +12376,7 @@ fn host_view_chip(
 
 fn short_host_view_chip_title(title: &str) -> String {
     const MAX_CHARS: usize = 22;
-    let compact = title
-        .trim()
-        .replace(" Candidate Events", " events")
-        .replace(" Table", "")
-        .replace(" 3D", "");
+    let compact = title.trim().replace(" Table", "").replace(" 3D", "");
     if compact.chars().count() <= MAX_CHARS {
         return compact;
     }
@@ -13267,7 +13077,7 @@ mod tests {
     use augur_event_types::{BackpressureBehavior, CursorPolicy};
     use augur_runtime::{LiveHostDatasetSnapshot, LivePluginHostSnapshot};
     use std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         fs,
         path::PathBuf,
         sync::{
@@ -13719,7 +13529,6 @@ mod tests {
     use crate::{
         inspection_3d::{Investigation3dLayer, Investigation3dPoint, Investigation3dScene},
         investigation::{AnalysisRoi, InvestigationLayerStyle, InvestigationState},
-        plugin_loader::PluginEventHistory,
         point_cloud::PointCloudState,
         python_ingress::PythonIngressDatasetInfo,
         viewer_widget::{AppMode, ViewerReplayState},
@@ -13731,6 +13540,7 @@ mod tests {
         PACKED_EVENT_RECORD_BYTES,
     };
     use augur_plugin_api::{FfiCdEvent, HostCommandOutcome, HostMarkerShape, HostViewKind};
+    use augur_runtime::PluginEventHistory;
 
     fn raw_layer_style(title: &str, color: [u8; 4], size: f32) -> InvestigationLayerStyle {
         InvestigationLayerStyle {
@@ -13930,12 +13740,12 @@ mod tests {
     #[test]
     fn host_view_chip_titles_are_shortened_for_analysis_panel() {
         assert_eq!(
-            short_host_view_chip_title("Accepted Candidate Events Table"),
-            "Accepted events"
+            short_host_view_chip_title("Tracked Features Table"),
+            "Tracked Features"
         );
         assert_eq!(
-            short_host_view_chip_title("Rejected Candidate Events 3D"),
-            "Rejected events"
+            short_host_view_chip_title("Velocity Field 3D"),
+            "Velocity Field"
         );
         assert_eq!(
             short_host_view_chip_title("Very Long Host View Name That Will Wrap"),
@@ -14408,7 +14218,6 @@ mod tests {
             }),
             on_style: Some(style.clone()),
             off_style: None,
-            selected_event_ids: &HashSet::new(),
             investigation: &investigation,
             sensor_width: 128,
             sensor_height: 128,
@@ -14424,7 +14233,6 @@ mod tests {
             }),
             on_style: Some(style),
             off_style: None,
-            selected_event_ids: &HashSet::new(),
             investigation: &investigation,
             sensor_width: 128,
             sensor_height: 128,
@@ -14476,7 +14284,6 @@ mod tests {
             active_roi: None,
             on_style: Some(style.clone()),
             off_style: None,
-            selected_event_ids: &HashSet::new(),
             investigation: &investigation,
             sensor_width: 128,
             sensor_height: 128,
@@ -14487,7 +14294,6 @@ mod tests {
             active_roi: None,
             on_style: Some(style),
             off_style: None,
-            selected_event_ids: &HashSet::new(),
             investigation: &investigation,
             sensor_width: 128,
             sensor_height: 128,
@@ -14514,7 +14320,6 @@ mod tests {
             active_roi: None,
             on_style: Some(raw_layer_style("ON", [200, 10, 20, 180], 2.0)),
             off_style: None,
-            selected_event_ids: &HashSet::new(),
             investigation: &investigation,
             sensor_width: 128,
             sensor_height: 128,
@@ -14526,7 +14331,6 @@ mod tests {
             active_roi: None,
             on_style: Some(raw_layer_style("ON", [1, 2, 3, 180], 7.0)),
             off_style: None,
-            selected_event_ids: &HashSet::new(),
             investigation: &investigation,
             sensor_width: 128,
             sensor_height: 128,

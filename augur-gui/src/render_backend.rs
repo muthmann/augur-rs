@@ -2,7 +2,7 @@ use eframe::{egui_wgpu, NativeOptions, Renderer};
 
 use crate::app::CameraApp;
 
-const APP_TITLE: &str = "AugurRS — EVK4 / IMX636 Event Camera";
+const APP_TITLE: &str = "AugurRS — Event-Based Vision Workbench";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RendererPreference {

@@ -1058,8 +1058,8 @@ pub fn render_density2d_view(
         ui.separator();
 
         let mut settings = state.settings();
-        ui.label("Pixel size");
-        ui.add(egui::Slider::new(&mut settings.pixel_size, 5.0..=100.0));
+        ui.label("Bin size");
+        ui.add(egui::Slider::new(&mut settings.pixel_size, 0.5..=1000.0).logarithmic(true));
         ui.label("Contrast");
         ui.add(egui::Slider::new(
             &mut settings.contrast_percentile,
@@ -1109,7 +1109,7 @@ pub fn render_density2d_view(
             state.rendered_size[0], state.rendered_size[1]
         ));
         ui.separator();
-        ui.label(format!("Pixel size: {:.1}", state.settings.pixel_size));
+        ui.label(format!("Bin size: {:.1}", state.settings.pixel_size));
         ui.separator();
         ui.label(format!(
             "Contrast: {:.1}th percentile",
@@ -1419,7 +1419,7 @@ pub fn render_line_series_view(
             series_visible_stats(dataset, bounds.min()[0], bounds.max()[0])
         {
             ui.label(format!(
-                "visible: mean {}  min {}  max {}  Vpp {}  ({points} pts)",
+                "visible: mean {}  min {}  max {}  span {}  ({points} pts)",
                 format_si(mean),
                 format_si(min),
                 format_si(max),
@@ -1464,7 +1464,7 @@ pub fn render_line_series_view(
             _ => {
                 ui.weak("click: cursor A · shift-click: cursor B")
                     .on_hover_text(
-                        "Two x-cursors with Δx, 1/Δx (frequency), and Δy on the primary line.",
+                        "Two x-cursors with Δx, 1/Δx (inverse span), and Δy on the primary line.",
                     );
             }
         }
@@ -1832,11 +1832,10 @@ pub fn render_density_window_viewport(
                 data.clear_requested = true;
             }
             ui.separator();
-            ui.label("Pixel size");
-            ui.add(egui::Slider::new(
-                &mut data.settings.pixel_size,
-                5.0..=100.0,
-            ));
+            ui.label("Bin size");
+            ui.add(
+                egui::Slider::new(&mut data.settings.pixel_size, 0.5..=1000.0).logarithmic(true),
+            );
             ui.label("Contrast");
             ui.add(egui::Slider::new(
                 &mut data.settings.contrast_percentile,
@@ -1894,7 +1893,7 @@ pub fn render_density_window_viewport(
         ui.separator();
         ui.label(format!("Image: {rendered_width} x {rendered_height} px"));
         ui.separator();
-        ui.label(format!("Pixel size: {:.1}", settings.pixel_size));
+        ui.label(format!("Bin size: {:.1}", settings.pixel_size));
         ui.separator();
         ui.label(format!(
             "Contrast: {:.1}th percentile",

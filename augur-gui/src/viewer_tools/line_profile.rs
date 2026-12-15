@@ -213,9 +213,9 @@ fn render_line_profile_viewport(ui: &mut egui::Ui, shared: &Arc<Mutex<LineProfil
         .unwrap_or(0.0);
     let scale = data.scale;
     let length_note = ui.small(format!(
-        "Line length {length_px:.1} px \u{00B7} {:.2} \u{00B5}m{} \u{00B7} \
+        "Line length {length_px:.1} px \u{00B7} {}{} \u{00B7} \
          {} samples along the Bresenham walk",
-        scale.micrometers(length_px),
+        scale.format_length(length_px),
         scale.suffix(),
         data.profile_on.len()
     ));

@@ -2,7 +2,7 @@ use augur_plugin_api::{SettingItem, SettingKind, StatusEntry};
 use egui::Color32;
 use serde_json::json;
 
-use crate::plugin_loader::DynPlugin;
+use augur_runtime::DynPlugin;
 
 pub fn render_plugin_settings(
     ui: &mut egui::Ui,
