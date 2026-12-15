@@ -3,19 +3,28 @@
 ## Summary
 
 Augur can accept NumPy event arrays published from Python through the
-`evt3.augur` connector. This first integration stage is intentionally
+host-owned `augur_events` client. This first integration stage is intentionally
 copy-based: Python validates and packs each event chunk as `packed_xypt_v1`,
 then Augur receives those chunks over a loopback TCP protocol, decodes them
 into an in-memory event timeline, and opens that timeline through the existing
 decoded replay pipeline.
 
-The user-facing workflow is:
+Install the client from this repository with `python -m pip install ./python`.
+It requires NumPy and accepts arrays from any producer, without a camera,
+decoder package or plugin. The user-facing workflow is:
 
 ```python
-import evt3
+import numpy as np
+import augur_events
 
-events = evt3.decode_file("recording.raw")
-evt3.augur.publish_events(events, name="recording-analysis-window")
+augur_events.publish_events(
+    x=np.array([10, 11], dtype=np.uint16),
+    y=np.array([20, 21], dtype=np.uint16),
+    p=np.array([0, 1], dtype=np.uint8),
+    t=np.array([100, 200], dtype=np.uint64),
+    geometry=(1280, 720),
+    name="example",
+)
 ```
 
 Augur then renders the published events with the normal 2D preview, 3D
@@ -24,7 +33,7 @@ raw-event view, viewer tools, replay transport, and runtime plugin path.
 ## GUI Workflow
 
 1. In Augur, choose `Tools -> Listen for Python Events...`.
-2. In Python, call `evt3.augur.publish_events(...)`.
+2. In Python, call `augur_events.publish_events(...)`.
 3. Augur receives and validates the finite dataset.
 4. When publication finishes, Augur opens the dataset as an in-memory decoded
    replay, decodes the first frame, and pauses.
@@ -91,12 +100,16 @@ Augur validates the protocol envelope:
 - final event count against `start_events.event_count`
 
 dtype, array shape, and timestamp monotonicity validation are handled in the
-evt3 Python connector before bytes are sent.
+`augur_events` client before bytes are sent. The client and its protocol
+regressions are maintained in `python/`; the receiver is independent of the
+producer implementation.
 
 ## Files
 
 | File | Role |
 |---|---|
+| `python/augur_events/__init__.py` | Standalone NumPy publishing client |
+| `python/tests/test_ingress.py` | Chunking, wire records, session and validation regressions |
 | `augur-gui/src/python_ingress.rs` | Python ingress listener, protocol parser, packed batch decoder |
 | `augur-gui/src/app.rs` | Tools menu wiring, dataset acceptance, in-memory replay startup, status chip |
 | `docs/adr/021-python-event-ingress.md` | Architecture decision for the first-stage copy-based ingress |
@@ -109,3 +122,5 @@ evt3 Python connector before bytes are sent.
 - `cargo test -p augur-gui python_ingress --locked`
 - `cargo check -p augur-gui --bin AugurRS`
 - `cargo test -p augur-gui --locked`
+
+The client installation and array conventions are described in [Python client](../../python/README.md).

@@ -6,10 +6,10 @@ Accepted
 
 ## Context
 
-The companion evt3 Python package can now expose decoded events as stable NumPy
-arrays and publish those arrays through a small `evt3.augur` connector. Augur
-needs to receive that data in a way that is easy for users, bounded in memory,
-and compatible with the existing viewer, 3D, and plugin pipeline.
+Python applications produce event arrays independently of the recorder. Augur
+needs a public publishing client that accepts ordinary NumPy arrays from any
+producer and feeds the existing viewer, 3D and plugin pipeline. The client and
+its protocol tests belong to this repository, alongside the receiving host.
 
 The long-term target is an external event timeline or `EventSource` that can
 borrow shared-memory or memory-mapped Python data directly. That is not the
@@ -24,7 +24,9 @@ seek behavior.
 
 ## Decision
 
-Add a GUI-owned Python ingress listener in `augur-gui`.
+Add a GUI-owned Python ingress listener in `augur-gui` and the standalone
+`augur_events` client in `python/`. The client depends only on NumPy; it has no
+decoder or plugin dependency.
 
 - The listener binds to `127.0.0.1:57295` by default.
 - The protocol is versioned JSON control messages plus binary
@@ -46,8 +48,8 @@ Add a GUI-owned Python ingress listener in `augur-gui`.
   play, pause, seek, step, restart, 2D inspection, 3D inspection, and plugin
   analysis.
 - Existing Augur viewer, 3D, and plugin code paths remain unchanged.
-- The protocol is independent of evt3's internal Python container
-  implementation.
+- The protocol accepts arrays and array-like objects without depending on
+  any external event-container implementation.
 - The loopback-only server avoids accidental remote control surfaces.
 
 ### Negative
@@ -64,9 +66,8 @@ Add a GUI-owned Python ingress listener in `augur-gui`.
 
 - The later external `EventSource` design can replace the in-memory decoded
   timeline under the same Python-facing API.
-- The protocol validates transport metadata, while evt3 remains responsible
-  for NumPy dtype, shape, timestamp ordering, and geometry validation before
-  publication.
+- The protocol validates transport metadata, while the host-owned client validates
+  NumPy dtype, shape, timestamp ordering, and geometry before publication.
 
 ## Alternatives Considered
 
