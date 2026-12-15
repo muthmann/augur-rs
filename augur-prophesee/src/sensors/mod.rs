@@ -1,18 +1,23 @@
 mod imx636;
 
 use augur_core::{
-    camera::{SensorMonitoring, SensorMonitoringSelection},
+    camera::{CameraCapabilities, SensorGeometry, SensorMonitoring, SensorMonitoringSelection},
     config::*,
     Result,
 };
 
-pub use imx636::Imx636;
+pub use imx636::{Imx636, IMX636_PIXEL_PITCH_NM};
 
 use crate::transport::Transport;
 
 pub trait PseeSensor: Send {
     fn name(&self) -> &'static str;
     fn geometry(&self) -> (u16, u16);
+
+    fn capabilities(&self) -> CameraCapabilities {
+        let (width, height) = self.geometry();
+        CameraCapabilities::generic_unknown(SensorGeometry::new(width, height))
+    }
 
     /// Validate and freeze a complete configuration before any register is
     /// changed. Implementations may resolve device-specific resources such as

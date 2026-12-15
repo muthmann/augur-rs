@@ -1,9 +1,10 @@
 use augur_core::{
     camera::{
-        DeviceInfo, EventCamera, PacketStreamCamera, PacketStreamReader, SensorMonitoring,
-        SensorMonitoringSelection,
+        CameraCapabilities, DeviceInfo, EventCamera, ExternalTriggerControl, PacketStreamCamera,
+        PacketStreamReader, PixelMaskControl, RoiControl, SensorMonitoring,
+        SensorMonitoringControl, SensorMonitoringSelection, TriggerChannelSpec,
     },
-    config::CameraConfig,
+    config::{CameraConfig, ExternalTriggerConfig, PixelMaskConfig, RoiConfig},
     CameraError, Result,
 };
 
@@ -20,12 +21,17 @@ pub struct Evk4Camera<S: PseeSensor> {
     sensor: S,
     config: CameraConfig,
     info: DeviceInfo,
+    trigger_channels: Vec<TriggerChannelSpec>,
     streaming: bool,
 }
 
 impl Evk4Camera<Imx636> {
     pub fn open_imx636() -> Result<Self> {
-        let mut transport = Transport::open_first()?;
+        Self::open_imx636_device(None)
+    }
+
+    pub fn open_imx636_device(device_id: Option<&str>) -> Result<Self> {
+        let mut transport = Transport::open_device(device_id)?;
         let board = transport.board_info().clone();
         let interface_number = transport.interface_number();
 
@@ -119,11 +125,16 @@ impl Evk4Camera<Imx636> {
             }),
         };
 
+        let capabilities = sensor.capabilities();
+        let trigger_channels = capabilities.trigger_channels.clone();
+        let config = CameraConfig::for_capabilities(&capabilities);
+
         Ok(Self {
             transport,
             sensor,
-            config: CameraConfig::default(),
+            config,
             info,
+            trigger_channels,
             streaming: false,
         })
     }
@@ -172,6 +183,61 @@ impl<S: PseeSensor> EventCamera for Evk4Camera<S> {
         self.info.clone()
     }
 
+    fn capabilities(&self) -> CameraCapabilities {
+        self.sensor.capabilities()
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        self.sensor.read_monitoring(&mut self.transport)
+    }
+
+    fn read_monitoring_selected(
+        &mut self,
+        selection: SensorMonitoringSelection,
+    ) -> Result<SensorMonitoring> {
+        self.sensor
+            .read_monitoring_selected(&mut self.transport, selection)
+    }
+}
+
+impl<S: PseeSensor> RoiControl for Evk4Camera<S> {
+    fn set_roi(&mut self, roi: &RoiConfig) -> Result<()> {
+        self.sensor.set_roi(&mut self.transport, roi)?;
+        self.config.roi = *roi;
+        Ok(())
+    }
+}
+
+impl<S: PseeSensor> PixelMaskControl for Evk4Camera<S> {
+    fn set_pixel_mask(&mut self, mask: &PixelMaskConfig) -> Result<()> {
+        self.sensor.set_pixel_mask(&mut self.transport, mask)?;
+        self.config.pixel_mask = mask.clone();
+        Ok(())
+    }
+
+    fn max_pixel_mask_slots(&self) -> Option<usize> {
+        self.sensor.capabilities().pixel_mask.max_slots
+    }
+}
+
+impl<S: PseeSensor> ExternalTriggerControl for Evk4Camera<S> {
+    fn set_external_trigger(&mut self, cfg: &ExternalTriggerConfig) -> Result<()> {
+        if self.streaming && *cfg != self.config.external_triggers {
+            return Err(CameraError::Config(
+                "external triggers cannot be toggled while streaming".into(),
+            ));
+        }
+        self.sensor.set_external_trigger(&mut self.transport, cfg)?;
+        self.config.external_triggers = cfg.clone();
+        Ok(())
+    }
+
+    fn supported_trigger_channels(&self) -> &[TriggerChannelSpec] {
+        &self.trigger_channels
+    }
+}
+
+impl<S: PseeSensor> SensorMonitoringControl for Evk4Camera<S> {
     fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
         self.sensor.read_monitoring(&mut self.transport)
     }

@@ -1,7 +1,11 @@
 use std::{thread, time::Duration};
 
 use augur_core::{
-    camera::{BiasCodes, BiasReadback, SensorMonitoring, SensorMonitoringSelection},
+    camera::{
+        BiasCodes, BiasParameterSpec, BiasReadback, CameraCapabilities, CameraParameterSchema,
+        DigitalFilterCapabilities, PixelMaskCapabilities, SensorGeometry, SensorMonitoring,
+        SensorMonitoringCapabilities, SensorMonitoringSelection, TriggerChannelSpec,
+    },
     config::{BiasConfig, DigitalFilterConfig, ExternalTriggerConfig, PixelMaskConfig, RoiConfig},
     CameraError, Result,
 };
@@ -10,6 +14,7 @@ use crate::{debug, sensors::PseeSensor, transport::Transport, treuzell::Treuzell
 
 const SENSOR_WIDTH: u16 = 1280;
 const SENSOR_HEIGHT: u16 = 720;
+pub const IMX636_PIXEL_PITCH_NM: f64 = 4_860.0;
 
 const REG_SENSOR_ID: u32 = 0x0014;
 const REG_SENSOR_MODE: u32 = 0xF128;
@@ -159,6 +164,90 @@ impl Imx636 {
 
     pub fn compatible(&self) -> &[String] {
         &self.compatible
+    }
+
+    pub fn capabilities() -> CameraCapabilities {
+        CameraCapabilities {
+            geometry: SensorGeometry::new(SENSOR_WIDTH, SENSOR_HEIGHT),
+            default_pixel_pitch_nm: Some(IMX636_PIXEL_PITCH_NM),
+            supports_roi: true,
+            pixel_mask: PixelMaskCapabilities {
+                supported: true,
+                max_slots: Some(DEM_SLOTS),
+                label: "Pixel Mask (DEM)".into(),
+                description: "Digital Event Mask. Suppresses events from up to 64 individual defective or hot pixels in hardware. Use this to silence persistently noisy pixels.".into(),
+            },
+            trigger_channels: vec![TriggerChannelSpec {
+                channel: 0,
+                label: "Enable channel 0 (TRIG_IN)".into(),
+                description: "Inserts external trigger events into the EVT3 stream when an edge arrives on the EVK4 TRIG_IN pin, timestamped on the camera clock. Cannot change while streaming.".into(),
+            }],
+            triggers_changeable_while_streaming: false,
+            monitoring: SensorMonitoringCapabilities {
+                pixel_dead_time: true,
+                illumination: true,
+                temperature: true,
+                bias_codes: true,
+            },
+            parameters: CameraParameterSchema {
+                biases_summary: "Analog pixel tuning. Values are relative offsets from factory defaults.".into(),
+                biases: vec![
+                    BiasParameterSpec {
+                        key: "diff_on".into(),
+                        label: "diff_on".into(),
+                        description: "ON contrast threshold. Lower = more sensitive to brightness increases (more ON events, more noise). Higher = requires larger brightness change.".into(),
+                        min: -85,
+                        max: 140,
+                        default_offset: 0,
+                        monitored_quantity: None,
+                    },
+                    BiasParameterSpec {
+                        key: "diff_off".into(),
+                        label: "diff_off".into(),
+                        description: "OFF contrast threshold. Lower = more sensitive to brightness decreases (more OFF events, more noise). Higher = requires larger dimming change.".into(),
+                        min: -35,
+                        max: 190,
+                        default_offset: 0,
+                        monitored_quantity: None,
+                    },
+                    BiasParameterSpec {
+                        key: "fo".into(),
+                        label: "fo".into(),
+                        description: "Pixel low-pass filter cutoff. Lower = filters more high-frequency flicker (e.g. fluorescent lights) but increases latency. Higher = faster response but admits more flicker noise.".into(),
+                        min: -35,
+                        max: 55,
+                        default_offset: 0,
+                        monitored_quantity: None,
+                    },
+                    BiasParameterSpec {
+                        key: "hpf".into(),
+                        label: "hpf".into(),
+                        description: "Pixel high-pass filter cutoff. Lower = responds to slower illumination changes. Higher = only responds to fast transients, filtering out slow changes.".into(),
+                        min: 0,
+                        max: 120,
+                        default_offset: 0,
+                        monitored_quantity: None,
+                    },
+                    BiasParameterSpec {
+                        key: "refr".into(),
+                        label: "refr".into(),
+                        description: "Refractory period. Higher = shorter dead time, allowing faster event rates. Lower = longer dead time, suppresses hot pixel noise but may miss rapid changes.".into(),
+                        min: -20,
+                        max: 235,
+                        default_offset: 0,
+                        monitored_quantity: Some("pixel_dead_time_us".into()),
+                    },
+                ],
+                digital_filters: DigitalFilterCapabilities {
+                    supports_stc: true,
+                    supports_trail: true,
+                    stc_and_trail_mutually_exclusive: true,
+                    stc_threshold_min_us: 1_000,
+                    stc_threshold_max_us: 100_000,
+                    summary: "Hardware noise filters on the sensor's digital pipeline. STC and Trail are mutually exclusive — they share the same on-chip processing block.".into(),
+                },
+            },
+        }
     }
 
     pub fn probe(tz: &mut Treuzell<'_>, device_id: u32) -> Result<bool> {
@@ -448,6 +537,10 @@ impl PseeSensor for Imx636 {
         (SENSOR_WIDTH, SENSOR_HEIGHT)
     }
 
+    fn capabilities(&self) -> CameraCapabilities {
+        Self::capabilities()
+    }
+
     fn prepare_configuration(
         &self,
         config: &augur_core::config::CameraConfig,
@@ -455,6 +548,7 @@ impl PseeSensor for Imx636 {
         config.validate(SENSOR_WIDTH, SENSOR_HEIGHT)?;
         Self::validate_bias_ranges(&config.biases)?;
         Self::validate_digital_filter(&config.digital_filter)?;
+        Self::external_trigger_sequence(&config.external_triggers)?;
 
         let mut prepared = config.clone();
         prepared.pixel_mask.masked_pixels = config
@@ -1479,6 +1573,30 @@ mod tests {
         // The ADC result is 10 bits; anything wider would be a field-mask bug.
         assert_eq!(ADC_DAC_DYN_MASK, 0x3FF);
         assert_eq!(ADC_DAC_DYN_MASK & ADC_DONE_DYN, 0);
+    }
+
+    #[test]
+    fn imx636_capabilities_and_preflight_enforce_sensor_constraints() {
+        let caps = Imx636::capabilities();
+        let sensor = Imx636::default();
+        let base = augur_core::config::CameraConfig::for_capabilities(&caps);
+        caps.validate_config(&base)
+            .expect("default IMX636 config must validate");
+        sensor
+            .prepare_configuration(&base)
+            .expect("default IMX636 config must pass preflight");
+
+        let mut conflict_filters = base.clone();
+        conflict_filters.digital_filter.stc_enabled = true;
+        conflict_filters.digital_filter.trail_enabled = true;
+        assert!(caps.validate_config(&conflict_filters).is_err());
+        assert!(sensor.prepare_configuration(&conflict_filters).is_err());
+
+        let mut bad_trigger = base;
+        bad_trigger.external_triggers.enabled = true;
+        bad_trigger.external_triggers.channel = 1;
+        assert!(caps.validate_config(&bad_trigger).is_err());
+        assert!(sensor.prepare_configuration(&bad_trigger).is_err());
     }
 
     #[test]
