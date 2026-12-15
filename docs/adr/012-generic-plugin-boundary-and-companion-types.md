@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md): `augur-plugin-types` and domain-specific payload crates are now maintained exclusively in external plugin repositories rather than inside this workspace.
+
+Previously: Accepted
 
 ## Context
 
