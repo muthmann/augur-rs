@@ -255,6 +255,23 @@ class AugurSession:
         return _read_json_line(self._file)
 
 
+def _pick_named(container: Any, aliases: tuple[str, ...], *, kind: str) -> Any:
+    if kind == "mapping":
+        for name in aliases:
+            if name in container:
+                return container[name]
+    elif kind == "ndarray":
+        names = container.dtype.names or ()
+        for name in aliases:
+            if name in names:
+                return container[name]
+    else:
+        for name in aliases:
+            if hasattr(container, name):
+                return getattr(container, name)
+    raise KeyError(aliases[0])
+
+
 def _normalize_event_input(
     *,
     events: Any,
@@ -262,12 +279,12 @@ def _normalize_event_input(
     y: Any,
     p: Any,
     t: Any,
-    geometry: tuple[int, int] | None,
+    geometry: tuple[int, ...] | None,
     time_unit: str,
     validate: bool,
 ) -> _EventView:
-    if time_unit != "us":
-        raise ValueError("time_unit must be 'us'")
+    if time_unit not in ("us", "ns", "ms", "s"):
+        raise ValueError(f"unsupported time_unit {time_unit!r}; expected 'us', 'ns', 'ms', or 's'")
     if events is not None and any(value is not None for value in (x, y, p, t)):
         raise ValueError("provide either events or explicit x/y/p/t arrays, not both")
 
@@ -275,6 +292,8 @@ def _normalize_event_input(
         x, y, p, t = _arrays_from_events(events)
         if geometry is None:
             geometry = getattr(events, "sensor_size", None)
+        if geometry is None:
+            geometry = getattr(events, "dimensions", None)
     elif any(value is None for value in (x, y, p, t)):
         raise ValueError("x, y, p, and t are required when events is not provided")
 
@@ -289,35 +308,59 @@ def _normalize_event_input(
     _validate_integer_dtype("x", x_arr)
     _validate_integer_dtype("y", y_arr)
     _validate_integer_dtype("p", p_arr, allow_bool=True)
-    _validate_integer_dtype("t", t_arr)
 
     if validate:
         _validate_range("x", x_arr, minimum=0, maximum=width - 1)
         _validate_range("y", y_arr, minimum=0, maximum=height - 1)
-        _validate_range("t", t_arr, minimum=0, maximum=np.iinfo(np.uint64).max)
-        _validate_timestamps_nondecreasing(t_arr)
 
-    return _EventView(x=x_arr, y=y_arr, p=p_arr, t=t_arr, geometry=(width, height))
+    t_us = _convert_timestamps_to_us(t_arr, time_unit=time_unit, validate=validate)
+    if validate:
+        _validate_timestamps_nondecreasing(t_arr)
+        _validate_timestamps_nondecreasing(t_us)
+
+    return _EventView(x=x_arr, y=y_arr, p=p_arr, t=t_us, geometry=(width, height))
 
 
 def _arrays_from_events(events: Any) -> tuple[Any, Any, Any, Any]:
+    field_aliases = (
+        ("x",),
+        ("y",),
+        ("p", "pol", "polarity", "on"),
+        ("t", "ts", "timestamp"),
+    )
+    if isinstance(events, np.ndarray):
+        if events.dtype.names is None:
+            raise ValueError(
+                "NumPy ndarray events must be a structured array with x, y, p, and t fields"
+            )
+        try:
+            return tuple(_pick_named(events, aliases, kind="ndarray") for aliases in field_aliases)  # type: ignore[return-value]
+        except KeyError as exc:
+            raise ValueError(
+                "structured events array must contain x, y, p/pol/polarity/on, and t/ts/timestamp fields"
+            ) from exc
     if isinstance(events, Mapping):
         try:
-            return events["x"], events["y"], events["p"], events["t"]
+            return tuple(_pick_named(events, aliases, kind="mapping") for aliases in field_aliases)  # type: ignore[return-value]
         except KeyError as exc:
             raise ValueError("events mapping must contain x, y, p, and t keys") from exc
     try:
-        return events.x, events.y, events.p, events.t
-    except AttributeError as exc:
+        return tuple(_pick_named(events, aliases, kind="attr") for aliases in field_aliases)  # type: ignore[return-value]
+    except KeyError as exc:
         raise ValueError("events must expose x, y, p, and t arrays") from exc
 
 
-def _validate_geometry(geometry: tuple[int, int] | None) -> tuple[int, int]:
+def _validate_geometry(geometry: tuple[int, ...] | None) -> tuple[int, int]:
     if geometry is None:
         raise ValueError("geometry is required when publishing raw NumPy arrays")
-    if len(geometry) != 2:
-        raise ValueError("geometry must be a (width, height) pair")
-    width, height = geometry
+    if len(geometry) == 2:
+        width, height = geometry
+    elif len(geometry) == 3:
+        width, height, channels = geometry
+        if not isinstance(channels, (int, np.integer)) or int(channels) <= 0:
+            raise ValueError("geometry channel count must be a positive integer")
+    else:
+        raise ValueError("geometry must be a (width, height) or (width, height, channels) tuple")
     if not isinstance(width, (int, np.integer)) or not isinstance(height, (int, np.integer)):
         raise TypeError("geometry width and height must be integers")
     width = int(width)
@@ -389,11 +432,48 @@ def _validate_chunk_events(chunk_events: int) -> int:
     return chunk_events
 
 
+def _convert_timestamps_to_us(
+    t_arr: np.ndarray, *, time_unit: str, validate: bool
+) -> np.ndarray:
+    u64_max = int(np.iinfo(np.uint64).max)
+    if time_unit == "s":
+        if np.issubdtype(t_arr.dtype, np.floating):
+            if not np.all(np.isfinite(t_arr)):
+                raise ValueError("t contains non-finite timestamps")
+            if np.any(t_arr < 0.0):
+                raise ValueError("t contains negative timestamps")
+            scaled = np.rint(t_arr * 1_000_000.0)
+            if validate and np.any(scaled > float(u64_max)):
+                raise ValueError("t overflows uint64 microseconds")
+            return scaled.astype(np.uint64)
+        _validate_integer_dtype("t", t_arr)
+        if validate:
+            _validate_range("t", t_arr, minimum=0, maximum=u64_max // 1_000_000)
+        return t_arr.astype(np.uint64) * np.uint64(1_000_000)
+
+    _validate_integer_dtype("t", t_arr)
+    if time_unit == "ms":
+        if validate:
+            _validate_range("t", t_arr, minimum=0, maximum=u64_max // 1_000)
+        return t_arr.astype(np.uint64) * np.uint64(1_000)
+    if time_unit == "ns":
+        if validate:
+            _validate_range("t", t_arr, minimum=0, maximum=u64_max)
+        return t_arr.astype(np.uint64) // np.uint64(1_000)
+    # time_unit == "us"
+    if validate:
+        _validate_range("t", t_arr, minimum=0, maximum=u64_max)
+    return t_arr.astype(np.uint64, copy=False)
+
+
 def _pack_chunk(x: np.ndarray, y: np.ndarray, p: np.ndarray, t: np.ndarray) -> np.ndarray:
     packed = np.zeros(x.shape[0], dtype=_PACKED_DTYPE)
     packed["x"] = np.asarray(x, dtype="<u2")
     packed["y"] = np.asarray(y, dtype="<u2")
-    packed["p"] = np.asarray(p != 0, dtype=np.uint8)
+    if np.issubdtype(p.dtype, np.signedinteger):
+        packed["p"] = np.asarray(p > 0, dtype=np.uint8)
+    else:
+        packed["p"] = np.asarray(p != 0, dtype=np.uint8)
     packed["t"] = np.asarray(t, dtype="<u8")
     return packed
 

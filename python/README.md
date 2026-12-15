@@ -26,12 +26,16 @@ augur_events.publish_events(
 )
 ```
 
-Inputs may also be mappings or objects exposing `x`, `y`, `p`, `t`. Pass the
-geometry explicitly, or provide a `sensor_size` pair on an input object.
-Timestamps are nondecreasing microseconds; coordinates must fit the geometry.
-Each dataset must contain at least one event so the viewer can open a replay.
-Nonzero polarity values mean ON. Publication copies bounded chunks into the
-versioned packed transport; it does not make a zero-copy claim.
+Inputs may also be structured NumPy arrays (`x`, `y`, `p`/`pol`/`polarity`/`on`,
+`t`/`ts`/`timestamp`, as produced by `tonic`, `faery`, `expelliarmus`, or `evt3`),
+mappings, or objects exposing those fields. Pass `geometry` explicitly as
+`(width, height)` or `(width, height, channels)`, or provide `sensor_size` or
+`dimensions` on the input object. Supported `time_unit` values are `"us"`
+(default), `"ns"`, `"ms"`, and `"s"`. Timestamps are nondecreasing; coordinates
+must fit the geometry. Each dataset must contain at least one event so the
+viewer can open a replay. Boolean/`uint` nonzero polarities and signed polarities
+`> 0` mean ON (`-1` and `0` map to OFF). Publication copies bounded chunks into
+the versioned packed transport; it does not make a zero-copy claim.
 
 Reuse a connection with `with augur_events.connect() as session:` and call
 `session.publish_events(...)` for each dataset. The server advertises the maximum

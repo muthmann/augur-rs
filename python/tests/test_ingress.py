@@ -166,3 +166,51 @@ def test_failed_handshake_closes_socket_and_reader(monkeypatch):
 def test_invalid_server_envelopes_are_reported(message):
     with pytest.raises(augur_events.AugurProtocolError):
         augur_events._read_json_line(io.BytesIO(message))
+
+
+def test_structured_numpy_array_with_signed_polarity_and_aliases():
+    dtype = np.dtype([("t", "<u8"), ("x", "<u2"), ("y", "<u2"), ("on", "i1")])
+    structured = np.array(
+        [(100, 1, 2, -1), (200, 3, 4, 0), (300, 5, 6, 1)],
+        dtype=dtype,
+    )
+    with FakeServer() as server:
+        augur_events.publish_events(structured, geometry=(346, 260, 2), port=server.port)
+    assert server.messages[1]["geometry"] == [346, 260]
+    payload = b"".join(server.payloads)
+    assert struct.unpack_from("<HHBBQ", payload, 0) == (1, 2, 0, 0, 100)
+    assert struct.unpack_from("<HHBBQ", payload, 14) == (3, 4, 0, 0, 200)
+    assert struct.unpack_from("<HHBBQ", payload, 28) == (5, 6, 1, 0, 300)
+
+
+def test_faery_dimensions_and_time_unit_conversions():
+    container = SimpleNamespace(
+        x=np.array([10, 20], dtype=np.uint16),
+        y=np.array([15, 25], dtype=np.uint16),
+        pol=np.array([-1, 1], dtype=np.int8),
+        ts=np.array([1_500_000, 2_500_000], dtype=np.int64),
+        dimensions=(640, 480),
+    )
+    with FakeServer() as server:
+        augur_events.publish_events(container, port=server.port, time_unit="ns")
+    assert server.messages[1]["geometry"] == [640, 480]
+    payload = b"".join(server.payloads)
+    assert struct.unpack_from("<HHBBQ", payload, 0) == (10, 15, 0, 0, 1_500)
+    assert struct.unpack_from("<HHBBQ", payload, 14) == (20, 25, 1, 0, 2_500)
+
+    with FakeServer() as server:
+        augur_events.publish_events(
+            x=np.array([1, 2], dtype=np.uint16),
+            y=np.array([3, 4], dtype=np.uint16),
+            p=np.array([False, True], dtype=bool),
+            t=np.array([0.001, 0.0025], dtype=np.float64),
+            geometry=(100, 100),
+            time_unit="s",
+            port=server.port,
+        )
+    payload = b"".join(server.payloads)
+    assert struct.unpack_from("<HHBBQ", payload, 0) == (1, 3, 0, 0, 1_000)
+    assert struct.unpack_from("<HHBBQ", payload, 14) == (2, 4, 1, 0, 2_500)
+
+    with pytest.raises(ValueError, match="unsupported time_unit"):
+        augur_events.publish_events(**arrays(), geometry=(1280, 720), time_unit="minutes", port=1)
