@@ -142,11 +142,24 @@ pub struct Investigation3dFocusVolume {
 
 #[derive(Debug, Clone, Default)]
 pub struct Investigation3dScene {
+    pub revision: u64,
     pub layers: Vec<Investigation3dLayer>,
     pub focus_volume: Option<Investigation3dFocusVolume>,
 }
 
 impl Investigation3dScene {
+    pub fn new(
+        layers: Vec<Investigation3dLayer>,
+        focus_volume: Option<Investigation3dFocusVolume>,
+    ) -> Self {
+        static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            revision: NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            layers,
+            focus_volume,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.layers
             .iter()
@@ -424,6 +437,10 @@ pub(crate) struct WgpuInvestigation3dRenderer {
     /// Reused CPU staging for instance data so per-frame uploads allocate
     /// nothing.
     instance_scratch: Vec<PointInstanceRaw>,
+    instances_key: Option<(u64, Option<StableRowKey>)>,
+    rendered_key: Option<(u64, Option<StableRowKey>, Investigation3dState, [usize; 2])>,
+    instance_uploads: u64,
+    instance_upload_bytes: u64,
     display_texture: Option<wgpu::Texture>,
     display_view: Option<wgpu::TextureView>,
     depth_texture: Option<wgpu::Texture>,
@@ -559,6 +576,10 @@ impl WgpuInvestigation3dRenderer {
             instance_buffer: None,
             instance_capacity: 0,
             instance_scratch: Vec::new(),
+            instances_key: None,
+            rendered_key: None,
+            instance_uploads: 0,
+            instance_upload_bytes: 0,
             display_texture: None,
             display_view: None,
             depth_texture: None,
@@ -657,30 +678,38 @@ impl WgpuInvestigation3dRenderer {
         size: [usize; 2],
         selected: Option<&StableRowKey>,
     ) -> RenderTextureResult {
+        let render_key = (scene.revision, selected.cloned(), state.clone(), size);
+        if self.rendered_key.as_ref() == Some(&render_key) {
+            return Ok(self
+                .display_texture_id
+                .map(|id| PreviewDisplayTexture::Native { id, size }));
+        }
         self.ensure_target(size);
-
-        // Single pass straight into the reused staging vec: no intermediate
-        // per-point structs and no per-frame allocations.
-        self.instance_scratch.clear();
-        for layer in scene.layers.iter().filter(|layer| layer.visible) {
-            debug_assert!(
-                !layer.id.is_empty(),
-                "investigation layers should have stable ids"
-            );
-            self.instance_scratch
-                .extend(layer.points.iter().map(|point| PointInstanceRaw {
-                    position: point.position,
-                    color: point.color,
-                    size: point.size.max(0.75),
-                    selected: if point.item_key.as_ref() == selected {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                }));
+        let instances_key = (scene.revision, selected.cloned());
+        let instances_changed = self.instances_key.as_ref() != Some(&instances_key);
+        if instances_changed {
+            self.instance_scratch.clear();
+            for layer in scene.layers.iter().filter(|layer| layer.visible) {
+                debug_assert!(
+                    !layer.id.is_empty(),
+                    "investigation layers should have stable ids"
+                );
+                self.instance_scratch
+                    .extend(layer.points.iter().map(|point| PointInstanceRaw {
+                        position: point.position,
+                        color: point.color,
+                        size: point.size.max(0.75),
+                        selected: if point.item_key.as_ref() == selected {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    }));
+            }
+            self.ensure_instance_capacity(self.instance_scratch.len().max(1));
+            self.instances_key = Some(instances_key);
         }
         let instance_count = self.instance_scratch.len();
-        self.ensure_instance_capacity(instance_count.max(1));
 
         let view_proj = state.view_projection(egui::vec2(size[0] as f32, size[1] as f32));
         let uniforms = SceneUniforms {
@@ -692,7 +721,7 @@ impl WgpuInvestigation3dRenderer {
         self.queue()
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        if instance_count > 0 {
+        if instances_changed && instance_count > 0 {
             if let Some(instance_buffer) = &self.instance_buffer {
                 self.queue().write_buffer(
                     instance_buffer,
@@ -702,6 +731,11 @@ impl WgpuInvestigation3dRenderer {
             }
         }
 
+        if instances_changed {
+            self.instance_uploads += u64::from(instance_count > 0);
+            self.instance_upload_bytes +=
+                (instance_count * std::mem::size_of::<PointInstanceRaw>()) as u64;
+        }
         let Some(display_view) = &self.display_view else {
             return Ok(None);
         };
@@ -753,6 +787,7 @@ impl WgpuInvestigation3dRenderer {
             }
         }
         self.queue().submit(Some(encoder.finish()));
+        self.rendered_key = Some(render_key);
 
         let Some(texture_id) = self.display_texture_id else {
             return Ok(None);
@@ -1471,4 +1506,134 @@ fn project_point(rect: egui::Rect, view_proj: Mat4, position: Vec3) -> Option<eg
         rect.left() + (ndc.x + 1.0) * 0.5 * rect.width(),
         rect.top() + (1.0 - (ndc.y + 1.0) * 0.5) * rect.height(),
     ))
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::*;
+
+    fn fixture(count: usize) -> Investigation3dScene {
+        Investigation3dScene::new(
+            vec![Investigation3dLayer {
+                id: "test.points".to_owned(),
+                title: "Points".to_owned(),
+                visible: true,
+                points: (0..count)
+                    .map(|index| Investigation3dPoint {
+                        position: [
+                            (index % 100) as f32 / 100.0,
+                            ((index / 100) % 100) as f32 / 100.0,
+                            (index / 10_000) as f32 / 10.0,
+                        ],
+                        color: [100, 180, 220, 200],
+                        size: 1.0,
+                        item_key: Some(StableRowKey::new("points", index.to_string())),
+                        label: "point".into(),
+                    })
+                    .collect(),
+            }],
+            None,
+        )
+    }
+
+    #[test]
+    fn gpu_instances_survive_idle_orbit_resize_and_popup_but_change_for_data_and_selection() {
+        let Some(render_state) = crate::preview_renderer::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut popup = WgpuInvestigation3dRenderer::new(render_state.clone()).unwrap();
+        let mut renderer = WgpuInvestigation3dRenderer::new(render_state).unwrap();
+        for count in [12_000, 100_000] {
+            let mut scene = fixture(count);
+            let mut camera = Investigation3dState::default();
+            camera.fit_to_scene(&scene);
+            let initial_uploads = renderer.instance_uploads;
+            renderer.render(&scene, &camera, [128, 128], None).unwrap();
+            assert_eq!(renderer.instance_uploads, initial_uploads + 1);
+            let render_key = renderer.rendered_key.clone();
+            renderer.render(&scene, &camera, [128, 128], None).unwrap();
+            assert_eq!(renderer.rendered_key, render_key);
+            assert_eq!(renderer.instance_uploads, initial_uploads + 1);
+            camera.yaw += 0.1;
+            renderer.render(&scene, &camera, [128, 128], None).unwrap();
+            assert_ne!(renderer.rendered_key, render_key);
+            renderer.render(&scene, &camera, [160, 128], None).unwrap();
+            assert_eq!(renderer.instance_uploads, initial_uploads + 1);
+            let selected = StableRowKey::new("points", "0");
+            renderer
+                .render(&scene, &camera, [160, 128], Some(&selected))
+                .unwrap();
+            assert_eq!(renderer.instance_uploads, initial_uploads + 2);
+            assert_eq!(renderer.instance_scratch[0].selected, 1.0);
+            scene.layers[0].points[0].color = [255, 0, 0, 255];
+            scene = Investigation3dScene::new(scene.layers, scene.focus_volume);
+            renderer
+                .render(&scene, &camera, [160, 128], Some(&selected))
+                .unwrap();
+            assert_eq!(renderer.instance_uploads, initial_uploads + 3);
+            assert_eq!(renderer.instance_scratch[0].color, [255, 0, 0, 255]);
+            popup.render(&scene, &camera, [128, 128], None).unwrap();
+            let popup_uploads = popup.instance_uploads;
+            popup.render(&scene, &camera, [128, 128], None).unwrap();
+            assert_eq!(popup.instance_uploads, popup_uploads);
+            renderer
+                .device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "release CPU+GPU comparison; run explicitly with --release --ignored --nocapture"]
+    fn retained_3d_performance_comparison() {
+        let Some(render_state) = crate::preview_renderer::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut renderer = WgpuInvestigation3dRenderer::new(render_state).unwrap();
+        for count in [12_000, 100_000] {
+            let scene = fixture(count);
+            let mut camera = Investigation3dState::default();
+            camera.fit_to_scene(&scene);
+            for force_upload in [true, false] {
+                let initial_bytes = renderer.instance_upload_bytes;
+                let mut elapsed = Vec::new();
+                for iteration in 0..18 {
+                    camera.yaw += 0.01;
+                    if force_upload {
+                        renderer.instances_key = None;
+                        renderer.rendered_key = None;
+                    }
+                    let started = std::time::Instant::now();
+                    renderer.render(&scene, &camera, [640, 480], None).unwrap();
+                    renderer
+                        .device()
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: None,
+                        })
+                        .unwrap();
+                    if iteration >= 3 {
+                        elapsed.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                elapsed.sort_by(f64::total_cmp);
+                eprintln!("3D points={count} force_upload={force_upload} median_ms={:.6} p95_ms={:.6} uploaded_bytes={}",elapsed[elapsed.len()/2],elapsed[elapsed.len()-1],renderer.instance_upload_bytes-initial_bytes);
+            }
+            let started = std::time::Instant::now();
+            let initial_bytes = renderer.instance_upload_bytes;
+            for _ in 0..100 {
+                renderer.render(&scene, &camera, [640, 480], None).unwrap();
+            }
+            eprintln!(
+                "3D idle points={count} mean_us={:.6} uploaded_bytes={}",
+                started.elapsed().as_secs_f64() * 10000.0,
+                renderer.instance_upload_bytes - initial_bytes
+            );
+        }
+    }
 }

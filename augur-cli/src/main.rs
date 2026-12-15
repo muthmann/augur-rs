@@ -334,11 +334,13 @@ fn record(
 
         let stats = controller.stats_snapshot();
         println!(
-            "  {:.1} Mev/s | {:.1} MB/s | {} elapsed | {:.2} GB written",
+            "  {:.1} Mev/s | {:.1} MB/s | {} elapsed | {:.2} GB written | writer p95/p99 {:.3}/{:.3} ms",
             stats.mev_per_s,
             stats.mb_per_s,
             fmt_elapsed(stats.elapsed_s),
-            stats.bytes_total as f64 / (1024.0 * 1024.0 * 1024.0)
+            stats.bytes_total as f64 / (1024.0 * 1024.0 * 1024.0),
+            stats.disk_write_p95_us as f64 / 1_000.0,
+            stats.disk_write_p99_us as f64 / 1_000.0,
         );
 
         if let Some(max_s) = duration_s {
@@ -348,22 +350,35 @@ fn record(
         }
     }
 
-    let final_stats = controller.stats_snapshot();
-    controller.shutdown().context("pipeline shutdown failed")?;
+    let shutdown_started = Instant::now();
+    let final_stats = controller
+        .shutdown_with_stats()
+        .context("pipeline shutdown failed")?;
+    println!(
+        "Final: {} bytes | disk queue high-water {} | pool starvation {} (max {:.3} ms) | writer p95/p99 {:.3}/{:.3} ms | stop drain {} packets | shutdown {:.3} ms",
+        final_stats.bytes_total,
+        final_stats.disk_queue_high_water,
+        final_stats.raw_pool_starvation_events,
+        final_stats.raw_pool_starvation_max_us as f64 / 1_000.0,
+        final_stats.disk_write_p95_us as f64 / 1_000.0,
+        final_stats.disk_write_p99_us as f64 / 1_000.0,
+        final_stats.stop_drain_packets,
+        shutdown_started.elapsed().as_secs_f64() * 1_000.0,
+    );
     if let Some(err) = fatal_error {
         anyhow::bail!("pipeline failed: {err}");
     }
     if final_stats.recording_may_have_gaps() {
         eprintln!(
             "WARNING: the recording path stalled {} time(s) (longest {:.1} ms, total {:.1} ms). \
-             The camera FIFO overflows while the host cannot accept data, so this file may \
+             Prolonged stalls can overflow the camera FIFO, so this file may \
              contain event gaps.",
             final_stats.raw_pool_starvation_events,
             final_stats.raw_pool_starvation_max_us as f64 / 1_000.0,
             final_stats.raw_pool_starvation_us as f64 / 1_000.0,
         );
     } else {
-        println!("Recording path never stalled; no host-side event loss.");
+        println!("No host buffer starvation observed.");
     }
     println!("Stopped.");
     Ok(())
@@ -428,6 +443,12 @@ fn analyze(
         summary.processed_windows,
         summary.exported_files.len()
     );
+    if let Some(stats) = summary.raw_read_stats {
+        println!(
+            "RAW input: {} decoded bytes in {} blocks.",
+            stats.decoded_bytes, stats.decoded_blocks
+        );
+    }
     for path in summary.exported_files {
         println!("  {}", path.display());
     }

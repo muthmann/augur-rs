@@ -4,7 +4,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -19,6 +19,7 @@ use augur_core::{
     analysis::{AnalysisOutput, AnalysisSeverity, AnalysisWarning, Overlay},
     camera::{DeviceInfo, EventCamera},
     config::{CameraConfig, GlobalSettingsConfig},
+    decoded_replay::DecodedEventData,
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::{
         sensor_telemetry_path, spawn_pipeline, CdEvent, Evt3CorePreviewDecoder, LiveEventSource,
@@ -43,7 +44,7 @@ use augur_plugin_api::{
 use augur_prophesee::evk4::Evk4Camera;
 use augur_runtime::{
     json_value_to_toml, open_directory, AnalysisPassContext, EventHistoryMaterializationCache,
-    LiveAnalysisJob, LiveAnalysisResult, LiveAnalysisWorker, LiveHostDatasetSnapshot,
+    LiveAnalysisJob, LiveAnalysisReceiver, LiveAnalysisWorker, LiveHostDatasetSnapshot,
     LivePluginControlStatus, LivePluginHostSnapshot, LivePluginState, LivePluginStateSnapshot,
     OfflineAnalysisConfig, OfflinePluginConfig,
 };
@@ -303,10 +304,14 @@ fn draw_preview_perf_row(
         ui.weak("-");
         ui.weak("-");
         ui.weak("-");
+        ui.weak("-");
+        ui.weak("-");
     } else {
         ui.monospace(format!("{:.2}", metric.last_ms));
         ui.monospace(format!("{:.2}", metric.avg_ms));
         ui.monospace(format!("{:.2}", metric.max_ms));
+        ui.monospace(format!("{:.2}", metric.p95_ms));
+        ui.monospace(format!("{:.2}", metric.p99_ms));
     }
     ui.end_row();
 }
@@ -630,6 +635,7 @@ struct ReplayFrameSnapshot {
 
 fn replay_snapshot_frame(frame: &PreviewFrame) -> PreviewFrame {
     PreviewFrame {
+        produced_at: frame.produced_at,
         width: frame.width,
         height: frame.height,
         pixels: frame.pixels.clone(),
@@ -727,13 +733,22 @@ struct OpenedReplay {
     controls: ReplayControls,
     info: ReplayFileInfo,
     replay_info: DeviceInfo,
-    decoded_events: Option<Arc<Vec<CdEvent>>>,
+    decoded_events: Option<DecodedEventData>,
 }
 
 struct ReplayOpenTask {
     path: PathBuf,
     saved_live_state: SavedLiveState,
     rx: mpsc::Receiver<Result<OpenedReplay, String>>,
+    _cancel: ReplayOpenCancel,
+}
+
+struct ReplayOpenCancel(Arc<AtomicBool>);
+
+impl Drop for ReplayOpenCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 struct TiffStackExportTask {
@@ -745,7 +760,7 @@ struct PopupSharedData {
     viewer: ViewerState,
     investigation_renderer: Investigation3dRenderer,
     investigation_points_2d: Vec<Investigation2dPoint>,
-    investigation_scene_3d: Investigation3dScene,
+    investigation_scene_3d: Arc<Investigation3dScene>,
     texture: Option<PreviewDisplayTexture>,
     frame: Option<PreviewFrame>,
     time_surface_hover_value: Option<u8>,
@@ -780,7 +795,7 @@ impl Default for PopupSharedData {
             viewer: ViewerState::default(),
             investigation_renderer: Investigation3dRenderer::Disabled,
             investigation_points_2d: Vec::new(),
-            investigation_scene_3d: Investigation3dScene::default(),
+            investigation_scene_3d: Arc::default(),
             texture: None,
             frame: None,
             time_surface_hover_value: None,
@@ -813,7 +828,7 @@ impl Default for PopupSharedData {
 fn sync_popup_investigation_payload(
     data: &mut PopupSharedData,
     investigation_points_2d: &[Investigation2dPoint],
-    investigation_scene_3d: &Investigation3dScene,
+    investigation_scene_3d: &Arc<Investigation3dScene>,
     latest_frame: Option<PreviewFrame>,
 ) {
     data.investigation_points_2d = investigation_points_2d.to_vec();
@@ -1396,6 +1411,16 @@ fn recording_finalize_outcome(
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct InvestigationSceneCacheKey {
+    investigation: InvestigationState,
+    raw_history: (u64, u32, usize),
+    frame: Option<(u16, u16, u64, u64)>,
+    sensor: (u16, u16),
+    views: Vec<ResolvedHostView>,
+    datasets: Vec<(crate::host_views::ResolvedHostDataset, u64)>,
+}
+
 pub struct CameraApp {
     config: CameraConfig,
     output_path: String,
@@ -1406,7 +1431,9 @@ pub struct CameraApp {
     texture: Option<PreviewDisplayTexture>,
     preview_renderer: PreviewRenderer,
     investigation_renderer: Investigation3dRenderer,
+    investigation_scene_cache: Option<(InvestigationSceneCacheKey, Arc<Investigation3dScene>)>,
     preview_perf: PreviewPerfStats,
+    gpu_timing_enabled: bool,
     renderer_info: ActiveRendererInfo,
     preview_renderer_notice: Option<String>,
     latest_frame: Option<PreviewFrame>,
@@ -1426,7 +1453,7 @@ pub struct CameraApp {
     last_preview_process_at: Option<Instant>,
     replay_controls: Option<ReplayControls>,
     replay_file_info: Option<ReplayFileInfo>,
-    replay_decoded_events: Option<Arc<Vec<CdEvent>>>,
+    replay_decoded_events: Option<DecodedEventData>,
     replay_paused: bool,
     replay_finished: bool,
     replay_pause_after_seek_frame: bool,
@@ -1457,7 +1484,7 @@ pub struct CameraApp {
     event_store: PluginEventHistory,
     analysis_epoch: Arc<AtomicU64>,
     live_analysis_worker: LiveAnalysisWorker,
-    live_analysis_rx: mpsc::Receiver<LiveAnalysisResult>,
+    live_analysis_rx: LiveAnalysisReceiver,
     live_control_execution: ExecutionContext,
     live_control_status: HashMap<String, LivePluginControlStatus>,
     plugin_recording_session: Option<PluginRecordingSession>,
@@ -1574,6 +1601,14 @@ struct ActionModalState {
 
 impl CameraApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_plugins(cc, PluginManager::new_default(), true)
+    }
+
+    fn new_with_plugins(
+        cc: &eframe::CreationContext<'_>,
+        mut plugin_manager: PluginManager,
+        automatic_update_check: bool,
+    ) -> Self {
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
@@ -1628,13 +1663,14 @@ impl CameraApp {
             .map(|s| s == "true")
             .unwrap_or(false);
 
-        let mut plugin_manager = PluginManager::new_default();
         let plugin_scan_error = plugin_manager.scan_and_load().err();
         let global_defaults = GlobalSettingsConfig::default();
         let (live_analysis_worker, live_analysis_rx) = LiveAnalysisWorker::spawn(
             plugin_manager.plugins_dir().to_path_buf(),
             mib_to_bytes(global_defaults.event_store_budget_mib),
         );
+        let repaint = cc.egui_ctx.clone();
+        live_analysis_worker.set_repaint_callback(Arc::new(move || repaint.request_repaint()));
         let renderer_info = ActiveRendererInfo::from_creation_context(cc);
         let (preview_renderer, preview_renderer_notice) = PreviewRenderer::new(cc);
         let investigation_renderer = Investigation3dRenderer::new(cc);
@@ -1657,7 +1693,9 @@ impl CameraApp {
             texture: None,
             preview_renderer,
             investigation_renderer,
+            investigation_scene_cache: None,
             preview_perf: PreviewPerfStats::default(),
+            gpu_timing_enabled: false,
             renderer_info,
             preview_renderer_notice,
             latest_frame: None,
@@ -1767,7 +1805,9 @@ impl CameraApp {
         };
         // Runs on a background thread, at most once a day, and only if the user
         // has not turned it off. Never blocks startup.
-        app.updates.start_automatic_check();
+        if automatic_update_check {
+            app.updates.start_automatic_check();
+        }
         app.event_store
             .set_memory_budget(mib_to_bytes(global_defaults.event_store_budget_mib));
         if !app.investigation_renderer.is_wgpu() {
@@ -2779,7 +2819,7 @@ impl CameraApp {
         external_streaming: bool,
         external_streaming_label: &str,
         investigation_points_2d: &[Investigation2dPoint],
-        investigation_scene_3d: &Investigation3dScene,
+        investigation_scene_3d: &Arc<Investigation3dScene>,
     ) {
         if !self.popup_open {
             return;
@@ -3118,7 +3158,7 @@ impl CameraApp {
         self.replay_path = Some(format!("Python: {stream_label}"));
         self.replay_controls = Some(controls);
         self.replay_file_info = Some(replay_info);
-        self.replay_decoded_events = Some(events);
+        self.replay_decoded_events = Some(events.into());
         self.replay_paused = true;
         self.replay_finished = false;
         self.replay_pause_after_seek_frame = true;
@@ -3130,6 +3170,8 @@ impl CameraApp {
         self.texture = None;
         self.latest_frame = None;
         self.last_preview_process_at = None;
+        self.preview_renderer.reset();
+        self.investigation_scene_cache = None;
         reset_preview_render_cache();
         self.config_dirty = false;
         self.acq_dirty = false;
@@ -4872,7 +4914,7 @@ impl CameraApp {
         result
     }
 
-    fn build_investigation_scene_3d(&mut self) -> Investigation3dScene {
+    fn build_investigation_scene_3d(&mut self) -> Arc<Investigation3dScene> {
         self.sync_active_analysis_roi();
         self.sync_investigation_layers();
 
@@ -4880,7 +4922,53 @@ impl CameraApp {
         // (selection resolution, dataset scans, raw-event layer construction)
         // when no 3D pane can be shown this frame.
         if !self.active_investigation_layout().shows_3d() && !self.popup_open {
-            return Investigation3dScene::default();
+            return Arc::default();
+        }
+        let views: Vec<_> = self.host_view_registry.views().cloned().collect();
+        let dataset_ids: Vec<_> = self
+            .host_view_registry
+            .datasets()
+            .map(|dataset| dataset.descriptor.id.clone())
+            .collect();
+        for dataset_id in &dataset_ids {
+            self.ensure_host_view_dataset_cached(dataset_id);
+        }
+        let datasets = self
+            .host_view_registry
+            .datasets()
+            .map(|dataset| {
+                let generation = self
+                    .host_view_dataset_cache
+                    .get(&dataset.descriptor.id)
+                    .map_or(0, |entry| entry.effective_generation);
+                (dataset.clone(), generation)
+            })
+            .collect();
+        let key = self.with_active_viewer(|viewer| {
+            let mut investigation = viewer.investigation.clone();
+            investigation.hovered_row = None;
+            investigation.camera_focus_target = None;
+            investigation.split_ratio = 0.0;
+            InvestigationSceneCacheKey {
+                investigation,
+                raw_history: viewer.workspace.point_cloud.scene_revision(),
+                frame: self.latest_frame.as_ref().map(|frame| {
+                    (
+                        frame.width,
+                        frame.height,
+                        frame.window_start_us,
+                        frame.window_end_us,
+                    )
+                }),
+                sensor: (self.sensor_width, self.sensor_height),
+                views: views.clone(),
+                datasets,
+            }
+        });
+        if let Some((previous, scene)) = &self.investigation_scene_cache {
+            if previous == &key {
+                return Arc::clone(scene);
+            }
         }
 
         let selected_event_ids = self.resolve_selection_event_ids();
@@ -4911,7 +4999,6 @@ impl CameraApp {
             .latest_frame
             .as_ref()
             .map(|frame| (frame.window_start_us, frame.window_end_us));
-        let views: Vec<_> = self.host_view_registry.views().cloned().collect();
         let mut layers = Vec::new();
         let mut focus_volume = None;
 
@@ -5055,10 +5142,9 @@ impl CameraApp {
             focus_volume = raw_focus_volume;
         }
 
-        Investigation3dScene {
-            layers,
-            focus_volume,
-        }
+        let scene = Arc::new(Investigation3dScene::new(layers, focus_volume));
+        self.investigation_scene_cache = Some((key, Arc::clone(&scene)));
+        scene
     }
 
     fn build_raw_event_scene_layers(
@@ -7580,8 +7666,13 @@ impl CameraApp {
             Some("csv") | Some("bin") | Some("npy") | Some("h5") | Some("hdf5") => {
                 let (tx, rx) = mpsc::channel();
                 let path_for_thread = path.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
                 thread::spawn(move || {
-                    let result = match DecodedEventFileCamera::open(&path_for_thread) {
+                    let result = match DecodedEventFileCamera::open_with_cancel(
+                        &path_for_thread,
+                        &worker_cancel,
+                    ) {
                         Ok((camera, controls, info, decoded_events)) => {
                             let replay_info = camera.device_info();
                             let mut options =
@@ -7610,6 +7701,7 @@ impl CameraApp {
                     path: path.clone(),
                     saved_live_state,
                     rx,
+                    _cancel: ReplayOpenCancel(cancel),
                 });
                 self.replay_notice = Some("Opening replay...".into());
                 self.last_error = None;
@@ -7740,7 +7832,7 @@ impl CameraApp {
 
     fn current_export_event_source(&self) -> Result<ExportEventSource, String> {
         if let Some(events) = &self.replay_decoded_events {
-            return Ok(ExportEventSource::Decoded(Arc::clone(events)));
+            return Ok(ExportEventSource::Decoded(events.clone()));
         }
 
         let path = self
@@ -8273,25 +8365,32 @@ impl CameraApp {
         match request {
             PreviewHistogramRequest::None => unreachable!("handled by early return above"),
             PreviewHistogramRequest::AutoContrast => {
-                let gpu_histogram = match self.preview_renderer.compute_histogram(
-                    frame,
-                    preview_mode,
-                    time_surface_tau_us,
-                    request,
-                ) {
-                    Ok(histogram) => histogram,
+                if let Some(histogram) = cached_frame_histogram(frame, preview_mode) {
+                    let histogram = histogram.to_vec();
+                    self.apply_preview_auto_histogram(&histogram);
+                    self.preview_perf
+                        .record_histogram(histogram_started.elapsed());
+                    return;
+                }
+                let (gpu_histogram, gpu_histogram_failed) = match self
+                    .preview_renderer
+                    .compute_histogram(frame, preview_mode, time_surface_tau_us, request)
+                {
+                    Ok(histogram) => (histogram, false),
                     Err(err) => {
                         self.preview_renderer_notice = Some(format!(
                             "WGPU histogram computation failed; using the CPU histogram fallback instead: {err}"
                         ));
-                        None
+                        (None, true)
                     }
                 };
                 if let Some(histogram) = gpu_histogram {
                     self.apply_preview_auto_histogram(&histogram);
-                } else if let Some(histogram) = cached_frame_histogram(frame, preview_mode) {
-                    self.apply_preview_auto_histogram(histogram);
-                } else {
+                } else if gpu_histogram_failed
+                    || !(preview_mode == PreviewMode::TimeSurface
+                        && self.preview_renderer.is_wgpu()
+                        && frame.raw_events_available())
+                {
                     let display_max = self.with_active_viewer(|viewer| {
                         compute_auto_contrast_max(
                             frame,
@@ -8313,6 +8412,13 @@ impl CameraApp {
                     request,
                 ) {
                     Ok(Some(histogram)) => histogram,
+                    Ok(None)
+                        if preview_mode == PreviewMode::TimeSurface
+                            && self.preview_renderer.is_wgpu()
+                            && frame.raw_events_available() =>
+                    {
+                        return
+                    }
                     Ok(None) => compute_frame_histogram(frame, preview_mode, time_surface_tau_us),
                     Err(err) => {
                         self.preview_renderer_notice = Some(format!(
@@ -8590,6 +8696,8 @@ impl CameraApp {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string())
         );
+        self.preview_renderer.reset();
+        self.investigation_scene_cache = None;
         reset_preview_render_cache();
     }
 
@@ -8667,6 +8775,8 @@ impl CameraApp {
         self.latest_frame = None;
         self.pending_preview_frame = None;
         self.clear_replay_frame_history();
+        self.preview_renderer.reset();
+        self.investigation_scene_cache = None;
         reset_preview_render_cache();
         self.last_preview_process_at = None;
         self.with_active_viewer_mut(|viewer| {
@@ -9458,6 +9568,8 @@ impl CameraApp {
         if self.mode == AppMode::Replaying {
             self.record_replay_frame_snapshot(&frame);
         }
+        self.preview_perf
+            .record_frame_input_age(frame.produced_at.elapsed());
         self.latest_frame = Some(frame);
         self.last_preview_process_at = Some(Instant::now());
         self.preview_perf
@@ -9632,6 +9744,7 @@ impl CameraApp {
 
 impl eframe::App for CameraApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let gui_update_started = Instant::now();
         let ctx = &ui.ctx().clone();
         self.apply_theme_to_ctx(ctx);
         self.poll_replay_open_task();
@@ -9642,6 +9755,13 @@ impl eframe::App for CameraApp {
         self.poll_live_control_results();
         self.poll_live_analysis_results();
         self.update_preview_texture(ctx);
+        self.preview_renderer
+            .collect_gpu_perf(&mut self.preview_perf);
+        if self.preview_renderer.histogram_pending() {
+            if let Some(frame) = self.latest_frame.clone() {
+                self.update_preview_histogram_from_frame(&frame);
+            }
+        }
         self.poll_pipeline_state();
         // Plugin-initiated recordings finish asynchronously (worker control
         // results + the finalize task), and after StopRecording the app may be
@@ -9650,11 +9770,6 @@ impl eframe::App for CameraApp {
         if self.plugin_recording_session.is_some() || self.plugin_recording_finalize_task.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.runtime_plugins_enabled() {
-            // Device-owner plugins can publish worker status and datasets on
-            // the control tick even with no camera stream; keep a slow poll
-            // alive so their UI stays current in Idle mode.
-            ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.refresh_host_view_registry_if_dirty();
 
@@ -10372,6 +10487,13 @@ impl eframe::App for CameraApp {
                                 self.preview_perf.reset();
                             }
                         });
+                        let gpu_timing_supported = self.preview_renderer.gpu_timing_supported();
+                        if ui.add_enabled(gpu_timing_supported, egui::Checkbox::new(&mut self.gpu_timing_enabled, "Measure GPU render pass"))
+                            .on_hover_text("Optional asynchronous pass-boundary timestamps. Adds query and readback work while enabled.")
+                            .changed() {
+                            self.preview_renderer.set_gpu_timing_enabled(self.gpu_timing_enabled);
+                        }
+                        if !gpu_timing_supported { ui.weak("GPU timestamps unavailable on this device."); }
                         egui::Grid::new("preview_renderer_info_grid")
                             .num_columns(2)
                             .spacing([10.0, 4.0])
@@ -10405,14 +10527,20 @@ impl eframe::App for CameraApp {
 
                         let perf = self.preview_perf.snapshot();
                         egui::Grid::new("preview_perf_grid")
-                            .num_columns(4)
+                            .num_columns(6)
                             .spacing([10.0, 4.0])
                             .show(ui, |ui| {
                                 ui.strong("Stage").on_hover_text(PERF_STAGE_TOOLTIP);
                                 ui.strong("Last [ms]").on_hover_text(PERF_LAST_TOOLTIP);
                                 ui.strong("Avg [ms]").on_hover_text(PERF_AVG_TOOLTIP);
                                 ui.strong("Max [ms]").on_hover_text(PERF_MAX_TOOLTIP);
+                                ui.strong("p95 [ms]").on_hover_text("Nearest rank over the last 512 samples.");
+                                ui.strong("p99 [ms]").on_hover_text("Nearest rank over the last 512 samples.");
                                 ui.end_row();
+                                draw_preview_perf_row(ui, "GPU render pass", "Completed GPU render-pass timestamps, when supported. Excludes event accumulation, texture staging, UI rendering and presentation.", perf.gpu_render_pass);
+                                draw_preview_perf_row(ui, "GUI update", "Complete root UI update, including 3D, panels, and update servicing. CPU duration only.", perf.gui_update);
+                                draw_preview_perf_row(ui, "Frame input age", "Age from producer publication to GUI acceptance. Includes queue and throttle delay; sampled once per accepted frame.", perf.frame_input_age);
+                                draw_preview_perf_row(ui, "Latest frame age", "Age since producer publication at each GUI update. Includes paused time; excludes sensor acquisition and presentation latency.", perf.frame_age);
                                 draw_preview_perf_row(
                                     ui,
                                     "Frame total",
@@ -12322,13 +12450,21 @@ impl eframe::App for CameraApp {
             ctx.request_repaint_after(Duration::from_millis(self.preview_interval_ms));
         } else if stream_active && self.controller.is_some() {
             ctx.request_repaint_after(process_interval);
-        } else if self.host_view_registry.datasets().next().is_some() {
+        } else if !self.live_worker_outputs_active()
+            && self.host_view_registry.datasets().next().is_some()
+        {
             // Plugin datasets can update from their own threads (serial
             // readers, mocks) without any camera or replay stream driving
             // repaints; keep polling so their views, windows, and status
             // entries stay live instead of freezing until the next input
             // event.
             ctx.request_repaint_after(HOST_VIEW_LIVE_POLL_INTERVAL);
+        }
+        self.preview_perf
+            .record_gui_update(gui_update_started.elapsed());
+        if let Some(frame) = &self.latest_frame {
+            self.preview_perf
+                .record_frame_age(frame.produced_at.elapsed());
         }
     }
 
@@ -12401,7 +12537,7 @@ fn host_view_kind_is_dockable(kind: &augur_plugin_api::HostViewKind) -> bool {
 /// clamps its own rect to `max_size` by moving its left edge right, hands the
 /// freed space to the central panel, and the viewer — drawn after the panels —
 /// paints over the panel's left edge. A plugin with three long view titles
-/// (Stage-A A1) lost about a third of its controls that way.
+/// can lose about a third of its controls that way.
 fn host_view_chip(
     ui: &mut egui::Ui,
     label: &str,
@@ -13809,7 +13945,7 @@ mod tests {
 
     #[test]
     fn host_view_chips_wrap_inside_the_analysis_panel() {
-        // Stage-A A1 exposes three window views whose titles all reach the
+        // Three window views have titles that all reach the
         // 22-character chip budget. Wrapped in a scope they stayed on one line
         // and grew the panel past `max_size`, which pushed the central panel
         // over the panel's left edge and hid a third of the plugin's controls.
@@ -13923,6 +14059,7 @@ mod tests {
             .append_cd_frame(events, window_start_us, window_end_us)
             .expect("test event frame should fit in the default source");
         PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 128,
             height: 128,
             pixels: Vec::new(),
@@ -13941,8 +14078,8 @@ mod tests {
         }
     }
 
-    fn test_scene_with_point(x: f32) -> Investigation3dScene {
-        Investigation3dScene {
+    fn test_scene_with_point(x: f32) -> Arc<Investigation3dScene> {
+        Arc::new(Investigation3dScene {
             layers: vec![Investigation3dLayer {
                 id: "test.layer".to_owned(),
                 title: "Test".to_owned(),
@@ -13956,6 +14093,64 @@ mod tests {
                 }],
             }],
             focus_volume: None,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn scene_cache_key_invalidates_roi_visibility_style_selection_history_and_datasets() {
+        let key = super::InvestigationSceneCacheKey {
+            investigation: InvestigationState::default(),
+            raw_history: (1, 100.0_f32.to_bits(), 12_000),
+            frame: Some((1280, 720, 10, 20)),
+            sensor: (1280, 720),
+            views: Vec::new(),
+            datasets: Vec::new(),
+        };
+        let mut changes = Vec::new();
+        let mut changed = key.clone();
+        changed.raw_history.0 += 1;
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed.raw_history.1 = 200.0_f32.to_bits();
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed.raw_history.2 = 100_000;
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed.frame.as_mut().unwrap().3 += 1;
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed.sensor.0 = 640;
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed
+            .investigation
+            .selected_rows
+            .insert(crate::investigation::StableRowKey::new("points", "1"));
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed.investigation.active_analysis_roi = Some(AnalysisRoi {
+            x_min: 0.0,
+            x_max: 10.0,
+            y_min: 0.0,
+            y_max: 10.0,
+        });
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed
+            .investigation
+            .layer_visibility
+            .insert("points".to_owned(), false);
+        changes.push(changed);
+        let mut changed = key.clone();
+        changed
+            .investigation
+            .table_views
+            .insert("points".to_owned(), Default::default());
+        changes.push(changed);
+        for changed in changes {
+            assert_ne!(key, changed);
         }
     }
 
@@ -14046,6 +14241,7 @@ mod tests {
             .append_cd_frame(&events, 40, 45)
             .expect("test frame fits in default source");
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 4,
             height: 4,
             pixels: vec![0; 16],
@@ -14562,5 +14758,320 @@ mod tests {
             );
             assert!(bounds.min_ratio <= bounds.max_ratio);
         }
+    }
+
+    /// Measures the real root callback with offscreen Metal resources. OS
+    /// event dispatch, the egui compositor and presentation are not included.
+    #[test]
+    #[ignore = "release GUI comparison; requires an accessible GPU adapter"]
+    fn performance_complete_gui_update() {
+        use super::{AppMode, HostDatasetSnapshot, InvestigationLayout, RuntimeSnapshotSource};
+        use augur_core::pipeline::{accumulate_compact_frame, CdEvent, LiveEventSource};
+        use augur_event_types::CompactEvent;
+        use augur_plugin_api::{
+            HostDatasetDescriptor, HostDatasetKind, HostViewDescriptor, HostViewKind,
+            HostViewRegistry, Series1dLine, Series1dPoint, Series1dV1,
+        };
+
+        let state = crate::preview_renderer::test_render_state().expect("GPU adapter required");
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.wgpu_render_state = Some(state.clone());
+        let directory = unique_recording_test_dir();
+        let mut app =
+            CameraApp::new_with_plugins(&cc, super::PluginManager::new(directory.clone()), false);
+        app.settings_panel_open = false;
+        app.analysis_panel_open = false;
+        app.mode = AppMode::Replaying;
+        app.replay_paused = true;
+        app.runtime_snapshot_source = Some(RuntimeSnapshotSource::Mirror);
+        let mut native_frame = eframe::Frame::_new_kittest();
+        let mut clock = 0.0;
+        for count in [12_000, 100_000] {
+            let events: Vec<CdEvent> = (0..count)
+                .map(|i| CdEvent {
+                    x: (i % 1280) as u16,
+                    y: ((i / 1280) % 720) as u16,
+                    timestamp: i as u64,
+                    polarity: i % 2 == 0,
+                })
+                .collect();
+            let compact: Vec<CompactEvent> = events.iter().copied().map(Into::into).collect();
+            let source = LiveEventSource::with_capacity(count);
+            let range = source.append_cd_frame(&events, 0, count as u64).unwrap();
+            let mut frame =
+                accumulate_compact_frame(&compact, &[], 1280, 720, 0, count as u64, false);
+            frame.event_source = Some(source);
+            frame.event_range = Some(range);
+            app.sensor_width = 1280;
+            app.sensor_height = 720;
+            app.viewer.workspace.point_cloud.clear();
+            app.viewer.workspace.point_cloud.point_limit = count;
+            app.viewer.workspace.point_cloud.time_window_ms = 1000.0;
+            app.viewer.workspace.point_cloud.push_frame(&frame);
+            app.render_preview_texture_from_frame(&ctx, &frame).unwrap();
+            app.update_preview_histogram_from_frame(&frame);
+            app.latest_frame = Some(frame);
+            for dataset in [false, true] {
+                app.live_host_snapshots = if dataset {
+                    vec![LivePluginHostSnapshot {
+                        index: 0,
+                        name: "measurement".into(),
+                        warning: None,
+                        registry: Some(HostViewRegistry {
+                            datasets: vec![HostDatasetDescriptor {
+                                id: "line".into(),
+                                title: "Line".into(),
+                                kind: HostDatasetKind::Series1dV1,
+                                ..Default::default()
+                            }],
+                            views: vec![HostViewDescriptor {
+                                id: "line.view".into(),
+                                title: "Line".into(),
+                                dataset_id: "line".into(),
+                                kind: HostViewKind::LineSeriesWindow,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        datasets: vec![LiveHostDatasetSnapshot {
+                            id: "line".into(),
+                            generation: 1,
+                            payload: Some(Ok(HostDatasetSnapshot::Series1d(Arc::new(
+                                Series1dV1 {
+                                    lines: vec![Series1dLine {
+                                        name: "fixed".into(),
+                                        points: (0..1000)
+                                            .map(|i| Series1dPoint {
+                                                x: i as f64,
+                                                y: (i as f64 / 10.0).sin(),
+                                            })
+                                            .collect(),
+                                    }],
+                                    ..Default::default()
+                                },
+                            )))),
+                        }],
+                    }]
+                } else {
+                    Vec::new()
+                };
+                app.clear_host_view_dataset_cache();
+                app.refresh_host_view_registry();
+                for layout in [
+                    InvestigationLayout::Preview2dOnly,
+                    InvestigationLayout::Split2d3d,
+                    InvestigationLayout::Inspection3dOnly,
+                ] {
+                    app.viewer.investigation.layout = layout;
+                    for rebuild in [true, false] {
+                        app.preview_perf.reset();
+                        for sample in 0..85 {
+                            if sample == 5 {
+                                app.preview_perf.reset();
+                            }
+                            if rebuild {
+                                app.investigation_scene_cache = None;
+                            }
+                            app.viewer.investigation_3d.yaw += 0.01;
+                            clock += 1.0 / 60.0;
+                            let _ = ctx.run_ui(
+                                egui::RawInput {
+                                    screen_rect: Some(egui::Rect::from_min_size(
+                                        egui::Pos2::ZERO,
+                                        egui::vec2(1440.0, 900.0),
+                                    )),
+                                    time: Some(clock),
+                                    ..Default::default()
+                                },
+                                |ui| eframe::App::ui(&mut app, ui, &mut native_frame),
+                            );
+                            // Avoid measuring queue growth as callback work.
+                            state
+                                .device
+                                .poll(egui_wgpu::wgpu::PollType::Wait {
+                                    submission_index: None,
+                                    timeout: None,
+                                })
+                                .unwrap();
+                        }
+                        if layout.shows_3d() {
+                            let scene = &app.investigation_scene_cache.as_ref().unwrap().1;
+                            assert_eq!(scene.visible_point_count(), count);
+                        }
+                        let metric = app.preview_perf.snapshot().gui_update;
+                        assert!(metric.samples >= 80);
+                        println!("gui_update points={count} dataset={dataset} layout={layout:?} rebuild={rebuild} samples={} mean_ms={:.6} p95_ms={:.6} p99_ms={:.6}",
+                            metric.samples, metric.avg_ms, metric.p95_ms, metric.p99_ms);
+                    }
+                }
+            }
+        }
+        drop(app);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "60-second offscreen GUI idle probe; requires an accessible GPU adapter"]
+    fn performance_idle_gui_notifications() {
+        use augur_core::pipeline::accumulate_compact_frame;
+        use augur_plugin_api::{
+            HostDatasetDescriptor, HostDatasetKind, HostViewDescriptor, HostViewRegistry,
+            Series1dV1,
+        };
+        use std::time::Instant;
+        let paused = std::env::var("AUGUR_GUI_IDLE_MODE").as_deref() == Ok("paused");
+        let dataset = std::env::var("AUGUR_GUI_IDLE_DATASET").as_deref() == Ok("1");
+        let state = crate::preview_renderer::test_render_state().expect("GPU adapter required");
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        cc.wgpu_render_state = Some(state.clone());
+        let directory = unique_recording_test_dir();
+        let mut app =
+            CameraApp::new_with_plugins(&cc, super::PluginManager::new(directory.clone()), false);
+        app.settings_panel_open = false;
+        app.analysis_panel_open = false;
+        app.viewer.investigation.layout = super::InvestigationLayout::Preview2dOnly;
+        app.runtime_snapshot_source = Some(super::RuntimeSnapshotSource::Mirror);
+        if paused {
+            app.mode = AppMode::Replaying;
+            app.replay_paused = true;
+            let events: Vec<_> = (0..12_000)
+                .map(|i| {
+                    augur_event_types::CompactEvent::new(
+                        (i % 1280) as u16,
+                        ((i / 1280) % 720) as u16,
+                        i,
+                        (i % 2) as u8,
+                    )
+                })
+                .collect();
+            let frame = accumulate_compact_frame(&events, &[], 1280, 720, 0, 12_000, true);
+            app.render_preview_texture_from_frame(&ctx, &frame).unwrap();
+            app.latest_frame = Some(frame);
+        }
+        if dataset {
+            app.live_host_snapshots = vec![LivePluginHostSnapshot {
+                index: 0,
+                name: "measurement".into(),
+                warning: None,
+                registry: Some(HostViewRegistry {
+                    datasets: vec![HostDatasetDescriptor {
+                        id: "line".into(),
+                        kind: HostDatasetKind::Series1dV1,
+                        ..Default::default()
+                    }],
+                    views: vec![HostViewDescriptor {
+                        id: "line.view".into(),
+                        dataset_id: "line".into(),
+                        kind: HostViewKind::LineSeriesWindow,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                datasets: vec![LiveHostDatasetSnapshot {
+                    id: "line".into(),
+                    generation: 1,
+                    payload: Some(Ok(super::HostDatasetSnapshot::Series1d(Arc::new(
+                        Series1dV1::default(),
+                    )))),
+                }],
+            }];
+            app.refresh_host_view_registry();
+        }
+        let (tx, rx) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |request| {
+            let _ = tx.send((Instant::now(), request.delay));
+        });
+        let origin = Instant::now();
+        let mut native_frame = eframe::Frame::_new_kittest();
+        let mut tick = |app: &mut CameraApp| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    time: Some(origin.elapsed().as_secs_f64()),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut native_frame),
+            );
+            state
+                .device
+                .poll(egui_wgpu::wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+            output
+                .viewport_output
+                .values()
+                .map(|output| output.repaint_delay)
+                .min()
+                .unwrap_or(Duration::MAX)
+        };
+        // Warm fonts, layout, startup control messages and finite animations.
+        let mut repaint_delay = Duration::MAX;
+        for _ in 0..20 {
+            repaint_delay = tick(&mut app);
+        }
+        rx.try_iter().for_each(drop);
+        let process = || {
+            std::process::Command::new("ps")
+                .args(["-o", "time=,rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap()
+        };
+        let before = process();
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(60);
+        let mut next_paint = start + repaint_delay.min(Duration::from_secs(60));
+        let mut callbacks = 0;
+        let mut updates = 0;
+        while Instant::now() < deadline {
+            let now = Instant::now();
+            if now >= next_paint {
+                let delay = tick(&mut app);
+                updates += 1;
+                rx.try_iter().for_each(drop);
+                next_paint =
+                    Instant::now() + delay.min(deadline.saturating_duration_since(Instant::now()));
+            } else if let Ok((requested_at, delay)) =
+                rx.recv_timeout(next_paint.saturating_duration_since(now))
+            {
+                callbacks += 1;
+                next_paint = next_paint.min(requested_at + delay.min(Duration::from_secs(60)));
+            }
+        }
+        let elapsed = start.elapsed();
+        let after = process();
+        assert!(updates < 10, "stable GUI repainted {updates} times");
+        let injected_at = Instant::now();
+        app.live_analysis_worker.analyze(super::LiveAnalysisJob {
+            epoch: app.current_analysis_epoch(),
+            frame: accumulate_compact_frame(&[], &[], 1, 1, 0, 1, false),
+            execution: super::ExecutionContext::fail_closed(),
+            global_settings_json: None,
+            sensor_monitoring_json: None,
+            persistent_seed: None,
+            persistent_updates: HashMap::from([("idle.probe".into(), Some(vec![1]))]),
+            action_request_watermark: 0,
+        });
+        let update_deadline = Instant::now() + Duration::from_secs(2);
+        while !app.persistent_context_data.contains_key("idle.probe") {
+            rx.recv_timeout(update_deadline.saturating_duration_since(Instant::now()))
+                .expect("worker did not wake GUI for injected result");
+            tick(&mut app);
+        }
+        let update_age = injected_at.elapsed();
+        let stop_at = Instant::now();
+        drop(app);
+        let stop_latency = stop_at.elapsed();
+        eprintln!("gui_idle paused={paused} dataset={dataset} elapsed={elapsed:?} callbacks={callbacks} gui_updates={updates} update_age={update_age:?} stop_latency={stop_latency:?} before_cpu_time_rss={before:?} after_cpu_time_rss={after:?}");
+        fs::remove_dir_all(directory).unwrap();
     }
 }

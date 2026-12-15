@@ -80,6 +80,13 @@ cargo run -p augur-gui --bin AugurRS --features hdf5
 
 ## Verification
 
+Large decoded datasets use a bounded event-page cache. HDF5 replay reads slices
+from `CD/events`, uses `CD/indexes` and its timestamp offset when available, and
+falls back to exact timestamp search when indexes are absent. Compressed chunks
+are aligned to cache pages when their size permits. ECF still requires the
+external filter plugin. See [ADR 038](../adr/038-bounded-analysis-and-replay-performance.md)
+for cache limits and the `DecodedEventData` Rust API change.
+
 ```bash
 HDF5_PLUGIN_PATH="$HOME/.local/share/hdf5/plugin" \
 HDF5_DIR="$(brew --prefix hdf5)" \

@@ -11,8 +11,8 @@ use std::{
 
 use augur_core::{
     decoded_replay::{DecodedEventFileCamera, DecodedReplayEventSource},
-    pipeline::accumulate_compact_frame,
-    replay::{RawFileCamera, RawReplayEventSource, ReplayFileInfo},
+    pipeline::accumulate_compact_analysis_frame,
+    replay::{RawFileCamera, RawReplayReadStats, RawReplayReader, ReplayFileInfo},
 };
 use augur_event_types::{CompactEvent, EventSource, ExternalTriggerEvent, FetchError};
 use augur_plugin_api::{
@@ -165,6 +165,8 @@ pub struct OfflineAnalysisSummary {
     pub processed_windows: u64,
     pub exported_files: Vec<PathBuf>,
     pub host_snapshots: Vec<LivePluginHostSnapshot>,
+    /// RAW payload traversal; excludes metadata probing and plugin range requests.
+    pub raw_read_stats: Option<RawReplayReadStats>,
 }
 
 enum OfflineInput {
@@ -175,13 +177,20 @@ enum OfflineInput {
         last_event_ts_us: u64,
     },
     Raw {
-        source: Box<RawReplayEventSource>,
+        source: Box<RawReplayReader>,
         info: ReplayFileInfo,
     },
 }
 
 impl OfflineInput {
     fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_stop(path, None)
+    }
+
+    fn open_with_stop(path: &Path, stop: Option<&AtomicBool>) -> Result<Self, String> {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err("offline analysis cancelled".into());
+        }
         match path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -192,13 +201,20 @@ impl OfflineInput {
                 let (_camera, _controls, info) = RawFileCamera::open(path)
                     .map_err(|err| format!("opening raw replay failed: {err}"))?;
                 Ok(Self::Raw {
-                    source: Box::new(RawReplayEventSource::new(path, info.clone())),
+                    source: Box::new(
+                        RawReplayReader::open(path, &info)
+                            .map_err(|err| format!("opening RAW analysis reader failed: {err}"))?,
+                    ),
                     info,
                 })
             }
             _ => {
-                let (_camera, _controls, info, events) = DecodedEventFileCamera::open(path)
-                    .map_err(|err| format!("opening decoded replay failed: {err}"))?;
+                let opened = match stop {
+                    Some(stop) => DecodedEventFileCamera::open_with_cancel(path, stop),
+                    None => DecodedEventFileCamera::open(path),
+                };
+                let (_camera, _controls, info, events) =
+                    opened.map_err(|err| format!("opening decoded replay failed: {err}"))?;
                 let first_event_ts_us = events
                     .first()
                     .map(|event| event.timestamp)
@@ -244,17 +260,21 @@ impl OfflineInput {
     }
 
     fn fetch_half_open(
-        &self,
+        &mut self,
         start_us: u64,
         end_us: u64,
+        stop: Option<&AtomicBool>,
     ) -> Result<(Vec<CompactEvent>, Vec<ExternalTriggerEvent>), String> {
         if start_us >= end_us {
             return Ok((Vec::new(), Vec::new()));
         }
         let inclusive_end = end_us.saturating_sub(1);
         let chunk = match self {
-            Self::Decoded { source, .. } => source.fetch_range(start_us, inclusive_end),
-            Self::Raw { source, .. } => source.fetch_range(start_us, inclusive_end),
+            Self::Decoded { source, .. } => match stop {
+                Some(stop) => source.fetch_range_with_cancel(start_us, inclusive_end, stop),
+                None => source.fetch_range(start_us, inclusive_end),
+            },
+            Self::Raw { source, .. } => source.fetch_half_open(start_us, end_us, stop),
         };
         match chunk {
             Ok(chunk) => {
@@ -277,6 +297,13 @@ impl OfflineInput {
             }
             Err(FetchError::OutOfTimeline) => Ok((Vec::new(), Vec::new())),
             Err(err) => Err(format!("fetching [{start_us}, {end_us}) failed: {err}")),
+        }
+    }
+
+    fn raw_read_stats(&self) -> Option<RawReplayReadStats> {
+        match self {
+            Self::Raw { source, .. } => Some(source.read_stats()),
+            Self::Decoded { .. } => None,
         }
     }
 }
@@ -303,7 +330,7 @@ pub fn run_offline_analysis(
     options: OfflineAnalysisOptions,
     mut progress: impl FnMut(OfflineProgress),
 ) -> Result<OfflineAnalysisSummary, String> {
-    let input = OfflineInput::open(&options.input_path)?;
+    let mut input = OfflineInput::open_with_stop(&options.input_path, options.stop.as_deref())?;
     let info = input.info().clone();
     let acq_time_us = options.config.acq_time_us_or_default(1);
     let t_start_us = options
@@ -363,8 +390,9 @@ pub fn run_offline_analysis(
             return Err("offline analysis cancelled".into());
         }
 
-        let (events, triggers) = input.fetch_half_open(window.start_us, window.end_us)?;
-        let frame = accumulate_compact_frame(
+        let (events, triggers) =
+            input.fetch_half_open(window.start_us, window.end_us, options.stop.as_deref())?;
+        let frame = accumulate_compact_analysis_frame(
             &events,
             &triggers,
             info.width,
@@ -457,6 +485,7 @@ pub fn run_offline_analysis(
         processed_windows,
         exported_files,
         host_snapshots,
+        raw_read_stats: input.raw_read_stats(),
     })
 }
 
@@ -826,6 +855,300 @@ mod tests {
         sync::{atomic::AtomicBool, Arc},
         time::SystemTime,
     };
+
+    fn write_raw_fixture(path: &Path) {
+        let mut body =
+            b"% format EVT3;width=16;height=16\n% geometry 16x16\n% evt 3.0\n% end\n".to_vec();
+        for timestamp in [10u16, 10, 12, 15, 15, 19, 20, 25] {
+            for word in [0x8000, 0x6000 | timestamp, 1, 0x2801, 0xa001] {
+                body.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn raw_offline_input_matches_expected_nonzero_half_open_windows() {
+        let root = unique_temp_dir("offline-raw-forward");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("events.raw");
+        write_raw_fixture(&path);
+        let mut input = OfflineInput::open(&path).unwrap();
+        for (start, end, expected) in [
+            (12, 15, vec![12]),
+            (15, 18, vec![15, 15]),
+            (18, 20, vec![19]),
+        ] {
+            let (events, triggers) = input.fetch_half_open(start, end, None).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.timestamp_us())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                triggers
+                    .iter()
+                    .map(|trigger| trigger.timestamp_us)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert_eq!(
+            input.raw_read_stats().unwrap().decoded_bytes,
+            input.info().data_len()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn raw_offline_analysis_clamps_configured_end_and_reports_single_traversal() {
+        let root = unique_temp_dir("offline-raw-analysis");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("events.raw");
+        write_raw_fixture(&path);
+        let payload_len = RawFileCamera::open(&path).unwrap().2.data_len();
+        let plugins = root.join("plugins");
+        fs::create_dir(&plugins).unwrap();
+        let mut windows = Vec::new();
+        let summary = run_offline_analysis(
+            OfflineAnalysisOptions {
+                input_path: path,
+                output_dir: root.join("out"),
+                plugins_dir: Some(plugins),
+                config: OfflineAnalysisConfig {
+                    t_start_us: Some(12),
+                    t_end_us: Some(20),
+                    acq_time_us: Some(3),
+                    ..Default::default()
+                },
+                stop: None,
+                session_id: None,
+            },
+            |progress| windows.push((progress.window_start_us, progress.window_end_us)),
+        )
+        .unwrap();
+        assert_eq!(windows, [(12, 15), (15, 18), (18, 20)]);
+        assert_eq!(summary.processed_windows, 3);
+        assert_eq!(summary.raw_read_stats.unwrap().decoded_bytes, payload_len);
+        assert!(summary.exported_files.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct ExportProbe {
+        registry: Vec<u8>,
+        dataset: Vec<u8>,
+        series: Series1dV1,
+    }
+
+    unsafe extern "C" fn export_probe_process(
+        instance: *mut std::ffi::c_void,
+        frame: *const augur_plugin_api::FfiPreviewFrame,
+        _: *mut augur_plugin_api::FfiOutputCallbacks,
+        _: *mut augur_plugin_api::FfiPluginContext,
+        _: *const augur_plugin_api::FfiEventStoreHandle,
+    ) {
+        use augur_plugin_api::Series1dPoint;
+        // SAFETY: this fixture and the frame's slices remain owned by the host
+        // throughout this synchronous callback. No descriptor is retained.
+        let (probe, frame) = unsafe { (&mut *instance.cast::<ExportProbe>(), &*frame) };
+        probe.series.lines[0].points.push(Series1dPoint {
+            x: frame.window_start_us as f64,
+            y: frame.window_end_us as f64,
+        });
+        for event in unsafe { frame.events.as_slice() } {
+            probe.series.lines[1].points.push(Series1dPoint {
+                x: event.timestamp_us() as f64,
+                y: ((u64::from(event.x) << 17)
+                    | (u64::from(event.y) << 1)
+                    | u64::from(event.polarity)) as f64,
+            });
+        }
+        for trigger in unsafe { frame.external_triggers.as_slice() } {
+            probe.series.lines[2].points.push(Series1dPoint {
+                x: trigger.timestamp_us as f64,
+                y: f64::from(trigger.id) * 2.0 + f64::from(trigger.level),
+            });
+        }
+        let total: u64 = unsafe { frame.pixels.as_slice() }
+            .iter()
+            .map(|&value| u64::from(value))
+            .sum();
+        probe.series.lines[3].points.push(Series1dPoint {
+            x: frame.window_start_us as f64,
+            y: total as f64,
+        });
+        probe.dataset = serde_json::to_vec(&probe.series).unwrap();
+    }
+
+    unsafe extern "C" fn export_probe_registry(
+        instance: *const std::ffi::c_void,
+        ptr: *mut *const u8,
+        len: *mut usize,
+    ) {
+        // SAFETY: the fixture owns these bytes until its single destruction.
+        let probe = unsafe { &*instance.cast::<ExportProbe>() };
+        unsafe {
+            *ptr = probe.registry.as_ptr();
+            *len = probe.registry.len();
+        }
+    }
+
+    unsafe extern "C" fn export_probe_dataset(
+        instance: *const std::ffi::c_void,
+        _: augur_plugin_api::FfiString,
+        ptr: *mut *const u8,
+        len: *mut usize,
+    ) -> bool {
+        // SAFETY: the host copies the bytes before the next mutable plugin call.
+        let probe = unsafe { &*instance.cast::<ExportProbe>() };
+        unsafe {
+            *ptr = probe.dataset.as_ptr();
+            *len = probe.dataset.len();
+        }
+        true
+    }
+
+    unsafe extern "C" fn export_probe_destroy(instance: *mut std::ffi::c_void) {
+        // SAFETY: the fixture was allocated once below and destroyed once by DynPlugin.
+        drop(unsafe { Box::from_raw(instance.cast::<ExportProbe>()) });
+    }
+
+    unsafe extern "C" fn export_probe_enabled(_: *const std::ffi::c_void) -> bool {
+        true
+    }
+
+    fn export_probe() -> crate::ManagedPlugin {
+        use augur_plugin_api::{HostDatasetDescriptor, HostViewRegistry, Series1dLine};
+        let registry = HostViewRegistry {
+            datasets: vec![HostDatasetDescriptor {
+                id: "probe".into(),
+                kind: HostDatasetKind::Series1dV1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let probe = ExportProbe {
+            registry: serde_json::to_vec(&registry).unwrap(),
+            dataset: Vec::new(),
+            series: Series1dV1 {
+                lines: ["windows", "events", "triggers", "total_pixels"]
+                    .into_iter()
+                    .map(|name| Series1dLine {
+                        name: name.into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        };
+        let mut vtable = crate::tests::test_vtable();
+        vtable.process_frame = export_probe_process;
+        vtable.enabled = export_probe_enabled;
+        vtable.destroy = export_probe_destroy;
+        vtable.host_views = export_probe_registry;
+        vtable.host_view_dataset = export_probe_dataset;
+        crate::tests::test_fixture_plugin(
+            "export-probe",
+            Box::into_raw(Box::new(probe)).cast(),
+            vtable,
+            PluginInput::RawEvents,
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn forward_raw_and_headless_frames_produce_byte_identical_plugin_exports() {
+        use augur_core::{pipeline::accumulate_compact_frame, replay::RawReplayEventSource};
+        let root = unique_temp_dir("raw-plugin-export-parity");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("events.raw");
+        write_raw_fixture(&path);
+        let info = RawFileCamera::open(&path).unwrap().2;
+        let reference = RawReplayEventSource::new(&path, info.clone());
+        let mut forward = OfflineInput::open(&path).unwrap();
+        let mut exports = Vec::new();
+        for optimized in [false, true] {
+            let mut manager = PluginManager::with_runtime_role(
+                root.join("plugins"),
+                PluginRuntimeRole::OfflineAnalysis,
+            );
+            manager.records.push(export_probe());
+            let mut context = HashMap::new();
+            let mut persistent = HashMap::new();
+            let mut output = augur_core::analysis::AnalysisOutput::default();
+            let history = PluginEventHistory::default();
+            let execution = ExecutionContext {
+                mode: ExecutionMode::OfflineAnalysis,
+                effects_allowed: false,
+                session_id: None,
+            };
+            for window in TimestampWindower::new(11, 3, 25) {
+                let (events, triggers) = if optimized {
+                    forward
+                        .fetch_half_open(window.start_us, window.end_us, None)
+                        .unwrap()
+                } else {
+                    match reference.fetch_range(window.start_us, window.end_us - 1) {
+                        Ok(chunk) => (chunk.events, chunk.triggers),
+                        Err(FetchError::OutOfTimeline) => (Vec::new(), Vec::new()),
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                let accumulator = if optimized {
+                    accumulate_compact_analysis_frame
+                } else {
+                    accumulate_compact_frame
+                };
+                let frame = accumulator(
+                    &events,
+                    &triggers,
+                    info.width,
+                    info.height,
+                    window.start_us,
+                    window.end_us,
+                    false,
+                );
+                let cache = EventHistoryMaterializationCache::default();
+                let pass = AnalysisPassContext {
+                    event_store: &history,
+                    history_cache: &cache,
+                    execution: &execution,
+                };
+                manager.records[0].plugin_mut().unwrap().process_frame(
+                    &frame,
+                    &events,
+                    &pass,
+                    &mut output,
+                    &mut context,
+                    &mut persistent,
+                );
+            }
+            let paths = export_outputs(
+                &mut manager,
+                &root.join(if optimized { "forward" } else { "reference" }),
+                None,
+            )
+            .unwrap();
+            assert_eq!(paths.len(), 1);
+            exports.push(fs::read(&paths[0]).unwrap());
+        }
+        assert_eq!(exports[0], exports[1]);
+        let data: Series1dV1 = serde_json::from_slice(&exports[1]).unwrap();
+        assert_eq!(data.lines[0].points.len(), 5);
+        assert_eq!(data.lines[1].points.len(), 6);
+        assert_eq!(data.lines[2].points.len(), 6);
+        assert_eq!(
+            data.lines[3]
+                .points
+                .iter()
+                .map(|point| point.y)
+                .sum::<f64>(),
+            6.0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn windower_emits_half_open_partial_tail() {

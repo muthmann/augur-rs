@@ -805,14 +805,20 @@ fn draw_status_footer(
                                 stats.disk_write_us as f64 / 1_000.0,
                             ));
                             ui.small(format!(
+                                "Writer call p95/p99: {:.3} / {:.3} ms ({} recent calls)",
+                                stats.disk_write_p95_us as f64 / 1_000.0,
+                                stats.disk_write_p99_us as f64 / 1_000.0,
+                                stats.disk_write_timing_samples,
+                            )).on_hover_text("Buffered write and flush call durations. These are host-side timings, not physical device I/O latency.");
+                            ui.small(format!(
                                 "Preview thread avg [ms]: decode {:.3}  |  accumulate {:.3}  |  frame send {:.3}",
                                 stats.preview_decode_avg_ms(),
                                 stats.preview_accumulate_avg_ms(),
                                 stats.preview_frame_send_avg_ms(),
                             ));
                             // Recording integrity: preview drops are expected
-                            // and harmless, but a stalled recording path means
-                            // the camera FIFO overflowed and events are gone.
+                            // and harmless, but a sustained recording stall can
+                            // overflow the camera FIFO.
                             if stats.recording_may_have_gaps() {
                                 ui.colored_label(
                                     ui.visuals().error_fg_color,
@@ -824,7 +830,7 @@ fn draw_status_footer(
                                     ),
                                 );
                             } else {
-                                ui.small("Recording path: no stalls, no host-side event loss.");
+                                ui.small("Recording path: no host buffer starvation observed.");
                             }
                         }
 
@@ -3052,6 +3058,7 @@ mod tests {
 
     fn test_frame() -> PreviewFrame {
         PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1280,
             height: 720,
             pixels: vec![0; 1280 * 720],
@@ -3267,9 +3274,9 @@ mod tests {
                 color: [255, 90, 90, 200],
                 timestamp_us: None,
                 stable_id: Some("marker-3".into()),
-                source_row: Some(("augur.evesmlm.rejected_fits".into(), "row-3".into())),
+                source_row: Some(("example.analysis.rejected_rows".into(), "row-3".into())),
             }],
-            dataset_id: Some("augur.evesmlm.rejected_fits_layer".into()),
+            dataset_id: Some("example.analysis.rejected_rows_layer".into()),
             layer_id: None,
             source_label: None,
         }];
@@ -3279,7 +3286,7 @@ mod tests {
 
         assert_eq!(
             candidate.item_key,
-            Some(StableRowKey::new("augur.evesmlm.rejected_fits", "row-3"))
+            Some(StableRowKey::new("example.analysis.rejected_rows", "row-3"))
         );
     }
 }

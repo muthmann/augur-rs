@@ -32,6 +32,12 @@ state changes, the GUI bumps an analysis epoch and sends the worker a fresh
 configuration or discontinuity command. Worker results carry that epoch; the GUI
 drops stale results before publishing them to the investigation workspace.
 
+The worker admits one pending frame and replaces it before enqueue, so a slow
+plugin cannot build a queue of frame payloads. Completed display results also
+use one replaceable slot. Configuration, epoch/reset barriers, host requests
+and acknowledgements retain reliable delivery. Stable worker service ticks do
+not request GUI repaint; changed datasets and completed analysis notify the GUI.
+
 The worker coalesces pending frame triggers by keeping the newest queued frame,
 but retained-history plugins drain all available frames from their own
 `LiveEventSource` cursor before processing. Coalescing therefore drops result
@@ -39,6 +45,13 @@ cadence, not upstream events; host-authored persistent-bus updates from
 superseded jobs are merged into the surviving job. If retained history falls
 behind the ring capacity, the worker emits a warning, clears plugin history,
 and sends an explicit `HistoryEvicted` discontinuity.
+
+On first attachment, the worker atomically copies the resident backlog from the
+job's event boundary and registers future delivery at the same ring head. This
+includes frames produced before the worker starts, without a gap or duplicate.
+Inline owned history is borrowed through call-scoped FFI descriptors. Upstream
+ring segments are copied when needed; a capture-ring mutex never spans a plugin
+call. See [ADR 038](../adr/038-bounded-analysis-and-replay-performance.md).
 
 The controller-owned lossless `plugin-runtime` cursor is drained by the GUI on
 every dequeued frame batch — including while the worker executes plugins. A
@@ -88,6 +101,16 @@ The offline runner:
 - publishes the final plugin host-view snapshots back to the GUI action so the
   existing host-view UI can inspect the completed offline result
 - writes to a temporary directory and renames it only after a successful run
+
+RAW input uses one stateful forward decoder for the ascending windows, including
+lookahead at duplicate boundary timestamps. The summary reports decoded payload
+bytes and blocks. Large decoded files use the core file-backed cache. Opening
+and range reads check cancellation between bounded reads.
+
+Offline frame accumulation supplies the total pixel plane, polarity counts,
+optional raw events and triggers. Preview-only ON/OFF planes and histogram
+caches are omitted; the public plugin FFI still exposes the same inputs and
+deterministic phase order.
 
 The config format supports top-level `t_start_us`, `t_end_us`, `acq_time_us`
 or `acq_time_ms`, plus per-plugin entries (`augur-cli analyze` additionally

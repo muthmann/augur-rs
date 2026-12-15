@@ -70,6 +70,15 @@ impl Default for PointCloudState {
 }
 
 impl PointCloudState {
+    /// Includes data and display limits; camera changes do not affect this key.
+    pub fn scene_revision(&self) -> (u64, u32, usize) {
+        (
+            self.generation,
+            self.time_window_ms.to_bits(),
+            self.point_limit,
+        )
+    }
+
     pub fn clear(&mut self) {
         self.frames.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -300,6 +309,7 @@ mod tests {
             .append_cd_frame(events, window_start_us, window_end_us)
             .expect("frame events must append");
         PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1280,
             height: 720,
             pixels: Vec::new(),

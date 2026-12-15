@@ -286,6 +286,7 @@ mod tests {
     #[test]
     fn diagonal_samples_carry_geometric_distance_not_the_sample_index() {
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 4,
             height: 4,
             pixels: vec![0; 16],

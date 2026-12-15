@@ -206,6 +206,7 @@ mod tests {
     fn frame(width: u16, height: u16, pixels: Vec<u16>) -> PreviewFrame {
         let n = pixels.len();
         PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width,
             height,
             pixels,

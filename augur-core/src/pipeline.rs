@@ -28,7 +28,7 @@ use crate::{
         SensorMonitoringSelection,
     },
     config::CameraConfig,
-    evt3_timestamps::{Evt3TimestampUnwrapper, SecondaryTimestampMapper},
+    evt3_timestamps::Evt3TimestampMapper,
     metadata::{RecordingMetadata, RecordingSidecar},
     CameraError, Result,
 };
@@ -190,6 +190,41 @@ impl LiveEventSource {
         self.lock_ring().unregister_cursor(id)
     }
 
+    /// Atomically snapshots resident whole frames from `first_event_idx` and
+    /// registers future delivery at the same live head. No ring lock or capture
+    /// allocation remains borrowed after this call. A missing prefix is reported
+    /// instead of silently skipping history while a consumer starts.
+    pub fn register_cursor_with_backlog(
+        &self,
+        label: impl Into<String>,
+        policy: CursorPolicy,
+        first_event_idx: u64,
+    ) -> std::result::Result<(CursorId, Vec<LiveEventFrameBatch>), CursorDrainError> {
+        let mut ring = self.lock_ring();
+        let entries = ring
+            .frame_entries_from(first_event_idx)
+            .ok_or(CursorDrainError::OutOfTimeline)?;
+        let mut batches = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if first_event_idx > entry.first_event_idx {
+                return Err(CursorDrainError::OutOfTimeline);
+            }
+            let range = entry.first_event_idx..entry.end_event_idx();
+            let mut events = Vec::with_capacity(entry.event_count as usize);
+            if !ring.collect_event_range(range.clone(), &mut events) {
+                return Err(CursorDrainError::OutOfTimeline);
+            }
+            batches.push(LiveEventFrameBatch {
+                events,
+                event_range: range,
+                window_start_us: entry.window_start_us,
+                window_end_us: entry.window_end_us,
+            });
+        }
+        let cursor = ring.register_cursor(label, policy);
+        Ok((cursor, batches))
+    }
+
     pub fn advance_cursor(&self, id: CursorId, next_event_idx: u64) -> bool {
         self.lock_ring().advance_cursor(id, next_event_idx)
     }
@@ -324,16 +359,13 @@ pub struct Evt3CorePreviewDecoder {
     cd_scratch: Vec<Evt3CdEvent>,
     trigger_scratch: Vec<Evt3TriggerEvent>,
     pending_triggers: Vec<ExternalTriggerEvent>,
-    timestamp_unwrapper: Evt3TimestampUnwrapper,
-    trigger_timestamp_mapper: SecondaryTimestampMapper,
+    timestamp_mapper: Evt3TimestampMapper,
 }
 
 impl Evt3CorePreviewDecoder {
     pub fn with_expected_timestamp(expected_timestamp_us: u64) -> Self {
         Self {
-            timestamp_unwrapper: Evt3TimestampUnwrapper::with_expected_timestamp(
-                expected_timestamp_us,
-            ),
+            timestamp_mapper: Evt3TimestampMapper::with_expected_timestamp(expected_timestamp_us),
             ..Self::default()
         }
     }
@@ -349,25 +381,25 @@ impl PreviewDecoder for Evt3CorePreviewDecoder {
             .decode_bytes(bytes, &mut self.cd_scratch, &mut self.trigger_scratch)
             .map_err(|e| CameraError::Other(format!("evt3 decode failed: {e}")))?;
 
+        self.timestamp_mapper.anchor_batch(
+            self.cd_scratch.first().map(|event| event.timestamp),
+            self.trigger_scratch.first().map(|event| event.timestamp),
+        );
         out.reserve(self.cd_scratch.len());
         for event in &self.cd_scratch {
             out.push(CdEvent {
                 x: event.x,
                 y: event.y,
-                timestamp: self.timestamp_unwrapper.map_timestamp(event.timestamp),
+                timestamp: self.timestamp_mapper.map_cd(event.timestamp),
                 polarity: event.polarity != 0,
             });
         }
 
-        // Triggers arrive in their own vector, so they are unwrapped against
-        // the CD stream's rollover epoch instead of being fed through the CD
-        // unwrapper (which would clamp mid-packet trigger times forward).
+        // evt3 owns rollover reconstruction. Both streams share the batch's
+        // fixed replay offset and clamp regressions independently.
         self.pending_triggers.reserve(self.trigger_scratch.len());
         for trigger in &self.trigger_scratch {
-            let timestamp_us = self.trigger_timestamp_mapper.map_timestamp(
-                trigger.timestamp,
-                self.timestamp_unwrapper.reference_timestamp_us(),
-            );
+            let timestamp_us = self.timestamp_mapper.map_trigger(trigger.timestamp);
             self.pending_triggers.push(ExternalTriggerEvent::new(
                 timestamp_us,
                 trigger.id,
@@ -394,6 +426,9 @@ impl PreviewDecoder for Evt3CorePreviewDecoder {
 
 #[derive(Debug, Clone)]
 pub struct PreviewFrame {
+    /// Host monotonic time when accumulation produced this frame. Retained
+    /// snapshots keep this value so hosts can measure queue and display age.
+    pub produced_at: Instant,
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u16>,
@@ -499,6 +534,65 @@ pub fn accumulate_compact_frame(
     }
 
     PreviewFrame {
+        produced_at: Instant::now(),
+        width,
+        height,
+        pixels: frame_buffers.pixels,
+        pixels_on: frame_buffers.pixels_on,
+        pixels_off: frame_buffers.pixels_off,
+        cached_total_histogram: frame_buffers.total_histogram,
+        cached_signed_histogram: frame_buffers.signed_histogram,
+        on_count,
+        off_count,
+        events: raw_events,
+        event_range: None,
+        event_source: None,
+        external_triggers: augur_event_types::inclusive_trigger_window(
+            external_triggers,
+            window_start_us,
+            window_end_us,
+        )
+        .to_vec(),
+        window_start_us,
+        window_end_us,
+    }
+}
+
+/// Accumulates the camera-independent plugin input without preview-only
+/// polarity planes or histogram caches. The total pixel plane, polarity counts,
+/// raw-event visibility and inclusive trigger annotation match the preview path.
+pub fn accumulate_compact_analysis_frame(
+    events: &[CompactEvent],
+    external_triggers: &[ExternalTriggerEvent],
+    width: u16,
+    height: u16,
+    window_start_us: u64,
+    window_end_us: u64,
+    include_raw_events: bool,
+) -> PreviewFrame {
+    let pixel_count = width as usize * height as usize;
+    let mut frame_buffers = take_frame_buffers(pixel_count, false);
+    let mut on_count = 0_u64;
+    let mut off_count = 0_u64;
+    let mut raw_events = include_raw_events.then(|| Vec::with_capacity(events.len()));
+    for compact in events {
+        let event = CdEvent::from(*compact);
+        if event.x >= width || event.y >= height {
+            continue;
+        }
+        if let Some(raw_events) = &mut raw_events {
+            raw_events.push(event);
+        }
+        let idx = event.y as usize * width as usize + event.x as usize;
+        frame_buffers.pixels[idx] = frame_buffers.pixels[idx].saturating_add(1);
+        if event.polarity {
+            on_count += 1;
+        } else {
+            off_count += 1;
+        }
+    }
+    PreviewFrame {
+        produced_at: Instant::now(),
         width,
         height,
         pixels: frame_buffers.pixels,
@@ -621,6 +715,10 @@ pub struct PipelineStatsSnapshot {
     pub disk_queue_high_water: usize,
     pub disk_send_wait_us: u64,
     pub disk_write_us: u64,
+    /// Nearest-rank quantiles of the most recent 2,048 writer operations.
+    pub disk_write_p95_us: u64,
+    pub disk_write_p99_us: u64,
+    pub disk_write_timing_samples: usize,
     pub preview_packets_processed: u64,
     pub preview_frames_emitted: u64,
     pub preview_decode_us: u64,
@@ -644,10 +742,9 @@ pub struct PipelineStatsSnapshot {
     pub raw_pool_starvation_events: u64,
     /// Total time the stream reader spent waiting for a free raw buffer.
     pub raw_pool_starvation_us: u64,
-    /// Longest single wait for a free raw buffer. This is the headline
-    /// recording-integrity number: the transport only buffers a bounded amount
-    /// of data, so a long stall means the camera FIFO overflowed and those
-    /// events are unrecoverable.
+    /// Longest single wait for a free raw buffer. Compare this host-side stall
+    /// with the measured ingress rate and transport/device buffering. It warns
+    /// of possible camera FIFO overflow; it does not prove device-side loss.
     pub raw_pool_starvation_max_us: u64,
     /// Packets recovered from the reader after the stream loop stopped, i.e.
     /// data the device had already handed to the host at stop time.
@@ -655,6 +752,19 @@ pub struct PipelineStatsSnapshot {
 }
 
 impl PipelineStatsSnapshot {
+    fn set_disk_write_timings(&mut self, mut samples: Vec<u64>) {
+        samples.sort_unstable();
+        let percentile = |percent: usize| {
+            samples
+                .get((samples.len() * percent).div_ceil(100).saturating_sub(1))
+                .copied()
+                .unwrap_or(0)
+        };
+        self.disk_write_p95_us = percentile(95);
+        self.disk_write_p99_us = percentile(99);
+        self.disk_write_timing_samples = samples.len();
+    }
+
     /// Whether the recording path ever failed to accept data. Any nonzero
     /// value means the recording may have a gap.
     pub fn recording_may_have_gaps(&self) -> bool {
@@ -1060,6 +1170,8 @@ fn avg_stage_ms(total_us: u64, samples: u64) -> f64 {
     }
 }
 
+const DISK_WRITE_TIMING_CAPACITY: usize = 2_048;
+
 #[derive(Debug)]
 struct PipelineStatsInner {
     started: Instant,
@@ -1074,6 +1186,7 @@ struct PipelineStatsInner {
     disk_queue_high_water: usize,
     disk_send_wait_us: u64,
     disk_write_us: u64,
+    disk_write_timings_us: VecDeque<u64>,
     preview_packets_processed: u64,
     preview_frames_emitted: u64,
     preview_decode_us: u64,
@@ -1112,6 +1225,7 @@ impl PipelineStatsInner {
             disk_queue_high_water: 0,
             disk_send_wait_us: 0,
             disk_write_us: 0,
+            disk_write_timings_us: VecDeque::with_capacity(DISK_WRITE_TIMING_CAPACITY),
             preview_packets_processed: 0,
             preview_frames_emitted: 0,
             preview_decode_us: 0,
@@ -1158,11 +1272,19 @@ impl PipelineStatsInner {
         )
     }
 
+    #[cfg(test)]
     fn snapshot(&mut self) -> PipelineStatsSnapshot {
         self.snapshot_at(Instant::now())
     }
 
+    #[cfg(test)]
     fn snapshot_at(&mut self, now: Instant) -> PipelineStatsSnapshot {
+        let mut snapshot = self.snapshot_counts_at(now);
+        snapshot.set_disk_write_timings(self.disk_write_timings_us.iter().copied().collect());
+        snapshot
+    }
+
+    fn snapshot_counts_at(&mut self, now: Instant) -> PipelineStatsSnapshot {
         self.prune_recent(now);
 
         let elapsed_s = now.duration_since(self.started).as_secs_f64().max(1e-6);
@@ -1190,6 +1312,9 @@ impl PipelineStatsInner {
             disk_queue_high_water: self.disk_queue_high_water,
             disk_send_wait_us: self.disk_send_wait_us,
             disk_write_us: self.disk_write_us,
+            disk_write_p95_us: 0,
+            disk_write_p99_us: 0,
+            disk_write_timing_samples: self.disk_write_timings_us.len(),
             preview_packets_processed: self.preview_packets_processed,
             preview_frames_emitted: self.preview_frames_emitted,
             preview_decode_us: self.preview_decode_us,
@@ -1261,9 +1386,12 @@ impl PipelineStatsInner {
     }
 
     fn record_disk_write_time(&mut self, write_time: Duration) {
-        self.disk_write_us = self
-            .disk_write_us
-            .saturating_add(write_time.as_micros() as u64);
+        let elapsed_us = write_time.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.disk_write_us = self.disk_write_us.saturating_add(elapsed_us);
+        if self.disk_write_timings_us.len() == DISK_WRITE_TIMING_CAPACITY {
+            self.disk_write_timings_us.pop_front();
+        }
+        self.disk_write_timings_us.push_back(elapsed_us);
     }
 
     fn record_preview_decode_time(&mut self, duration: Duration) {
@@ -1294,6 +1422,21 @@ impl PipelineStatsInner {
     }
 }
 
+fn pipeline_stats_snapshot(stats: &Mutex<PipelineStatsInner>) -> PipelineStatsSnapshot {
+    let (mut snapshot, samples) = {
+        let Ok(mut stats) = stats.lock() else {
+            return PipelineStatsSnapshot::default();
+        };
+        (
+            stats.snapshot_counts_at(Instant::now()),
+            stats.disk_write_timings_us.iter().copied().collect(),
+        )
+    };
+    // Sorting runs after the shared capture-statistics guard is released.
+    snapshot.set_disk_write_timings(samples);
+    snapshot
+}
+
 type UsbBuffer = Box<[u8; BUF_SIZE]>;
 
 #[derive(Debug)]
@@ -1313,28 +1456,33 @@ fn preview_frame_buffer_pool() -> &'static Mutex<Vec<PreviewFrameBuffers>> {
 }
 
 fn take_preview_frame_buffers(pixel_count: usize) -> PreviewFrameBuffers {
+    take_frame_buffers(pixel_count, true)
+}
+
+fn take_frame_buffers(pixel_count: usize, preview_planes: bool) -> PreviewFrameBuffers {
     let mut buffers = preview_frame_buffer_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(mut frame_buffers) = buffers.pop() {
-        frame_buffers.pixels.clear();
-        frame_buffers.pixels.resize(pixel_count, 0);
-        frame_buffers.pixels_on.clear();
+    let mut frame_buffers = buffers.pop().unwrap_or_else(|| PreviewFrameBuffers {
+        pixels: Vec::new(),
+        pixels_on: Vec::new(),
+        pixels_off: Vec::new(),
+        total_histogram: Vec::new(),
+        signed_histogram: Vec::new(),
+    });
+    frame_buffers.pixels.clear();
+    frame_buffers.pixels.resize(pixel_count, 0);
+    frame_buffers.pixels_on.clear();
+    frame_buffers.pixels_off.clear();
+    frame_buffers.total_histogram.clear();
+    frame_buffers.signed_histogram.clear();
+    if preview_planes {
         frame_buffers.pixels_on.resize(pixel_count, 0);
-        frame_buffers.pixels_off.clear();
         frame_buffers.pixels_off.resize(pixel_count, 0);
         reset_histogram_bins(&mut frame_buffers.total_histogram, pixel_count as u64);
         reset_histogram_bins(&mut frame_buffers.signed_histogram, pixel_count as u64);
-        frame_buffers
-    } else {
-        PreviewFrameBuffers {
-            pixels: vec![0_u16; pixel_count],
-            pixels_on: vec![0_u16; pixel_count],
-            pixels_off: vec![0_u16; pixel_count],
-            total_histogram: histogram_bins_with_zero_count(pixel_count as u64),
-            signed_histogram: histogram_bins_with_zero_count(pixel_count as u64),
-        }
     }
+    frame_buffers
 }
 
 fn recycle_preview_frame_buffers(buffers: PreviewFrameBuffers) {
@@ -1472,6 +1620,7 @@ fn emit_preview_frame(
     };
     let frame_buffers = std::mem::replace(frame_buffers, take_preview_frame_buffers(pixel_count));
     let frame = PreviewFrame {
+        produced_at: Instant::now(),
         width,
         height,
         pixels: frame_buffers.pixels,
@@ -1510,6 +1659,7 @@ fn histogram_index(value: u16) -> usize {
     usize::from(value).min(PREVIEW_HISTOGRAM_BINS - 1)
 }
 
+#[cfg(test)]
 fn histogram_bins_with_zero_count(pixel_count: u64) -> Vec<u64> {
     let mut histogram = vec![0_u64; PREVIEW_HISTOGRAM_BINS];
     histogram[0] = pixel_count;
@@ -1553,6 +1703,25 @@ struct DiskChunk {
 struct PreviewChunk {
     buf: UsbBuffer,
     len: usize,
+}
+
+/// Waits without a timer while capture is idle. Shutdown drains packets already
+/// queued for preview; producer disconnection handles EOF and upstream errors.
+fn receive_preview_chunk(
+    packets: &Receiver<PreviewChunk>,
+    shutdown: &Receiver<()>,
+    shutdown_requested: &mut bool,
+) -> Option<PreviewChunk> {
+    if *shutdown_requested {
+        return packets.try_recv().ok();
+    }
+    select! {
+        recv(packets) -> packet => packet.ok(),
+        recv(shutdown) -> _ => {
+            *shutdown_requested = true;
+            packets.try_recv().ok()
+        }
+    }
 }
 
 /// The stream thread's packet source. Inline mode owns the camera and pumps
@@ -1718,12 +1887,16 @@ fn drain_reader_after_stop(
         let taken = worker.take_buffered_packet(&mut buf[..]);
         match taken {
             Ok(len) if len > 0 => {
+                let disk_send_started = Instant::now();
                 if disk_tx.send(DiskChunk { buf, len }).is_err() {
                     return;
                 }
                 drained += 1;
                 if let Ok(mut s) = stats.lock() {
+                    s.record_packet(Instant::now(), len as u64, 0);
                     s.record_stop_drain_packet();
+                    s.record_disk_queue_depth(disk_tx.len());
+                    s.record_disk_send_wait(disk_send_started.elapsed());
                 }
             }
             _ => {
@@ -1893,6 +2066,7 @@ pub struct PipelineController {
     pub plugin_event_cursor: Option<CursorId>,
     error_rx: Receiver<String>,
     stop: Arc<AtomicBool>,
+    preview_shutdown_tx: Sender<()>,
     stats: Arc<Mutex<PipelineStatsInner>>,
     sensor_monitoring: Arc<Mutex<Option<SensorMonitoringState>>>,
     sensor_telemetry: Arc<Mutex<SensorTelemetrySnapshot>>,
@@ -1924,10 +2098,7 @@ impl PipelineController {
     }
 
     pub fn stats_snapshot(&self) -> PipelineStatsSnapshot {
-        self.stats
-            .lock()
-            .map(|mut s| s.snapshot())
-            .unwrap_or_else(|_| PipelineStatsSnapshot::default())
+        pipeline_stats_snapshot(&self.stats)
     }
 
     /// Latest sensor monitoring readback, or `None` until the first successful
@@ -1952,6 +2123,7 @@ impl PipelineController {
 
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.preview_shutdown_tx.try_send(());
     }
 
     pub fn try_recv_error(&self) -> Option<String> {
@@ -1962,7 +2134,13 @@ impl PipelineController {
         self.stop.load(Ordering::Relaxed)
     }
 
-    pub fn shutdown(mut self) -> Result<()> {
+    pub fn shutdown(self) -> Result<()> {
+        self.shutdown_with_stats().map(|_| ())
+    }
+
+    /// Stop and join all workers, then return counters including the final
+    /// transfer drain and writer flush. Errors retain the shutdown contract.
+    pub fn shutdown_with_stats(mut self) -> Result<PipelineStatsSnapshot> {
         self.request_stop();
         let mut had_panic = false;
         while let Some(handle) = self.threads.pop() {
@@ -2024,7 +2202,7 @@ impl PipelineController {
         if !worker_errors.is_empty() {
             return Err(CameraError::Other(worker_errors.join("; ")));
         }
-        Ok(())
+        Ok(stats_snapshot)
     }
 }
 
@@ -2159,6 +2337,7 @@ where
         (None, None)
     };
     let (preview_tx, preview_rx) = bounded::<PreviewChunk>(PREVIEW_PACKET_QUEUE_CAPACITY);
+    let (preview_shutdown_tx, preview_shutdown_rx) = bounded::<()>(1);
     let (frame_tx, frame_rx) = bounded::<PreviewFrame>(PREVIEW_FRAME_QUEUE_CAPACITY);
     let (settings_tx, settings_rx) = bounded::<CameraConfig>(8);
     let (tracked_settings_tx, tracked_settings_rx) = bounded::<CameraSettingsUpdate>(8);
@@ -2477,147 +2656,136 @@ where
         let mut off_count = 0_u64;
         let mut frame_start_ts: Option<u64> = None;
         let mut last_event_ts: Option<u64> = None;
+        let mut shutdown_requested = false;
 
-        loop {
-            match preview_rx.recv_timeout(Duration::from_millis(2)) {
-                Ok(chunk) => {
-                    let decode_started = Instant::now();
-                    let decode_result = decoder.decode_bytes(&chunk.buf[..chunk.len], &mut events);
-                    let decode_elapsed = decode_started.elapsed();
-                    let _ = preview_pool_tx_preview.try_send(chunk.buf);
+        while let Some(chunk) =
+            receive_preview_chunk(&preview_rx, &preview_shutdown_rx, &mut shutdown_requested)
+        {
+            let decode_started = Instant::now();
+            let decode_result = decoder.decode_bytes(&chunk.buf[..chunk.len], &mut events);
+            let decode_elapsed = decode_started.elapsed();
+            let _ = preview_pool_tx_preview.try_send(chunk.buf);
 
-                    if let Ok(mut s) = stats_preview.lock() {
-                        s.record_preview_decode_time(decode_elapsed);
-                    }
-                    if let Err(e) = decode_result {
-                        report_pipeline_error(
-                            &error_preview,
-                            &stop_preview,
-                            "preview",
-                            format!("EVT3 decode failed: {e}"),
-                        );
-                        break;
-                    }
-                    let pending_trigger_watermark = pending_triggers.len();
-                    decoder.take_triggers(&mut pending_triggers);
-                    let packet_triggers = &pending_triggers[pending_trigger_watermark..];
-                    if let Ok(mut s) = stats_preview.lock() {
-                        let now = Instant::now();
-                        s.record_packet(now, 0, events.len() as u64);
-                        s.record_triggers(now, packet_triggers.len());
-                        let first = events
-                            .first()
-                            .map(|event| event.timestamp)
-                            .into_iter()
-                            .chain(packet_triggers.first().map(|t| t.timestamp_us))
-                            .min();
-                        let last = events
-                            .last()
-                            .map(|event| event.timestamp)
-                            .into_iter()
-                            .chain(packet_triggers.last().map(|t| t.timestamp_us))
-                            .max();
-                        if let (Some(first), Some(last)) = (first, last) {
-                            s.record_event_timestamps(first, last);
-                        }
-                    }
-                    // Triggers are annotations on the live preview: CD events
-                    // alone open and close frame windows, and edges ride along
-                    // on whichever frame their timestamp falls in (attached in
-                    // `emit_preview_frame` via `split_frame_triggers`). We
-                    // deliberately do NOT open or force-close windows on trigger
-                    // time here — doing so injected empty/partial black frames
-                    // whenever an edge ran ahead of a sparse CD stream, which
-                    // showed up as preview flicker. Exact trigger-only windows
-                    // for A2-style latency protocols come from the replay /
-                    // offline `fetch_range` path, not this live preview.
-                    //
-                    // Because only a CD-driven frame or the EOF flush drains
-                    // this buffer, a stream with no CD events (dark box) would
-                    // otherwise accumulate edges for the whole session. Cap it
-                    // and drop oldest-first: the recent tail is what a frame
-                    // would annotate anyway, and the drop is reported in stats
-                    // rather than being silent.
-                    let dropped = bound_pending_triggers(&mut pending_triggers);
-                    if dropped > 0 {
-                        if let Ok(mut s) = stats_preview.lock() {
-                            s.record_dropped_triggers(dropped);
-                        }
-                    }
-                    let accumulate_started = Instant::now();
-                    let capture_raw_events = raw_events_preview.load(Ordering::Relaxed);
-                    for ev in &events {
-                        if ev.x >= width || ev.y >= height {
-                            continue;
-                        }
-                        if capture_raw_events {
-                            frame_events.push(*ev);
-                        }
-                        let idx = ev.y as usize * width as usize + ev.x as usize;
-                        let old_total = frame_buffers.pixels[idx];
-                        let new_total = old_total.saturating_add(1);
-                        frame_buffers.pixels[idx] = new_total;
-                        transition_histogram_bin(
-                            &mut frame_buffers.total_histogram,
-                            old_total,
-                            new_total,
-                        );
-                        let old_on = frame_buffers.pixels_on[idx];
-                        let old_off = frame_buffers.pixels_off[idx];
-                        if ev.polarity {
-                            frame_buffers.pixels_on[idx] = old_on.saturating_add(1);
-                            on_count += 1;
-                        } else {
-                            frame_buffers.pixels_off[idx] = old_off.saturating_add(1);
-                            off_count += 1;
-                        }
-                        let new_on = frame_buffers.pixels_on[idx];
-                        let new_off = frame_buffers.pixels_off[idx];
-                        transition_histogram_bin(
-                            &mut frame_buffers.signed_histogram,
-                            old_on.abs_diff(old_off),
-                            new_on.abs_diff(new_off),
-                        );
-                        frame_start_ts.get_or_insert(ev.timestamp);
-                        last_event_ts = Some(ev.timestamp);
-
-                        if frame_start_ts.is_some_and(|t0| {
-                            ev.timestamp.saturating_sub(t0) >= acq_preview.load(Ordering::Relaxed)
-                        }) {
-                            emit_preview_frame(
-                                &frame_tx,
-                                &stats_preview,
-                                &event_source_preview,
-                                recording_event_cursor,
-                                &mut frame_buffers,
-                                &mut frame_events,
-                                &mut pending_triggers,
-                                capture_raw_events,
-                                &mut on_count,
-                                &mut off_count,
-                                &mut frame_start_ts,
-                                width,
-                                height,
-                                pixel_count,
-                                ev.timestamp,
-                            );
-                        }
-                    }
-                    // (Intentionally no trigger-driven window close here — see
-                    // the annotations-only note above. Trailing edges past the
-                    // last CD frame are carried on the next CD frame, or flushed
-                    // at EOF below so they are never silently dropped.)
-                    let accumulate_elapsed = accumulate_started.elapsed();
-                    if let Ok(mut s) = stats_preview.lock() {
-                        s.record_preview_accumulate_time(accumulate_elapsed);
-                    }
+            if let Ok(mut s) = stats_preview.lock() {
+                s.record_preview_decode_time(decode_elapsed);
+            }
+            if let Err(e) = decode_result {
+                report_pipeline_error(
+                    &error_preview,
+                    &stop_preview,
+                    "preview",
+                    format!("EVT3 decode failed: {e}"),
+                );
+                break;
+            }
+            let pending_trigger_watermark = pending_triggers.len();
+            decoder.take_triggers(&mut pending_triggers);
+            let packet_triggers = &pending_triggers[pending_trigger_watermark..];
+            if let Ok(mut s) = stats_preview.lock() {
+                let now = Instant::now();
+                s.record_packet(now, 0, events.len() as u64);
+                s.record_triggers(now, packet_triggers.len());
+                let first = events
+                    .first()
+                    .map(|event| event.timestamp)
+                    .into_iter()
+                    .chain(packet_triggers.first().map(|t| t.timestamp_us))
+                    .min();
+                let last = events
+                    .last()
+                    .map(|event| event.timestamp)
+                    .into_iter()
+                    .chain(packet_triggers.last().map(|t| t.timestamp_us))
+                    .max();
+                if let (Some(first), Some(last)) = (first, last) {
+                    s.record_event_timestamps(first, last);
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if stop_preview.load(Ordering::Relaxed) && preview_rx.is_empty() {
-                        break;
-                    }
+            }
+            // Triggers are annotations on the live preview: CD events
+            // alone open and close frame windows, and edges ride along
+            // on whichever frame their timestamp falls in (attached in
+            // `emit_preview_frame` via `split_frame_triggers`). We
+            // deliberately do NOT open or force-close windows on trigger
+            // time here — doing so injected empty/partial black frames
+            // whenever an edge ran ahead of a sparse CD stream, which
+            // showed up as preview flicker. Exact trigger-only windows
+            // for timestamped inputs come from the replay /
+            // offline `fetch_range` path, not this live preview.
+            //
+            // Because only a CD-driven frame or the EOF flush drains
+            // this buffer, a stream with no CD events (dark box) would
+            // otherwise accumulate edges for the whole session. Cap it
+            // and drop oldest-first: the recent tail is what a frame
+            // would annotate anyway, and the drop is reported in stats
+            // rather than being silent.
+            let dropped = bound_pending_triggers(&mut pending_triggers);
+            if dropped > 0 {
+                if let Ok(mut s) = stats_preview.lock() {
+                    s.record_dropped_triggers(dropped);
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            let accumulate_started = Instant::now();
+            let capture_raw_events = raw_events_preview.load(Ordering::Relaxed);
+            for ev in &events {
+                if ev.x >= width || ev.y >= height {
+                    continue;
+                }
+                if capture_raw_events {
+                    frame_events.push(*ev);
+                }
+                let idx = ev.y as usize * width as usize + ev.x as usize;
+                let old_total = frame_buffers.pixels[idx];
+                let new_total = old_total.saturating_add(1);
+                frame_buffers.pixels[idx] = new_total;
+                transition_histogram_bin(&mut frame_buffers.total_histogram, old_total, new_total);
+                let old_on = frame_buffers.pixels_on[idx];
+                let old_off = frame_buffers.pixels_off[idx];
+                if ev.polarity {
+                    frame_buffers.pixels_on[idx] = old_on.saturating_add(1);
+                    on_count += 1;
+                } else {
+                    frame_buffers.pixels_off[idx] = old_off.saturating_add(1);
+                    off_count += 1;
+                }
+                let new_on = frame_buffers.pixels_on[idx];
+                let new_off = frame_buffers.pixels_off[idx];
+                transition_histogram_bin(
+                    &mut frame_buffers.signed_histogram,
+                    old_on.abs_diff(old_off),
+                    new_on.abs_diff(new_off),
+                );
+                frame_start_ts.get_or_insert(ev.timestamp);
+                last_event_ts = Some(ev.timestamp);
+
+                if frame_start_ts.is_some_and(|t0| {
+                    ev.timestamp.saturating_sub(t0) >= acq_preview.load(Ordering::Relaxed)
+                }) {
+                    emit_preview_frame(
+                        &frame_tx,
+                        &stats_preview,
+                        &event_source_preview,
+                        recording_event_cursor,
+                        &mut frame_buffers,
+                        &mut frame_events,
+                        &mut pending_triggers,
+                        capture_raw_events,
+                        &mut on_count,
+                        &mut off_count,
+                        &mut frame_start_ts,
+                        width,
+                        height,
+                        pixel_count,
+                        ev.timestamp,
+                    );
+                }
+            }
+            // (Intentionally no trigger-driven window close here — see
+            // the annotations-only note above. Trailing edges past the
+            // last CD frame are carried on the next CD frame, or flushed
+            // at EOF below so they are never silently dropped.)
+            let accumulate_elapsed = accumulate_started.elapsed();
+            if let Ok(mut s) = stats_preview.lock() {
+                s.record_preview_accumulate_time(accumulate_elapsed);
             }
         }
 
@@ -2682,6 +2850,7 @@ where
         plugin_event_cursor,
         error_rx,
         stop,
+        preview_shutdown_tx,
         stats,
         sensor_monitoring,
         sensor_telemetry: sensor_telemetry_state,
@@ -3064,6 +3233,7 @@ mod tests {
             disk_queue_high_water: 0,
             disk_send_wait_us: 0,
             disk_write_us: 0,
+            disk_write_timings_us: VecDeque::with_capacity(DISK_WRITE_TIMING_CAPACITY),
             preview_packets_processed: 0,
             preview_frames_emitted: 0,
             preview_decode_us: 0,
@@ -3216,7 +3386,7 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_evt3_timestamps_across_rollover() {
+    fn preserves_evt3_timestamps_across_rollover() {
         let first_chunk =
             words_to_bytes(&[(0x8 << 12) | 0xFFF, (0x6 << 12) | 0xFF0, 8, (0x2 << 12) | 4]);
         let second_chunk = words_to_bytes(&[(0x8 << 12), (0x6 << 12) | 0x010, 8, (0x2 << 12) | 5]);
@@ -3241,6 +3411,174 @@ mod tests {
         assert_eq!(
             all_events[1].timestamp,
             crate::evt3_timestamps::EVT3_TIMESTAMP_PERIOD_US + 16
+        );
+    }
+
+    #[test]
+    fn preserves_cd_and_trigger_timestamps_across_multiple_rollovers() {
+        let period = crate::evt3_timestamps::EVT3_TIMESTAMP_PERIOD_US;
+        let mut words = vec![0x8000, 8];
+        let mut expected = Vec::new();
+        for epoch in 0..=3 {
+            words.extend([0x6001, 0x2001, 0xa001, 0x8fff, 0x6fff, 0x2002, 0xa000]);
+            expected.extend([epoch * period + 1, (epoch + 1) * period - 1]);
+            if epoch < 3 {
+                words.push(0x8000);
+            }
+        }
+        let bytes = words_to_bytes(&words);
+
+        for packet_bytes in [1, 3, 14, 4095] {
+            let mut decoder = Evt3CorePreviewDecoder::default();
+            let mut events = Vec::new();
+            let mut triggers = Vec::new();
+            let mut cd_timestamps = Vec::new();
+            for packet in bytes.chunks(packet_bytes) {
+                decoder.decode_bytes(packet, &mut events).unwrap();
+                cd_timestamps.extend(events.iter().map(|event| event.timestamp));
+                decoder.take_triggers(&mut triggers);
+            }
+            decoder.finish_stream().unwrap();
+
+            assert_eq!(cd_timestamps, expected, "packet bytes: {packet_bytes}");
+            assert_eq!(
+                triggers
+                    .iter()
+                    .map(|trigger| trigger.timestamp_us)
+                    .collect::<Vec<_>>(),
+                expected,
+                "packet bytes: {packet_bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_delayed_first_cd_and_repeated_timestamps_after_multiple_rollovers() {
+        let period = crate::evt3_timestamps::EVT3_TIMESTAMP_PERIOD_US;
+        for wraps in 1..=3 {
+            let mut words = vec![0x8000];
+            for _ in 0..wraps {
+                words.extend([0x8fff, 0x8000]);
+            }
+            words.extend([0x6020, 0x2001, 0x2002, 0xa001, 0x6021, 0x2003]);
+            let bytes = words_to_bytes(&words);
+            let first_timestamp = wraps * period + 32;
+
+            for expected_start in [None, Some(wraps * period + 64)] {
+                for packet_bytes in [1, 3, 7, 65_536] {
+                    let mut decoder = expected_start
+                        .map(Evt3CorePreviewDecoder::with_expected_timestamp)
+                        .unwrap_or_default();
+                    let mut events = Vec::new();
+                    let mut triggers = Vec::new();
+                    let mut cd_timestamps = Vec::new();
+                    for packet in bytes.chunks(packet_bytes) {
+                        decoder.decode_bytes(packet, &mut events).unwrap();
+                        cd_timestamps.extend(events.iter().map(|event| event.timestamp));
+                        decoder.take_triggers(&mut triggers);
+                    }
+                    decoder.finish_stream().unwrap();
+
+                    assert_eq!(
+                        cd_timestamps,
+                        [first_timestamp, first_timestamp, first_timestamp + 1],
+                        "wraps: {wraps}, expected: {expected_start:?}, packet bytes: {packet_bytes}"
+                    );
+                    assert_eq!(triggers.len(), 1);
+                    assert_eq!(triggers[0].timestamp_us, first_timestamp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trigger_only_batches_retain_multiple_rollovers_before_the_first_cd_event() {
+        let period = crate::evt3_timestamps::EVT3_TIMESTAMP_PERIOD_US;
+        for offset in [0, 2 * period] {
+            let mut decoder = Evt3CorePreviewDecoder::with_expected_timestamp(offset);
+            let mut events = Vec::new();
+            let mut triggers = Vec::new();
+            decoder
+                .decode_bytes(&words_to_bytes(&[0x8000, 0x6001, 0xa001]), &mut events)
+                .unwrap();
+            assert!(events.is_empty());
+            decoder.take_triggers(&mut triggers);
+            for epoch in 1..=3 {
+                decoder
+                    .decode_bytes(
+                        &words_to_bytes(&[0x8fff, 0x8000, 0x6002, 0xa000]),
+                        &mut events,
+                    )
+                    .unwrap();
+                assert!(events.is_empty());
+                decoder.take_triggers(&mut triggers);
+                assert_eq!(
+                    triggers[epoch].timestamp_us,
+                    offset + epoch as u64 * period + 2
+                );
+            }
+            decoder
+                .decode_bytes(&words_to_bytes(&[0x6003, 0x2001]), &mut events)
+                .unwrap();
+
+            assert_eq!(triggers[0].timestamp_us, offset + 1);
+            assert_eq!(events[0].timestamp, offset + 3 * period + 3);
+        }
+    }
+
+    #[test]
+    fn anchors_a_seeded_batch_to_the_trigger_before_its_first_cd_event() {
+        let period = crate::evt3_timestamps::EVT3_TIMESTAMP_PERIOD_US;
+        let mut decoder = Evt3CorePreviewDecoder::with_expected_timestamp(period + 16);
+        let mut events = Vec::new();
+        let mut triggers = Vec::new();
+        // The trigger and CD event are more than one native period apart.
+        // Their shared offset must be chosen from the earlier trigger.
+        decoder
+            .decode_bytes(
+                &words_to_bytes(&[0x8000, 0x6010, 0xa001, 0x8fff, 0x8000, 0x6020, 0x2001]),
+                &mut events,
+            )
+            .unwrap();
+        decoder.take_triggers(&mut triggers);
+        assert_eq!(triggers[0].timestamp_us, period + 16);
+        assert_eq!(events[0].timestamp, 2 * period + 32);
+
+        decoder
+            .decode_bytes(&words_to_bytes(&[0x6021, 0x2002]), &mut events)
+            .unwrap();
+        assert_eq!(events[0].timestamp, 2 * period + 33);
+    }
+
+    #[test]
+    fn clamps_clock_regressions_independently_for_cd_and_trigger_events() {
+        let mut decoder = Evt3CorePreviewDecoder::default();
+        let mut events = Vec::new();
+        let mut triggers = Vec::new();
+        decoder
+            .decode_bytes(
+                &words_to_bytes(&[
+                    0x8000, 0x6032, 0xa001, 0x6100, 0x2001, 0x6080, 0x2002, 0x6040, 0xa000, 0x6030,
+                    0xa001,
+                ]),
+                &mut events,
+            )
+            .unwrap();
+        decoder.take_triggers(&mut triggers);
+
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.timestamp)
+                .collect::<Vec<_>>(),
+            [256, 256]
+        );
+        assert_eq!(
+            triggers
+                .iter()
+                .map(|trigger| trigger.timestamp_us)
+                .collect::<Vec<_>>(),
+            [50, 64, 64]
         );
     }
 
@@ -3281,7 +3619,7 @@ mod tests {
         // Chunk 1: CD event just before the 24-bit rollover.
         let first_chunk =
             words_to_bytes(&[(0x8 << 12) | 0xFFF, (0x6 << 12) | 0xFF0, 8, (0x2 << 12) | 4]);
-        // Chunk 2: post-rollover trigger + CD event, raw timestamps small again.
+        // Chunk 2: post-rollover trigger + CD event; evt3 reconstructs the epoch.
         let second_chunk = words_to_bytes(&[
             (0x8 << 12),
             (0x6 << 12) | 0x010,
@@ -3514,6 +3852,7 @@ mod tests {
         assert_eq!(preview_frame_pool_len(), 0);
 
         let frame = PreviewFrame {
+            produced_at: Instant::now(),
             width: 2,
             height: 2,
             pixels: vec![1, 2, 3, 4],
@@ -3686,6 +4025,7 @@ mod tests {
         let source = LiveEventSource::default();
         frame_tx
             .send(PreviewFrame {
+                produced_at: Instant::now(),
                 width: 2,
                 height: 2,
                 pixels: Vec::new(),
@@ -3739,6 +4079,7 @@ mod tests {
         let source = LiveEventSource::default();
         frame_tx
             .send(PreviewFrame {
+                produced_at: Instant::now(),
                 width: 2,
                 height: 2,
                 pixels: Vec::new(),
@@ -4617,7 +4958,9 @@ mod tests {
         }
 
         controller.request_stop();
-        controller.shutdown().expect("pipeline must shut down");
+        let final_stats = controller
+            .shutdown_with_stats()
+            .expect("pipeline must shut down");
 
         let written = std::fs::read(&output_path).expect("recording file must exist");
         let _ = std::fs::remove_file(&output_path);
@@ -4627,6 +4970,10 @@ mod tests {
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
             "data the device already delivered to the host must not be dropped at stop",
         );
+        assert_eq!(final_stats.bytes_total, written.len() as u64);
+        assert_eq!(final_stats.stop_drain_packets, 2);
+        assert!(final_stats.disk_write_timing_samples > 0);
+        assert!(final_stats.disk_write_p99_us >= final_stats.disk_write_p95_us);
     }
 
     struct ServiceCountingWorker {
@@ -5039,5 +5386,261 @@ mod tests {
         );
 
         controller.shutdown().expect("pipeline must shut down");
+    }
+
+    #[test]
+    fn analysis_accumulation_matches_required_preview_fields_and_recycles_buffers() {
+        let mut events = vec![CompactEvent::new(0, 0, 10, 1); 70_000];
+        events.push(CompactEvent::new(1, 1, 11, 0));
+        events.push(CompactEvent::new(4, 0, 12, 1));
+        events.push(CompactEvent::new(0, 4, 13, 0));
+        let triggers = vec![
+            ExternalTriggerEvent::new(9, 0, true),
+            ExternalTriggerEvent::new(10, 0, true),
+            ExternalTriggerEvent::new(20, 0, false),
+            ExternalTriggerEvent::new(21, 0, false),
+        ];
+        for include_raw in [false, true] {
+            let full = accumulate_compact_frame(&events, &triggers, 4, 4, 10, 20, include_raw);
+            let analysis =
+                accumulate_compact_analysis_frame(&events, &triggers, 4, 4, 10, 20, include_raw);
+            assert_eq!(analysis.pixels, full.pixels);
+            assert_eq!(analysis.pixels[0], u16::MAX);
+            assert_eq!(analysis.on_count, full.on_count);
+            assert_eq!(analysis.off_count, full.off_count);
+            assert_eq!(analysis.events, full.events);
+            assert_eq!(analysis.external_triggers, full.external_triggers);
+            assert_eq!(analysis.external_triggers.len(), 2);
+            assert_eq!(analysis.on_count + analysis.off_count, 70_001);
+            assert!(analysis.pixels_on.is_empty());
+            assert!(analysis.pixels_off.is_empty());
+            assert!(analysis.cached_total_histogram.is_empty());
+            assert!(analysis.cached_signed_histogram.is_empty());
+            assert_eq!(analysis.raw_events_available(), include_raw);
+            // Return a frame with empty optional planes to the common pool.
+            drop(analysis);
+            let reused = accumulate_compact_frame(&events[..1], &[], 4, 4, 10, 20, false);
+            assert_eq!(reused.pixels_on.len(), 16);
+            assert_eq!(reused.pixels_off.len(), 16);
+            assert_eq!(reused.cached_total_histogram.iter().sum::<u64>(), 16);
+            assert_eq!(reused.cached_signed_histogram.iter().sum::<u64>(), 16);
+        }
+    }
+
+    #[test]
+    fn preview_receive_blocks_until_packet_shutdown_or_disconnection() {
+        let (packets_tx, packets_rx) = bounded(4);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let (completed_tx, completed_rx) = bounded(1);
+        let receiver = thread::spawn(move || {
+            let mut stopped = false;
+            assert!(receive_preview_chunk(&packets_rx, &shutdown_rx, &mut stopped).is_none());
+            assert!(stopped);
+            completed_tx.send(()).unwrap();
+        });
+        // Keep the producer connected but idle. No timer causes completion.
+        assert!(completed_rx
+            .recv_timeout(Duration::from_millis(30))
+            .is_err());
+        let started = Instant::now();
+        shutdown_tx.send(()).unwrap();
+        completed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        receiver.join().unwrap();
+        drop(packets_tx);
+
+        let (packets_tx, packets_rx) = bounded(4);
+        let (_shutdown_tx, shutdown_rx) = bounded(1);
+        drop(packets_tx);
+        assert!(receive_preview_chunk(&packets_rx, &shutdown_rx, &mut false).is_none());
+    }
+
+    #[test]
+    fn preview_shutdown_drains_already_queued_packets() {
+        let (packets_tx, packets_rx) = bounded(4);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        for value in 0..3 {
+            let mut buf = Box::new([0; BUF_SIZE]);
+            buf[0] = value;
+            packets_tx.send(PreviewChunk { buf, len: 1 }).unwrap();
+        }
+        shutdown_tx.send(()).unwrap();
+        let mut stopped = false;
+        let mut values = Vec::new();
+        while let Some(chunk) = receive_preview_chunk(&packets_rx, &shutdown_rx, &mut stopped) {
+            values.push(chunk.buf[0]);
+        }
+        assert_eq!(values, [0, 1, 2]);
+        assert!(stopped);
+    }
+
+    #[test]
+    fn disk_write_tail_quantiles_use_bounded_recent_samples() {
+        let mut stats = PipelineStatsInner::new();
+        assert_eq!(stats.snapshot().disk_write_p95_us, 0);
+        for value in 1..=100 {
+            stats.record_disk_write_time(Duration::from_micros(value));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.disk_write_p95_us, 95);
+        assert_eq!(snapshot.disk_write_p99_us, 99);
+        assert_eq!(snapshot.disk_write_timing_samples, 100);
+        for _ in 0..DISK_WRITE_TIMING_CAPACITY {
+            stats.record_disk_write_time(Duration::from_micros(7));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.disk_write_timing_samples,
+            DISK_WRITE_TIMING_CAPACITY
+        );
+        assert_eq!(snapshot.disk_write_p95_us, 7);
+        assert_eq!(snapshot.disk_write_p99_us, 7);
+    }
+
+    #[test]
+    fn published_disk_quantiles_keep_the_writer_samples() {
+        let mut stats = PipelineStatsInner::new();
+        for value in 1..=100 {
+            stats.record_disk_write_time(Duration::from_micros(value));
+        }
+        let stats = Mutex::new(stats);
+        let snapshot = pipeline_stats_snapshot(&stats);
+        assert_eq!(
+            (snapshot.disk_write_p95_us, snapshot.disk_write_p99_us),
+            (95, 99)
+        );
+        assert_eq!(stats.lock().unwrap().disk_write_timings_us.len(), 100);
+    }
+
+    #[test]
+    #[ignore = "release measurement of writer timing and statistics snapshot overhead"]
+    fn performance_pipeline_stats_timing_overhead() {
+        use std::hint::black_box;
+        let repeats = 1_000_000;
+        for timed in [false, true] {
+            let mut stats = PipelineStatsInner::new();
+            let started = Instant::now();
+            for index in 0..repeats {
+                let elapsed = black_box(index % 10_000);
+                if timed {
+                    stats.record_disk_write_time(Duration::from_micros(elapsed));
+                } else {
+                    stats.disk_write_us = stats.disk_write_us.saturating_add(elapsed);
+                }
+            }
+            let elapsed_ns = started.elapsed().as_nanos() as f64 / repeats as f64;
+            black_box(&stats);
+            let stats = Mutex::new(stats);
+            let started = Instant::now();
+            for _ in 0..1000 {
+                black_box(pipeline_stats_snapshot(&stats));
+            }
+            eprintln!("pipeline_stats timed={timed} writer_update_ns={elapsed_ns:.3} snapshot_mean_us={:.3} samples={}", started.elapsed().as_secs_f64() * 1000.0, stats.lock().unwrap().disk_write_timings_us.len());
+        }
+    }
+
+    #[test]
+    #[ignore = "release measurement; run with --release --ignored --nocapture"]
+    fn performance_analysis_accumulation_comparison() {
+        use std::hint::black_box;
+        for event_count in [12_000, 1_000_000] {
+            let events: Vec<_> = (0..event_count)
+                .map(|index| {
+                    CompactEvent::new(
+                        (index % 1280) as u16,
+                        ((index / 1280) % 720) as u16,
+                        index as u64,
+                        (index % 2) as u8,
+                    )
+                })
+                .collect();
+            for raw in [false, true] {
+                // Warm the shared pool before measuring both paths.
+                drop(accumulate_compact_frame(
+                    &events,
+                    &[],
+                    1280,
+                    720,
+                    0,
+                    event_count as u64,
+                    raw,
+                ));
+                drop(accumulate_compact_analysis_frame(
+                    &events,
+                    &[],
+                    1280,
+                    720,
+                    0,
+                    event_count as u64,
+                    raw,
+                ));
+                let repeats = 20;
+                let started = Instant::now();
+                for _ in 0..repeats {
+                    black_box(accumulate_compact_frame(
+                        black_box(&events),
+                        &[],
+                        1280,
+                        720,
+                        0,
+                        event_count as u64,
+                        raw,
+                    ));
+                }
+                let full = started.elapsed();
+                let started = Instant::now();
+                for _ in 0..repeats {
+                    black_box(accumulate_compact_analysis_frame(
+                        black_box(&events),
+                        &[],
+                        1280,
+                        720,
+                        0,
+                        event_count as u64,
+                        raw,
+                    ));
+                }
+                let analysis = started.elapsed();
+                eprintln!("accumulation events={event_count} raw={raw} repeats={repeats} full={full:?} analysis={analysis:?} speedup={:.3} removed_plane_bytes={}", full.as_secs_f64() / analysis.as_secs_f64(), 1280 * 720 * 4 + PREVIEW_HISTOGRAM_BINS * 16);
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_backlog_covers_delayed_consumer_start_without_gaps_or_duplicates() {
+        let source = LiveEventSource::with_capacity(16);
+        for timestamp in 0..5 {
+            source
+                .append_cd_frame(&[test_event(timestamp, 1)], timestamp, timestamp)
+                .unwrap();
+        }
+        let (cursor, batches) = source
+            .register_cursor_with_backlog("delayed", CursorPolicy::BestEffort, 1)
+            .unwrap();
+        assert_eq!(
+            batches
+                .iter()
+                .map(|batch| batch.events[0].timestamp_us())
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(source.cursor_next_event_idx(cursor), Some(5));
+        source.append_cd_frame(&[test_event(5, 1)], 5, 5).unwrap();
+        let later = source.drain_cursor_frames(cursor).unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].events[0].timestamp_us(), 5);
+        assert!(source.drain_cursor_frames(cursor).unwrap().is_empty());
+        source.unregister_cursor(cursor);
+
+        let source = LiveEventSource::with_capacity(2);
+        for timestamp in 0..5 {
+            source
+                .append_cd_frame(&[test_event(timestamp, 1)], timestamp, timestamp)
+                .unwrap();
+        }
+        assert_eq!(
+            source.register_cursor_with_backlog("evicted", CursorPolicy::BestEffort, 0),
+            Err(CursorDrainError::OutOfTimeline)
+        );
     }
 }

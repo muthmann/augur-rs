@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -11,12 +12,12 @@ use std::{
 };
 
 use augur_event_types::{CompactEvent, EventChunk, EventSource, ExternalTriggerEvent, FetchError};
-use evt3_core::{CdEvent as Evt3CdEvent, Evt3Decoder, TriggerEvent as Evt3TriggerEvent};
+use evt3_core::{EventSink, Evt3Decoder};
 
 use crate::{
     camera::{DeviceInfo, EventCamera, PacketStreamCamera},
     config::CameraConfig,
-    evt3_timestamps::{Evt3TimestampUnwrapper, SecondaryTimestampMapper, EVT3_TIMESTAMP_PERIOD_US},
+    evt3_timestamps::{Evt3TimestampMapper, EVT3_TIMESTAMP_PERIOD_US},
     metadata::RecordingMetadata,
     CameraError, Result,
 };
@@ -25,6 +26,285 @@ const HEADER_END: &str = "% end";
 const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const THROTTLE_SLEEP_SLICE: Duration = Duration::from_millis(10);
 const FAST_SCAN_WINDOW_BYTES: u64 = 128 * 1024;
+const FORWARD_READ_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Default)]
+struct TimestampSpan {
+    count: usize,
+    first: Option<u64>,
+    max: Option<u64>,
+}
+
+impl TimestampSpan {
+    fn observe(&mut self, timestamp: u64) {
+        self.count += 1;
+        self.first.get_or_insert(timestamp);
+        self.max = Some(self.max.map_or(timestamp, |last| last.max(timestamp)));
+    }
+}
+
+/// Retains only the observations needed by replay pacing and metadata probes.
+#[derive(Debug, Default)]
+struct ReplayTimestampSummary {
+    cd: TimestampSpan,
+    triggers: TimestampSpan,
+}
+
+impl EventSink for ReplayTimestampSummary {
+    fn cd_len(&self) -> usize {
+        self.cd.count
+    }
+
+    fn trigger_len(&self) -> usize {
+        self.triggers.count
+    }
+
+    fn push_cd(&mut self, _x: u16, _y: u16, _polarity: u8, timestamp: u64) {
+        self.cd.observe(timestamp);
+    }
+
+    fn push_trigger(&mut self, _value: u8, _id: u8, timestamp: u64) {
+        self.triggers.observe(timestamp);
+    }
+}
+
+#[derive(Default)]
+struct ReplayGeometrySummary {
+    cd_count: usize,
+    max: Option<(u16, u16)>,
+}
+
+impl EventSink for ReplayGeometrySummary {
+    fn cd_len(&self) -> usize {
+        self.cd_count
+    }
+
+    fn trigger_len(&self) -> usize {
+        0
+    }
+
+    fn push_cd(&mut self, x: u16, y: u16, _polarity: u8, _timestamp: u64) {
+        self.cd_count += 1;
+        self.max = Some(
+            self.max
+                .map_or((x, y), |(max_x, max_y)| (max_x.max(x), max_y.max(y))),
+        );
+    }
+
+    fn push_trigger(&mut self, _value: u8, _id: u8, _timestamp: u64) {}
+}
+
+struct CompactReplaySink<'a, C, T> {
+    timestamps: &'a mut Evt3TimestampMapper,
+    push_cd: C,
+    push_trigger: T,
+    cd_count: usize,
+    trigger_count: usize,
+    max_timestamp: Option<u64>,
+}
+
+impl<'a, C, T> CompactReplaySink<'a, C, T> {
+    fn new(timestamps: &'a mut Evt3TimestampMapper, push_cd: C, push_trigger: T) -> Self {
+        Self {
+            timestamps,
+            push_cd,
+            push_trigger,
+            cd_count: 0,
+            trigger_count: 0,
+            max_timestamp: None,
+        }
+    }
+
+    fn observe_timestamp(&mut self, timestamp: u64) {
+        self.max_timestamp = Some(
+            self.max_timestamp
+                .map_or(timestamp, |last| last.max(timestamp)),
+        );
+    }
+}
+
+impl<C, T> EventSink for CompactReplaySink<'_, C, T>
+where
+    C: FnMut(CompactEvent),
+    T: FnMut(ExternalTriggerEvent),
+{
+    fn cd_len(&self) -> usize {
+        self.cd_count
+    }
+
+    fn trigger_len(&self) -> usize {
+        self.trigger_count
+    }
+
+    fn push_cd(&mut self, x: u16, y: u16, polarity: u8, timestamp: u64) {
+        // These full-file readers have no seek hint: the first observation
+        // anchors the shared epoch without a preliminary decode pass.
+        self.timestamps.anchor_batch(Some(timestamp), None);
+        let timestamp = self.timestamps.map_cd(timestamp);
+        self.cd_count += 1;
+        self.observe_timestamp(timestamp);
+        (self.push_cd)(CompactEvent::new(x, y, timestamp, polarity));
+    }
+
+    fn push_trigger(&mut self, value: u8, id: u8, timestamp: u64) {
+        self.timestamps.anchor_batch(None, Some(timestamp));
+        let timestamp = self.timestamps.map_trigger(timestamp);
+        self.trigger_count += 1;
+        self.observe_timestamp(timestamp);
+        (self.push_trigger)(ExternalTriggerEvent::new(timestamp, id, value != 0));
+    }
+}
+
+/// Payload traversal counters, excluding the bounded metadata probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawReplayReadStats {
+    pub decoded_bytes: u64,
+    pub decoded_blocks: u64,
+}
+
+/// Stateful RAW reader for ascending, non-overlapping analysis windows.
+///
+/// Decoder state and at most one decoded block of lookahead survive each call.
+/// Arbitrary seeks must use `RawReplayEventSource` instead.
+#[derive(Debug)]
+pub struct RawReplayReader {
+    file: File,
+    decoder: Evt3Decoder,
+    timestamps: Evt3TimestampMapper,
+    events: VecDeque<CompactEvent>,
+    triggers: VecDeque<ExternalTriggerEvent>,
+    buffer: Vec<u8>,
+    decoded_through_us: Option<u64>,
+    next_start_us: u64,
+    eof: bool,
+    aborted: bool,
+    stats: RawReplayReadStats,
+}
+
+impl RawReplayReader {
+    pub fn open(path: impl AsRef<Path>, info: &ReplayFileInfo) -> std::io::Result<Self> {
+        Self::open_with_block_size(path, info, FORWARD_READ_BYTES)
+    }
+
+    fn open_with_block_size(
+        path: impl AsRef<Path>,
+        info: &ReplayFileInfo,
+        block_size: usize,
+    ) -> std::io::Result<Self> {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(info.data_offset))?;
+        Ok(Self {
+            file,
+            decoder: Evt3Decoder::default(),
+            timestamps: Evt3TimestampMapper::default(),
+            events: VecDeque::new(),
+            triggers: VecDeque::new(),
+            buffer: vec![0; block_size.max(1)],
+            decoded_through_us: None,
+            next_start_us: 0,
+            eof: false,
+            aborted: false,
+            stats: RawReplayReadStats::default(),
+        })
+    }
+
+    pub fn read_stats(&self) -> RawReplayReadStats {
+        self.stats
+    }
+
+    /// Fetch `[start_us, end_us)`, consuming earlier observations.
+    /// Empty windows return an empty chunk. Overlapping/backward windows fail.
+    /// Cancellation is checked before each bounded input read.
+    /// If a range fails after traversal starts, reopen the reader before retrying.
+    pub fn fetch_half_open(
+        &mut self,
+        start_us: u64,
+        end_us: u64,
+        stop: Option<&AtomicBool>,
+    ) -> std::result::Result<EventChunk, FetchError> {
+        if self.aborted {
+            return Err(FetchError::Decode(
+                "RAW range reader was aborted; reopen it before retrying".into(),
+            ));
+        }
+        if start_us > end_us || start_us < self.next_start_us {
+            return Err(FetchError::OutOfTimeline);
+        }
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(FetchError::Cancelled);
+        }
+
+        let mut events = Vec::new();
+        let mut triggers = Vec::new();
+        if start_us < end_us {
+            loop {
+                while self
+                    .events
+                    .front()
+                    .is_some_and(|event| event.timestamp_us() < end_us)
+                {
+                    let event = self.events.pop_front().expect("front exists");
+                    if event.timestamp_us() >= start_us {
+                        events.push(event);
+                    }
+                }
+                while self
+                    .triggers
+                    .front()
+                    .is_some_and(|trigger| trigger.timestamp_us < end_us)
+                {
+                    let trigger = self.triggers.pop_front().expect("front exists");
+                    if trigger.timestamp_us >= start_us {
+                        triggers.push(trigger);
+                    }
+                }
+                if self.eof
+                    || self
+                        .decoded_through_us
+                        .is_some_and(|timestamp| timestamp >= end_us)
+                {
+                    break;
+                }
+                if let Err(error) = self.read_block(stop) {
+                    self.aborted = true;
+                    return Err(error);
+                }
+            }
+        }
+        self.next_start_us = end_us;
+        Ok(EventChunk {
+            events,
+            triggers,
+            start_us,
+            end_us: end_us.saturating_sub(1),
+        })
+    }
+
+    fn read_block(&mut self, stop: Option<&AtomicBool>) -> std::result::Result<(), FetchError> {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(FetchError::Cancelled);
+        }
+        let read = self.file.read(&mut self.buffer).map_err(FetchError::Io)?;
+        if read == 0 {
+            self.decoder.finish_stream_lenient();
+            self.eof = true;
+            return Ok(());
+        }
+        self.stats.decoded_bytes += read as u64;
+        self.stats.decoded_blocks += 1;
+        let mut sink = CompactReplaySink::new(
+            &mut self.timestamps,
+            |event| self.events.push_back(event),
+            |trigger| self.triggers.push_back(trigger),
+        );
+        self.decoder
+            .decode_bytes_into(&self.buffer[..read], &mut sink);
+        if let Some(timestamp) = sink.max_timestamp {
+            self.decoded_through_us = Some(self.decoded_through_us.unwrap_or(0).max(timestamp));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReplayFileInfo {
@@ -98,10 +378,7 @@ pub struct RawFileCamera {
     bytes_read: u64,
     session_start_ts_us: u64,
     timing_decoder: Evt3Decoder,
-    timing_cd_scratch: Vec<Evt3CdEvent>,
-    timing_trigger_scratch: Vec<Evt3TriggerEvent>,
-    timestamp_unwrapper: Evt3TimestampUnwrapper,
-    trigger_timestamp_mapper: SecondaryTimestampMapper,
+    timestamps: Evt3TimestampMapper,
     last_speed_epoch: u32,
     playback_started_at: Option<Instant>,
     paused_at: Option<Instant>,
@@ -113,6 +390,8 @@ pub struct RawFileCamera {
 pub struct RawReplayEventSource {
     path: PathBuf,
     info: ReplayFileInfo,
+    decoded_bytes: Arc<AtomicU64>,
+    decoded_blocks: Arc<AtomicU64>,
 }
 
 impl RawReplayEventSource {
@@ -120,11 +399,20 @@ impl RawReplayEventSource {
         Self {
             path: path.into(),
             info,
+            decoded_bytes: Arc::new(AtomicU64::new(0)),
+            decoded_blocks: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn info(&self) -> &ReplayFileInfo {
         &self.info
+    }
+
+    pub fn read_stats(&self) -> RawReplayReadStats {
+        RawReplayReadStats {
+            decoded_bytes: self.decoded_bytes.load(Ordering::Relaxed),
+            decoded_blocks: self.decoded_blocks.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -143,10 +431,7 @@ impl EventSource for RawReplayEventSource {
             .map_err(FetchError::Io)?;
 
         let mut decoder = Evt3Decoder::default();
-        let mut timestamp_unwrapper = Evt3TimestampUnwrapper::default();
-        let mut trigger_mapper = SecondaryTimestampMapper::default();
-        let mut cd_events = Vec::<Evt3CdEvent>::with_capacity(4_096);
-        let mut trigger_events = Vec::<Evt3TriggerEvent>::with_capacity(256);
+        let mut timestamps = Evt3TimestampMapper::default();
         let mut compact_events = Vec::new();
         let mut triggers = Vec::new();
         let mut buf = vec![0_u8; 128 * 1024];
@@ -156,48 +441,26 @@ impl EventSource for RawReplayEventSource {
             if read == 0 {
                 break;
             }
-            decoder
-                .decode_bytes(&buf[..read], &mut cd_events, &mut trigger_events)
-                .map_err(|err| FetchError::Decode(err.to_string()))?;
-
-            let mut packet_passed_end = false;
-            for event in &cd_events {
-                let timestamp = timestamp_unwrapper.map_timestamp(event.timestamp);
-                if timestamp > end_us {
-                    packet_passed_end = true;
-                    break;
-                }
-                if timestamp >= start_us {
-                    compact_events.push(CompactEvent::new(
-                        event.x,
-                        event.y,
-                        timestamp,
-                        event.polarity,
-                    ));
-                }
-            }
-            // Triggers are mapped after the packet's CD events so the epoch
-            // reference is current; they are filtered by the same window.
-            for trigger in &trigger_events {
-                let timestamp_us = trigger_mapper.map_timestamp(
-                    trigger.timestamp,
-                    timestamp_unwrapper.reference_timestamp_us(),
-                );
-                if timestamp_us > end_us {
-                    packet_passed_end = true;
-                    break;
-                }
-                if timestamp_us >= start_us {
-                    triggers.push(ExternalTriggerEvent::new(
-                        timestamp_us,
-                        trigger.id,
-                        trigger.value != 0,
-                    ));
-                }
-            }
-            cd_events.clear();
-            trigger_events.clear();
-            if packet_passed_end {
+            self.decoded_bytes.fetch_add(read as u64, Ordering::Relaxed);
+            self.decoded_blocks.fetch_add(1, Ordering::Relaxed);
+            let mut sink = CompactReplaySink::new(
+                &mut timestamps,
+                |event: CompactEvent| {
+                    if (start_us..=end_us).contains(&event.timestamp_us()) {
+                        compact_events.push(event);
+                    }
+                },
+                |trigger: ExternalTriggerEvent| {
+                    if (start_us..=end_us).contains(&trigger.timestamp_us) {
+                        triggers.push(trigger);
+                    }
+                },
+            );
+            decoder.decode_bytes_into(&buf[..read], &mut sink);
+            if sink
+                .max_timestamp
+                .is_some_and(|timestamp| timestamp > end_us)
+            {
                 break;
             }
         }
@@ -213,8 +476,7 @@ fn finish_raw_replay_fetch(
     start_us: u64,
     end_us: u64,
 ) -> std::result::Result<EventChunk, FetchError> {
-    // A trigger-only window is a valid result: A2-style protocols must be
-    // able to observe their t=0 markers without a coincident CD event.
+    // Trigger-only windows are valid even without a coincident CD event.
     if events.is_empty() && triggers.is_empty() {
         Err(FetchError::OutOfTimeline)
     } else {
@@ -288,12 +550,7 @@ impl RawFileCamera {
                 bytes_read: start_data_bytes,
                 session_start_ts_us: 0,
                 timing_decoder: Evt3Decoder::default(),
-                timing_cd_scratch: Vec::with_capacity(4_096),
-                timing_trigger_scratch: Vec::with_capacity(256),
-                timestamp_unwrapper: Evt3TimestampUnwrapper::with_expected_timestamp(
-                    initial_timestamp_us,
-                ),
-                trigger_timestamp_mapper: SecondaryTimestampMapper::default(),
+                timestamps: Evt3TimestampMapper::with_expected_timestamp(initial_timestamp_us),
                 last_speed_epoch: controls.speed_epoch.load(Ordering::Relaxed),
                 playback_started_at: None,
                 paused_at: None,
@@ -387,31 +644,22 @@ impl RawFileCamera {
         Ok(())
     }
 
-    fn update_current_timestamp_from_packet(&mut self, bytes: &[u8]) -> Result<()> {
-        self.timing_cd_scratch.clear();
-        self.timing_trigger_scratch.clear();
-        self.timing_decoder
-            .decode_bytes(
-                bytes,
-                &mut self.timing_cd_scratch,
-                &mut self.timing_trigger_scratch,
-            )
-            .map_err(|e| CameraError::Other(format!("raw replay timing decode failed: {e}")))?;
-
-        let mut last_timestamp_us = None;
-        for event in &self.timing_cd_scratch {
-            last_timestamp_us = Some(self.timestamp_unwrapper.map_timestamp(event.timestamp));
-        }
+    fn update_current_timestamp_from_packet(&mut self, bytes: &[u8]) {
+        let mut summary = ReplayTimestampSummary::default();
+        self.timing_decoder.decode_bytes_into(bytes, &mut summary);
+        self.timestamps
+            .anchor_batch(summary.cd.first, summary.triggers.first);
+        let last_cd_us = summary
+            .cd
+            .max
+            .map(|timestamp| self.timestamps.map_cd(timestamp));
         // Trigger edges advance replay time too — a trigger-only recording
         // must still progress through playback and report a duration.
-        for trigger in &self.timing_trigger_scratch {
-            let timestamp_us = self.trigger_timestamp_mapper.map_timestamp(
-                trigger.timestamp,
-                self.timestamp_unwrapper.reference_timestamp_us(),
-            );
-            last_timestamp_us =
-                Some(last_timestamp_us.map_or(timestamp_us, |last: u64| last.max(timestamp_us)));
-        }
+        let last_trigger_us = summary
+            .triggers
+            .max
+            .map(|timestamp| self.timestamps.map_trigger(timestamp));
+        let last_timestamp_us = last_cd_us.into_iter().chain(last_trigger_us).max();
 
         if let Some(last_timestamp_us) = last_timestamp_us {
             self.controls
@@ -425,8 +673,6 @@ impl RawFileCamera {
                 self.timestamp_hint_active = false;
             }
         }
-
-        Ok(())
     }
 }
 
@@ -466,7 +712,7 @@ impl PacketStreamCamera for RawFileCamera {
             return Err(CameraError::Eof);
         }
 
-        self.update_current_timestamp_from_packet(&buf[..n])?;
+        self.update_current_timestamp_from_packet(&buf[..n]);
         self.bytes_read += n as u64;
         self.controls
             .bytes_read
@@ -702,17 +948,11 @@ fn infer_evt3_geometry_from_payload(file: &File, data_offset: u64) -> Result<Opt
     clone.read_exact(&mut bytes)?;
 
     let mut decoder = Evt3Decoder::default();
-    let mut cd_events = Vec::<Evt3CdEvent>::with_capacity(4_096);
-    let mut trigger_events = Vec::<Evt3TriggerEvent>::with_capacity(256);
-    decoder
-        .decode_bytes(&bytes, &mut cd_events, &mut trigger_events)
-        .map_err(|e| CameraError::Other(format!("failed to infer replay geometry: {e}")))?;
+    let mut summary = ReplayGeometrySummary::default();
+    decoder.decode_bytes_into(&bytes, &mut summary);
     decoder.finish_stream_lenient();
-
-    let max_x = cd_events.iter().map(|event| event.x).max();
-    let max_y = cd_events.iter().map(|event| event.y).max();
-    Ok(max_x
-        .zip(max_y)
+    Ok(summary
+        .max
         .map(|(max_x, max_y)| (max_x.saturating_add(1), max_y.saturating_add(1))))
 }
 
@@ -752,13 +992,9 @@ fn scan_duration_fast(
     let (first_ts, first_window_last_ts) = scan_timestamp_window(file, first_start, window_len)?;
     let (_, last_ts_raw) = scan_timestamp_window(file, last_start, window_len)?;
 
-    // Each scan window uses a fresh Evt3Decoder that has no knowledge of the
-    // recording history, so it decodes TIME_HIGH values modulo 4096.  The
-    // EVT3 24-bit timestamp wraps every 2^24 µs ≈ 16.8 s.  For recordings
-    // longer than one period the last window's `last_ts_raw` is smaller than
-    // the true absolute timestamp.  We estimate the total duration from the
-    // first window's internal rate and pick the rollover-corrected value of
-    // `last_ts_raw` that is closest to that estimate.
+    // A fresh decoder knows only the timestamp wraps inside its scan window.
+    // The tail may miss earlier 2^24 µs periods (about 16.8 s each). Estimate
+    // those missing periods from the first window's local bytes-per-µs rate.
     let first_window_duration_us = first_ts
         .zip(first_window_last_ts)
         .and_then(|(first, last)| last.checked_sub(first))
@@ -784,14 +1020,13 @@ fn scan_duration_fast(
 
 /// Corrects `last_ts_raw` for EVT3 24-bit timestamp rollover.
 ///
-/// `last_ts_raw` comes from a fresh decoder that decoded only the tail of the
-/// recording, so it does not account for how many full 2^24 µs periods elapsed
-/// since the beginning.  Given an estimate of the total recording duration we
-/// pick the nearest rollover-adjusted candidate.
+/// `last_ts_raw` already includes wraps observed while decoding the tail, but
+/// lacks periods before that window. Add only the missing epoch offset nearest
+/// to the estimated total recording duration.
 fn correct_evt3_rollover(first_ts: u64, last_ts_raw: u64, est_total_us: u64) -> u64 {
     let expected_last = first_ts.saturating_add(est_total_us);
     let period = EVT3_TIMESTAMP_PERIOD_US;
-    let n = expected_last / period;
+    let n = expected_last.saturating_sub(last_ts_raw) / period;
     let candidates = [
         n.saturating_sub(1)
             .saturating_mul(period)
@@ -820,28 +1055,20 @@ fn scan_timestamp_window(file: &File, start: u64, len: u64) -> Result<(Option<u6
     clone.read_exact(&mut bytes)?;
 
     let mut decoder = Evt3Decoder::default();
-    let mut cd_events = Vec::<Evt3CdEvent>::with_capacity(4_096);
-    let mut trigger_events = Vec::<Evt3TriggerEvent>::with_capacity(256);
-    decoder
-        .decode_bytes(&bytes, &mut cd_events, &mut trigger_events)
-        .map_err(|e| CameraError::Other(format!("failed to scan replay timestamps: {e}")))?;
+    let mut summary = ReplayTimestampSummary::default();
+    decoder.decode_bytes_into(&bytes, &mut summary);
     decoder.finish_stream_lenient();
 
     // Trigger edges count toward the recording's time span: a trigger-only
     // (or trigger-bracketed) recording must still report first/last
     // timestamps so replay duration and seeking work.
-    let first = cd_events
-        .first()
-        .map(|event| event.timestamp)
+    let first = summary
+        .cd
+        .first
         .into_iter()
-        .chain(trigger_events.first().map(|trigger| trigger.timestamp))
+        .chain(summary.triggers.first)
         .min();
-    let last = cd_events
-        .last()
-        .map(|event| event.timestamp)
-        .into_iter()
-        .chain(trigger_events.last().map(|trigger| trigger.timestamp))
-        .max();
+    let last = summary.cd.max.into_iter().chain(summary.triggers.max).max();
     Ok((first, last))
 }
 
@@ -861,6 +1088,384 @@ mod tests {
         env, fs,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    fn write_forward_fixture(path: &Path, timestamps: &[u64], triggers: bool) -> ReplayFileInfo {
+        let mut words = Vec::new();
+        for (i, &timestamp) in timestamps.iter().enumerate() {
+            words.extend_from_slice(&[
+                0x8000 | ((timestamp >> 12) & 0xfff) as u16,
+                0x6000 | (timestamp & 0xfff) as u16,
+                (i % 16) as u16,
+                0x2800 | (i % 16) as u16,
+            ]);
+            if triggers && i % 2 == 0 {
+                words.push(0xa001 | (((i % 8) as u16) << 8));
+            }
+        }
+        let mut body = words_to_bytes(&words);
+        body.push(b'\n');
+        write_raw_with_body(path, &body);
+        RawFileCamera::open(path).expect("open fixture").2
+    }
+
+    #[test]
+    fn forward_reader_matches_cold_ranges_with_duplicate_boundaries_and_split_words() {
+        let path = temp_path("forward-boundaries");
+        let info = write_forward_fixture(&path, &[100, 100, 103, 105, 105, 110, 123], true);
+        let source = RawReplayEventSource::new(&path, info.clone());
+        for block_size in [1, 3, 7, 128 * 1024] {
+            let mut reader =
+                RawReplayReader::open_with_block_size(&path, &info, block_size).unwrap();
+            for (start, end) in [
+                (101, 103),
+                (103, 105),
+                (105, 106),
+                (106, 110),
+                (110, 123),
+                (123, 124),
+                (124, 140),
+            ] {
+                let chunk = reader.fetch_half_open(start, end, None).unwrap();
+                match source.fetch_range(start, end - 1) {
+                    Ok(expected) => {
+                        assert_eq!(
+                            chunk.events, expected.events,
+                            "block={block_size} [{start},{end})"
+                        );
+                        assert_eq!(chunk.triggers, expected.triggers);
+                    }
+                    Err(FetchError::OutOfTimeline) => {
+                        assert!(chunk.events.is_empty());
+                        assert!(chunk.triggers.is_empty());
+                    }
+                    Err(err) => panic!("{err}"),
+                }
+            }
+            assert_eq!(reader.read_stats().decoded_bytes, info.data_len());
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forward_reader_preserves_rollover_coordinate_state_and_final_tail() {
+        let path = temp_path("forward-rollover");
+        let period = EVT3_TIMESTAMP_PERIOD_US;
+        let info = write_forward_fixture(
+            &path,
+            &[period - 2, period - 1, period, period + 1, period + 4],
+            true,
+        );
+        let expected = RawReplayEventSource::new(&path, info.clone())
+            .fetch_range(0, u64::MAX)
+            .unwrap();
+        for block_size in [1, 5, 17, 128 * 1024] {
+            let mut reader =
+                RawReplayReader::open_with_block_size(&path, &info, block_size).unwrap();
+            let mut events = Vec::new();
+            let mut triggers = Vec::new();
+            for (start, end) in [
+                (period - 2, period),
+                (period, period + 2),
+                (period + 2, period + 5),
+            ] {
+                let chunk = reader.fetch_half_open(start, end, None).unwrap();
+                events.extend(chunk.events);
+                triggers.extend(chunk.triggers);
+            }
+            assert_eq!(events, expected.events);
+            assert_eq!(triggers, expected.triggers);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compact_replay_sinks_preserve_native_epochs_and_duplicate_boundaries() {
+        let path = temp_path("native-epochs");
+        let period = EVT3_TIMESTAMP_PERIOD_US;
+        let timestamps = [
+            period - 16,
+            period + 16,
+            2 * period - 16,
+            2 * period + 16,
+            2 * period + 16,
+            3 * period - 16,
+            3 * period + 16,
+            3 * period + 16,
+        ];
+        let info = write_forward_fixture(&path, &timestamps, true);
+        assert_eq!(info.total_duration_us, 2 * period + 32);
+        let expected_events: Vec<_> = timestamps
+            .iter()
+            .enumerate()
+            .map(|(i, &timestamp)| CompactEvent::new(i as u16, i as u16, timestamp, 1))
+            .collect();
+        let expected_triggers: Vec<_> = timestamps
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0)
+            .map(|(i, &timestamp)| ExternalTriggerEvent::new(timestamp, (i % 8) as u8, true))
+            .collect();
+        let cold = RawReplayEventSource::new(&path, info.clone())
+            .fetch_range(0, u64::MAX)
+            .unwrap();
+        assert_eq!(cold.events, expected_events);
+        assert_eq!(cold.triggers, expected_triggers);
+
+        for block_size in [1, 5, 17, 128 * 1024] {
+            let mut reader =
+                RawReplayReader::open_with_block_size(&path, &info, block_size).unwrap();
+            let mut events = Vec::new();
+            let mut triggers = Vec::new();
+            for (start, end) in [
+                (0, period),
+                (period, 2 * period + 16),
+                (2 * period + 16, 3 * period),
+                (3 * period, 3 * period + 17),
+            ] {
+                let chunk = reader.fetch_half_open(start, end, None).unwrap();
+                events.extend(chunk.events);
+                triggers.extend(chunk.triggers);
+            }
+            assert_eq!(events, expected_events, "block_size={block_size}");
+            assert_eq!(triggers, expected_triggers, "block_size={block_size}");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replay_timing_matches_preview_after_long_trigger_only_gaps() {
+        use crate::pipeline::{Evt3CorePreviewDecoder, PreviewDecoder};
+
+        let path = temp_path("timing-dark-gaps");
+        let period = EVT3_TIMESTAMP_PERIOD_US;
+        let packets: &[(&[u16], u64)] = &[
+            (&[0x8000, 0x6001, 0x0008, 0x2004, 0xa001], 1),
+            (&[0x8fff, 0x6ff0], 1),
+            (&[0x8000, 0x6001, 0xa001], period + 1),
+            (&[0x8fff, 0x6ff0, 0x8000, 0x6001, 0xa000], 2 * period + 1),
+            (&[0x8fff, 0x6ff0, 0x8000, 0x6001, 0xa001], 3 * period + 1),
+        ];
+        let body: Vec<_> = packets
+            .iter()
+            .flat_map(|(words, _)| words_to_bytes(words))
+            .collect();
+        write_raw_with_body(&path, &body);
+        let (mut camera, controls, _) = RawFileCamera::open(&path).unwrap();
+        let mut preview = Evt3CorePreviewDecoder::default();
+        let mut events = Vec::new();
+        let mut triggers = Vec::new();
+        let mut preview_timestamp = 1;
+        for (words, expected) in packets {
+            let bytes = words_to_bytes(words);
+            // Split inside words too: both decoders must retain byte state.
+            for chunk in bytes.chunks(3) {
+                camera.update_current_timestamp_from_packet(chunk);
+                preview.decode_bytes(chunk, &mut events).unwrap();
+                triggers.clear();
+                preview.take_triggers(&mut triggers);
+                for timestamp in events
+                    .iter()
+                    .map(|event| event.timestamp)
+                    .chain(triggers.iter().map(|trigger| trigger.timestamp_us))
+                {
+                    preview_timestamp = preview_timestamp.max(timestamp);
+                }
+            }
+            assert_eq!(preview_timestamp, *expected);
+            assert_eq!(
+                controls.current_timestamp_us.load(Ordering::Relaxed),
+                *expected
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replay_timing_and_preview_share_the_seek_epoch_for_both_streams() {
+        use crate::pipeline::{Evt3CorePreviewDecoder, PreviewDecoder};
+
+        let path = temp_path("timing-seek-epoch");
+        let period = EVT3_TIMESTAMP_PERIOD_US;
+        let bytes = words_to_bytes(&[0x8000, 0x6001, 0xa001, 0x6002, 0x0008, 0x2004]);
+        write_raw_with_body(&path, &bytes);
+        let (mut camera, controls, _) = RawFileCamera::open(&path).unwrap();
+        let expected_start = 3 * period + 1;
+        camera.timestamps = Evt3TimestampMapper::with_expected_timestamp(expected_start);
+        let mut preview = Evt3CorePreviewDecoder::with_expected_timestamp(expected_start);
+        let mut events = Vec::new();
+        let mut triggers = Vec::new();
+        camera.update_current_timestamp_from_packet(&bytes);
+        preview.decode_bytes(&bytes, &mut events).unwrap();
+        preview.take_triggers(&mut triggers);
+        assert_eq!(triggers[0].timestamp_us, expected_start);
+        assert_eq!(events[0].timestamp, expected_start + 1);
+        assert_eq!(
+            controls.current_timestamp_us.load(Ordering::Relaxed),
+            expected_start + 1
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forward_reader_delivers_trigger_only_and_empty_windows() {
+        let path = temp_path("forward-trigger-only");
+        write_raw_with_body(
+            &path,
+            &words_to_bytes(&[0x8001, 0x6010, 0xa201, 0x6020, 0xa200]),
+        );
+        let info = RawFileCamera::open(&path).unwrap().2;
+        let mut reader = RawReplayReader::open_with_block_size(&path, &info, 3).unwrap();
+        assert!(reader
+            .fetch_half_open(0, 0x1010, None)
+            .unwrap()
+            .triggers
+            .is_empty());
+        let rising = reader.fetch_half_open(0x1010, 0x1011, None).unwrap();
+        assert!(rising.events.is_empty());
+        assert_eq!(
+            rising.triggers,
+            vec![ExternalTriggerEvent::new(0x1010, 2, true)]
+        );
+        assert!(reader
+            .fetch_half_open(0x1011, 0x1020, None)
+            .unwrap()
+            .triggers
+            .is_empty());
+        assert_eq!(
+            reader
+                .fetch_half_open(0x1020, 0x1021, None)
+                .unwrap()
+                .triggers,
+            vec![ExternalTriggerEvent::new(0x1020, 2, false)]
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forward_reader_rejects_backward_windows_and_checks_cancellation_before_io() {
+        let path = temp_path("forward-stop");
+        let info = write_forward_fixture(&path, &[100, 105], false);
+        let mut reader = RawReplayReader::open(&path, &info).unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(matches!(
+            reader.fetch_half_open(100, 101, Some(&stop)),
+            Err(FetchError::Cancelled)
+        ));
+        assert_eq!(reader.read_stats().decoded_bytes, 0);
+        stop.store(false, Ordering::Relaxed);
+        assert_eq!(
+            reader
+                .fetch_half_open(100, 101, Some(&stop))
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        assert!(matches!(
+            reader.fetch_half_open(100, 105, None),
+            Err(FetchError::OutOfTimeline)
+        ));
+        assert!(matches!(
+            reader.fetch_half_open(110, 109, None),
+            Err(FetchError::OutOfTimeline)
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forward_reader_decodes_payload_once_for_many_windows() {
+        let path = temp_path("forward-linear");
+        let timestamps: Vec<_> = (0..100_000).collect();
+        let info = write_forward_fixture(&path, &timestamps, false);
+        let mut reader = RawReplayReader::open(&path, &info).unwrap();
+        let mut count = 0;
+        for start in (0..100_000).step_by(100) {
+            count += reader
+                .fetch_half_open(start, start + 100, None)
+                .unwrap()
+                .events
+                .len();
+        }
+        assert_eq!(count, 100_000);
+        assert_eq!(reader.read_stats().decoded_bytes, info.data_len());
+        assert_eq!(
+            reader.read_stats().decoded_blocks,
+            info.data_len().div_ceil(FORWARD_READ_BYTES as u64)
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cancellation_after_input_progress_requires_a_new_forward_reader() {
+        let path = temp_path("forward-cancel-progress");
+        let info = write_forward_fixture(&path, &(0..100_000).collect::<Vec<_>>(), false);
+        let mut reader = RawReplayReader::open_with_block_size(&path, &info, 1).unwrap();
+        let mut observer = reader.file.try_clone().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let observer_stop = Arc::clone(&stop);
+        let observer_ready = Arc::clone(&ready);
+        let offset = info.data_offset;
+        let observer_thread = thread::spawn(move || {
+            observer_ready.wait();
+            while observer.stream_position().unwrap() == offset {
+                thread::yield_now();
+            }
+            observer_stop.store(true, Ordering::Relaxed);
+        });
+        ready.wait();
+        assert!(matches!(
+            reader.fetch_half_open(0, 100_000, Some(&stop)),
+            Err(FetchError::Cancelled)
+        ));
+        observer_thread.join().unwrap();
+        assert!(reader.read_stats().decoded_bytes > 0);
+        stop.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            reader.fetch_half_open(0, 100_000, Some(&stop)),
+            Err(FetchError::Decode(message)) if message.contains("reopen")
+        ));
+        let mut reopened = RawReplayReader::open(&path, &info).unwrap();
+        assert_eq!(
+            reopened
+                .fetch_half_open(0, 100_000, None)
+                .unwrap()
+                .events
+                .len(),
+            100_000
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "release performance comparison; run with --release --ignored --nocapture"]
+    fn benchmark_forward_raw_traversal() {
+        let path = temp_path("forward-benchmark");
+        let timestamps: Vec<_> = (0..100_000).collect();
+        let info = write_forward_fixture(&path, &timestamps, false);
+        println!("windows,cold_ms,forward_ms,cold_decoded_bytes,forward_decoded_bytes");
+        for width in [10_000, 1_000, 100] {
+            let source = RawReplayEventSource::new(&path, info.clone());
+            let before = Instant::now();
+            for start in (0..100_000).step_by(width as usize) {
+                std::hint::black_box(source.fetch_range(start, start + width - 1).unwrap());
+            }
+            let cold_ms = before.elapsed().as_secs_f64() * 1_000.0;
+            let mut reader = RawReplayReader::open(&path, &info).unwrap();
+            let before = Instant::now();
+            for start in (0..100_000).step_by(width as usize) {
+                std::hint::black_box(reader.fetch_half_open(start, start + width, None).unwrap());
+            }
+            println!(
+                "{},{cold_ms:.4},{:.4},{},{}",
+                100_000 / width,
+                before.elapsed().as_secs_f64() * 1_000.0,
+                source.read_stats().decoded_bytes,
+                reader.read_stats().decoded_bytes
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     // ── correct_evt3_rollover ────────────────────────────────────────────────
 
@@ -895,6 +1500,21 @@ mod tests {
         let est_total_us = true_last - first_ts;
         let corrected = correct_evt3_rollover(first_ts, last_ts_raw, est_total_us);
         assert_eq!(corrected, true_last);
+    }
+
+    #[test]
+    fn rollover_correction_keeps_native_wraps_already_observed_in_tail() {
+        let period = EVT3_TIMESTAMP_PERIOD_US;
+        let first = period - 16;
+        let native_tail = 3 * period + 16;
+        assert_eq!(
+            correct_evt3_rollover(first, native_tail, native_tail - first),
+            native_tail
+        );
+        assert_eq!(
+            correct_evt3_rollover(first, native_tail, native_tail + 2 * period - first),
+            native_tail + 2 * period
+        );
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {

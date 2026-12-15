@@ -2,11 +2,11 @@ use std::{
     fs::File,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use augur_core::{
     config::RoiConfig,
+    decoded_replay::DecodedEventData,
     pipeline::{CdEvent, Evt3CorePreviewDecoder, PreviewDecoder, BUF_SIZE},
 };
 use tiff::encoder::{colortype::Gray16, TiffEncoder};
@@ -24,7 +24,7 @@ pub(crate) struct TiffStackExportParams {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ExportEventSource {
-    Decoded(Arc<Vec<CdEvent>>),
+    Decoded(DecodedEventData),
     RawEvt3 { path: PathBuf, data_offset: u64 },
 }
 
@@ -52,9 +52,14 @@ pub(crate) fn export_tiff_stack(
 
     match source {
         ExportEventSource::Decoded(events) => {
-            for event in events.iter().copied() {
-                if !exporter.process_event(event)? {
-                    break;
+            'chunks: for start in (0..events.len()).step_by(16_384) {
+                let chunk = events
+                    .read_events(start, (start + 16_384).min(events.len()))
+                    .map_err(|err| format!("reading decoded export events failed: {err}"))?;
+                for event in chunk {
+                    if !exporter.process_event(event)? {
+                        break 'chunks;
+                    }
                 }
             }
         }
@@ -316,7 +321,8 @@ mod tests {
             height: 3,
         };
 
-        let frame_count = export_tiff_stack(ExportEventSource::Decoded(events), &params).unwrap();
+        let frame_count =
+            export_tiff_stack(ExportEventSource::Decoded(events.into()), &params).unwrap();
         assert_eq!(frame_count, 2);
 
         let mut decoder = Decoder::new(BufReader::new(File::open(&output_path).unwrap())).unwrap();

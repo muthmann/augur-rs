@@ -118,6 +118,13 @@ fn build_native_options(renderer: Renderer) -> NativeOptions {
         setup.instance_descriptor.backends =
             egui_wgpu::wgpu::Backends::PRIMARY | egui_wgpu::wgpu::Backends::GL;
         setup.power_preference = egui_wgpu::wgpu::PowerPreference::HighPerformance;
+        let default_descriptor = std::sync::Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = default_descriptor(adapter);
+            descriptor.required_features |=
+                adapter.features() & egui_wgpu::wgpu::Features::TIMESTAMP_QUERY;
+            descriptor
+        });
     }
     options.wgpu_options = wgpu_options;
 

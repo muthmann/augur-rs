@@ -5,6 +5,7 @@ mod diagnostics;
 mod export;
 mod export_dialog;
 mod external_tools;
+mod gpu_timing;
 mod host_views;
 mod hotpixel;
 mod inspection_3d;

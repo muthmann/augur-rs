@@ -1,5 +1,5 @@
 use std::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     fs,
@@ -8,7 +8,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -99,7 +99,7 @@ pub fn decode_dataset_snapshot(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LiveHostDatasetSnapshot {
     pub id: String,
     pub generation: u64,
@@ -193,7 +193,7 @@ impl HostSnapshotCache {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LivePluginHostSnapshot {
     pub index: usize,
     pub name: String,
@@ -224,7 +224,7 @@ pub struct RoutedHostCommandRequest {
     pub request: HostCommandRequest,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LivePluginControlStatus {
     pub plugin_id: String,
     pub name: String,
@@ -250,43 +250,285 @@ pub struct LiveControlResult {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug)]
+/// Queue counters for overload diagnostics. A worker retains at most one pending
+/// frame and one unread analysis snapshot; reliable control messages are separate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveAnalysisQueueStats {
+    pub pending_frames: usize,
+    pub replaced_frames: u64,
+    pub pending_results: usize,
+    pub replaced_results: u64,
+}
+
+#[derive(Default)]
+struct WorkerInbox {
+    commands: VecDeque<LiveAnalysisCommand>,
+    pending_frame: Option<Box<LiveAnalysisJob>>,
+    replaced_frames: u64,
+    clear_epoch: u64,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct SharedWorkerInbox {
+    state: Mutex<WorkerInbox>,
+    ready: Condvar,
+}
+
+impl SharedWorkerInbox {
+    fn send(&self, command: LiveAnalysisCommand) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closed {
+            return false;
+        }
+        match command {
+            LiveAnalysisCommand::Analyze(job) => {
+                if job.epoch < state.clear_epoch {
+                    return true;
+                }
+                if let Some(pending) = state.pending_frame.as_mut() {
+                    if job.epoch < pending.epoch {
+                        // Preserve reliable host updates, but let the current
+                        // epoch's frame and newer bus entries remain newest.
+                        let mut older = job;
+                        std::mem::swap(pending, &mut older);
+                        pending.coalesce_with(*older);
+                    } else {
+                        pending.coalesce_with(*job);
+                    }
+                    state.replaced_frames += 1;
+                } else {
+                    state.pending_frame = Some(job);
+                }
+            }
+            command => {
+                if let LiveAnalysisCommand::ClearPersistent { epoch } = &command {
+                    state.clear_epoch = state.clear_epoch.max(*epoch);
+                    // Sanitize at admission: updates submitted after this barrier
+                    // must survive, while older seeds must never be resurrected.
+                    if let Some(job) = state.pending_frame.as_mut() {
+                        job.persistent_seed = None;
+                        job.persistent_updates.clear();
+                    }
+                }
+                state.commands.push_back(command);
+            }
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Option<LiveAnalysisCommand> {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |state| {
+                state.commands.is_empty() && state.pending_frame.is_none() && !state.closed
+            })
+            .unwrap_or_else(|err| err.into_inner());
+        // Control messages remain FIFO and cannot wait behind queued frames.
+        state
+            .commands
+            .pop_front()
+            .or_else(|| state.pending_frame.take().map(LiveAnalysisCommand::Analyze))
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.closed = true;
+        state.commands.clear();
+        state.pending_frame = None;
+        self.ready.notify_all();
+    }
+}
+
+struct SnapshotState<T> {
+    value: Option<T>,
+    closed: bool,
+    replaced: u64,
+}
+
+struct SnapshotMailbox<T> {
+    state: Mutex<SnapshotState<T>>,
+    ready: Condvar,
+}
+
+impl<T> Default for SnapshotMailbox<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(SnapshotState {
+                value: None,
+                closed: false,
+                replaced: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+impl<T> SnapshotMailbox<T> {
+    fn publish(&self, mut value: T, merge: impl FnOnce(T, &mut T)) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(previous) = state.value.take() {
+            merge(previous, &mut value);
+            state.replaced += 1;
+        }
+        state.value = Some(value);
+        self.ready.notify_one();
+    }
+
+    fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.value.take().ok_or(if state.closed {
+            mpsc::TryRecvError::Disconnected
+        } else {
+            mpsc::TryRecvError::Empty
+        })
+    }
+
+    fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Receives the latest completed analysis snapshot. Unread display results are
+/// replaced without blocking plugin execution or accumulating frame payloads.
+pub struct LiveAnalysisReceiver {
+    mailbox: Arc<SnapshotMailbox<LiveAnalysisResult>>,
+}
+
+impl LiveAnalysisReceiver {
+    pub fn try_recv(&self) -> Result<LiveAnalysisResult, mpsc::TryRecvError> {
+        self.mailbox.try_recv()
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<LiveAnalysisResult, mpsc::RecvTimeoutError> {
+        let state = self
+            .mailbox
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (mut state, _) = self
+            .mailbox
+            .ready
+            .wait_timeout_while(state, timeout, |state| {
+                state.value.is_none() && !state.closed
+            })
+            .unwrap_or_else(|err| err.into_inner());
+        state.value.take().ok_or(if state.closed {
+            mpsc::RecvTimeoutError::Disconnected
+        } else {
+            mpsc::RecvTimeoutError::Timeout
+        })
+    }
+}
+
+#[derive(Default)]
+struct WorkerNotifications {
+    repaint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl WorkerNotifications {
+    fn notify(&self) {
+        let repaint = self
+            .repaint
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(repaint) = repaint {
+            repaint();
+        }
+    }
+}
+
 pub struct LiveAnalysisWorker {
-    tx: mpsc::Sender<LiveAnalysisCommand>,
-    control_rx: mpsc::Receiver<LiveControlResult>,
+    inbox: Arc<SharedWorkerInbox>,
+    results: Arc<SnapshotMailbox<LiveAnalysisResult>>,
+    control_results: Arc<SnapshotMailbox<LiveControlResult>>,
+    notifications: Arc<WorkerNotifications>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl LiveAnalysisWorker {
-    pub fn spawn(
-        plugins_dir: PathBuf,
-        memory_budget_bytes: usize,
-    ) -> (Self, mpsc::Receiver<LiveAnalysisResult>) {
-        let (tx, rx) = mpsc::channel();
-        let (result_tx, result_rx) = mpsc::channel();
-        let (control_tx, control_rx) = mpsc::channel();
+    pub fn spawn(plugins_dir: PathBuf, memory_budget_bytes: usize) -> (Self, LiveAnalysisReceiver) {
+        let inbox = Arc::new(SharedWorkerInbox::default());
+        let results = Arc::new(SnapshotMailbox::default());
+        let control_results = Arc::new(SnapshotMailbox::default());
+        let notifications = Arc::new(WorkerNotifications::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let worker_inbox = Arc::clone(&inbox);
+        let worker_results = Arc::clone(&results);
+        let worker_control = Arc::clone(&control_results);
+        let worker_notifications = Arc::clone(&notifications);
         let worker_stop = Arc::clone(&stop);
         let join = thread::spawn(move || {
             run_live_analysis_worker(
                 plugins_dir,
                 memory_budget_bytes,
-                rx,
-                result_tx,
-                control_tx,
+                &worker_inbox,
+                &worker_results,
+                &worker_control,
+                &worker_notifications,
                 worker_stop,
             );
+            worker_inbox.close();
+            worker_results.close();
+            worker_control.close();
         });
+        let receiver = LiveAnalysisReceiver {
+            mailbox: Arc::clone(&results),
+        };
         (
             Self {
-                tx,
-                control_rx,
+                inbox,
+                results,
+                control_results,
+                notifications,
                 stop,
                 join: Some(join),
             },
-            result_rx,
+            receiver,
         )
+    }
+
+    /// Called when completed analysis or changed control/dataset state needs
+    /// display. Stable service ticks do not request repaint. The host may still
+    /// use a separate deadline for its own control-plane work.
+    pub fn set_repaint_callback(&self, repaint: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .notifications
+            .repaint
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(repaint);
+        // Publish state that may have arrived before the callback was installed.
+        self.notifications.notify();
+    }
+
+    pub fn queue_stats(&self) -> LiveAnalysisQueueStats {
+        let inbox = self
+            .inbox
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let results = self
+            .results
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        LiveAnalysisQueueStats {
+            pending_frames: usize::from(inbox.pending_frame.is_some()),
+            replaced_frames: inbox.replaced_frames,
+            pending_results: usize::from(results.value.is_some()),
+            replaced_results: results.replaced,
+        }
     }
 
     pub fn configure(
@@ -295,7 +537,7 @@ impl LiveAnalysisWorker {
         snapshot: LivePluginStateSnapshot,
         reason: PluginDiscontinuity,
     ) {
-        let _ = self.tx.send(LiveAnalysisCommand::Configure {
+        let _ = self.inbox.send(LiveAnalysisCommand::Configure {
             epoch,
             snapshot,
             reason,
@@ -308,7 +550,7 @@ impl LiveAnalysisWorker {
         snapshot: LivePluginStateSnapshot,
         reason: PluginDiscontinuity,
     ) {
-        let _ = self.tx.send(LiveAnalysisCommand::Reload {
+        let _ = self.inbox.send(LiveAnalysisCommand::Reload {
             epoch,
             snapshot,
             reason,
@@ -316,50 +558,48 @@ impl LiveAnalysisWorker {
     }
 
     pub fn analyze(&self, job: LiveAnalysisJob) {
-        let _ = self.tx.send(LiveAnalysisCommand::Analyze(Box::new(job)));
+        let _ = self.inbox.send(LiveAnalysisCommand::Analyze(Box::new(job)));
     }
 
     pub fn discontinuity(&self, epoch: u64, reason: PluginDiscontinuity) {
         let _ = self
-            .tx
+            .inbox
             .send(LiveAnalysisCommand::Discontinuity { epoch, reason });
     }
 
     /// Drops every persistent context value held by the worker. Paired with
     /// an epoch bump so results computed against the old bus are discarded.
     pub fn clear_persistent(&self, epoch: u64) {
-        let _ = self.tx.send(LiveAnalysisCommand::ClearPersistent { epoch });
+        let _ = self
+            .inbox
+            .send(LiveAnalysisCommand::ClearPersistent { epoch });
     }
 
     pub fn set_memory_budget(&self, memory_budget_bytes: usize) {
         let _ = self
-            .tx
+            .inbox
             .send(LiveAnalysisCommand::SetMemoryBudget(memory_budget_bytes));
     }
 
     pub fn set_control_execution(&self, execution: ExecutionContext) {
         let (ack_tx, ack_rx) = mpsc::sync_channel(0);
-        if self
-            .tx
-            .send(LiveAnalysisCommand::SetControlExecution {
-                execution,
-                ack: ack_tx,
-            })
-            .is_ok()
-        {
+        if self.inbox.send(LiveAnalysisCommand::SetControlExecution {
+            execution,
+            ack: ack_tx,
+        }) {
             let _ = ack_rx.recv();
         }
     }
 
     pub fn submit_host_reply(&self, plugin_id: String, reply: HostCommandReply) {
-        let _ = self.tx.send(LiveAnalysisCommand::HostReply {
+        let _ = self.inbox.send(LiveAnalysisCommand::HostReply {
             plugin_id,
             reply: Box::new(reply),
         });
     }
 
     pub fn try_recv_control(&self) -> Result<LiveControlResult, mpsc::TryRecvError> {
-        self.control_rx.try_recv()
+        self.control_results.try_recv()
     }
 }
 
@@ -373,7 +613,7 @@ impl Drop for LiveAnalysisWorker {
         // `while !stop.load(..)` check dead and leave shutdown depending
         // entirely on the `Stop` message being reached.
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(LiveAnalysisCommand::Stop);
+        let _ = self.inbox.send(LiveAnalysisCommand::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -566,6 +806,37 @@ impl PluginEventHistory {
         self.upstream = Some(source);
         self.upstream_cursor = Some(cursor);
         self.owns_upstream_cursor = owns_cursor;
+    }
+
+    fn attach_upstream_with_backlog(
+        &mut self,
+        source: LiveEventSource,
+        first_event_idx: u64,
+    ) -> Result<(), String> {
+        self.detach_upstream();
+        self.clear();
+        let (cursor, batches) = match source.register_cursor_with_backlog(
+            "plugin-runtime",
+            CursorPolicy::Lossless {
+                backpressure: BackpressureBehavior::FailLoud,
+            },
+            first_event_idx,
+        ) {
+            Ok(registered) => registered,
+            Err(err) => {
+                self.attach_upstream(source, None);
+                return Err(format!(
+                    "plugin retained history fell behind upstream events at startup: {err}"
+                ));
+            }
+        };
+        self.upstream = Some(source);
+        self.upstream_cursor = Some(cursor);
+        self.owns_upstream_cursor = true;
+        for batch in batches {
+            self.push_upstream_batch(batch);
+        }
+        Ok(())
     }
 
     pub fn detach_upstream(&mut self) {
@@ -1192,7 +1463,7 @@ impl DynPlugin {
         };
         let store_bridge = EventStoreBridge {
             store: event_store,
-            materialized_frames: &history_cache.frames,
+            cache: history_cache,
         };
         let mut callbacks = FfiOutputCallbacks {
             ctx: (&mut output_bridge as *mut OutputBridge).cast(),
@@ -1931,88 +2202,69 @@ fn tick_control_plane(
 fn run_live_analysis_worker(
     plugins_dir: PathBuf,
     memory_budget_bytes: usize,
-    rx: mpsc::Receiver<LiveAnalysisCommand>,
-    result_tx: mpsc::Sender<LiveAnalysisResult>,
-    control_tx: mpsc::Sender<LiveControlResult>,
+    inbox: &SharedWorkerInbox,
+    results: &SnapshotMailbox<LiveAnalysisResult>,
+    control_results: &SnapshotMailbox<LiveControlResult>,
+    notifications: &WorkerNotifications,
     stop: Arc<AtomicBool>,
 ) {
-    let mut state = WorkerState::new(plugins_dir, memory_budget_bytes);
+    let state = WorkerState::new(plugins_dir, memory_budget_bytes);
+    run_live_analysis_loop(state, inbox, results, control_results, notifications, &stop);
+}
+
+fn run_live_analysis_loop(
+    mut state: WorkerState,
+    inbox: &SharedWorkerInbox,
+    results: &SnapshotMailbox<LiveAnalysisResult>,
+    control_results: &SnapshotMailbox<LiveControlResult>,
+    notifications: &WorkerNotifications,
+    stop: &AtomicBool,
+) {
     let mut last_control_tick = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let command = match rx.recv_timeout(CONTROL_TICK_INTERVAL) {
-            Ok(command) => Some(command),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
+        // A busy command stream must not defer the real service deadline.
+        let wait = CONTROL_TICK_INTERVAL.saturating_sub(last_control_tick.elapsed());
+        let command = inbox.recv_timeout(wait);
         let Some(command) = command else {
-            if !state.publish_control(&control_tx) {
-                break;
-            }
+            state.publish_control(control_results, notifications);
             last_control_tick = Instant::now();
             continue;
         };
-        let mut job = match state.handle_command(command, &control_tx, &mut last_control_tick) {
-            WorkerStep::Handled { .. } => None,
+        match state.handle_command(
+            command,
+            control_results,
+            notifications,
+            &mut last_control_tick,
+        ) {
+            WorkerStep::Handled => {}
             WorkerStep::Stop => break,
-            WorkerStep::Analyze(job) => Some(job),
-        };
-        if let Some(job) = job.as_mut() {
-            // Drain the queue so a burst of frames collapses into one analysis
-            // pass, and so control commands queued behind them are not delayed
-            // by a full frame period.
-            let mut stopped = false;
-            while let Ok(next) = rx.try_recv() {
-                match state.handle_command(next, &control_tx, &mut last_control_tick) {
-                    WorkerStep::Handled {
-                        persistent_cleared: true,
-                    } => {
-                        // The pending job's merged seed/updates predate the
-                        // clear and must not resurrect old values.
-                        job.persistent_seed = None;
-                        job.persistent_updates.clear();
+            WorkerStep::Analyze(mut job) => {
+                if job.epoch >= state.active_epoch {
+                    state.active_epoch = state.active_epoch.max(job.epoch);
+                    job.apply_persistent_changes(&mut state.persistent_data);
+                    let mut result = process_live_analysis_job(
+                        &mut state.manager,
+                        &mut state.event_store,
+                        &mut state.persistent_data,
+                        &mut state.host_snapshot_cache,
+                        &mut state.host_snapshot_sequence,
+                        &job,
+                    );
+                    if let Some(warning) = state.load_warning.take() {
+                        result.output.warnings.push(AnalysisWarning {
+                            source: "plugin-runtime".into(),
+                            severity: CoreSeverity::Warning,
+                            message: warning,
+                        });
                     }
-                    WorkerStep::Handled { .. } => {}
-                    WorkerStep::Stop => {
-                        stopped = true;
-                        break;
-                    }
-                    WorkerStep::Analyze(next_job) => job.coalesce_with(*next_job),
-                }
-            }
-            if stopped {
-                break;
-            }
-            if job.epoch >= state.active_epoch {
-                state.active_epoch = state.active_epoch.max(job.epoch);
-                job.apply_persistent_changes(&mut state.persistent_data);
-                let mut result = process_live_analysis_job(
-                    &mut state.manager,
-                    &mut state.event_store,
-                    &mut state.persistent_data,
-                    &mut state.host_snapshot_cache,
-                    &mut state.host_snapshot_sequence,
-                    job,
-                );
-                if let Some(warning) = state.load_warning.take() {
-                    result.output.warnings.push(AnalysisWarning {
-                        source: "plugin-runtime".into(),
-                        severity: CoreSeverity::Warning,
-                        message: warning,
-                    });
-                }
-                if result_tx.send(result).is_err() {
-                    break;
+                    results.publish(result, |_, _| {});
+                    notifications.notify();
                 }
             }
         }
-        // A continuously populated analysis queue must not starve hardware
-        // datasets or service/control progress. Publish after a command once
-        // the same deadline used by the idle recv timeout has elapsed.
         if last_control_tick.elapsed() >= CONTROL_TICK_INTERVAL {
-            if !state.publish_control(&control_tx) {
-                break;
-            }
+            state.publish_control(control_results, notifications);
             last_control_tick = Instant::now();
         }
     }
@@ -2038,17 +2290,60 @@ struct WorkerState {
     active_epoch: u64,
     control: ControlPlaneState,
     load_warning: Option<String>,
+    last_control_display: Option<ControlDisplayState>,
 }
 
-/// What the worker loop must do once a command has been handled.
 enum WorkerStep {
-    /// Fully handled. `persistent_cleared` tells a job waiting behind this
-    /// command to drop its now-stale persistent seed and updates.
-    Handled {
-        persistent_cleared: bool,
-    },
+    Handled,
     Stop,
     Analyze(Box<LiveAnalysisJob>),
+}
+
+#[derive(PartialEq)]
+struct ControlDisplayState {
+    epoch: u64,
+    execution: ExecutionContext,
+    plugins: Vec<LivePluginControlStatus>,
+    host_snapshots: Vec<HostDisplayState>,
+}
+
+#[derive(PartialEq)]
+struct HostDisplayState {
+    index: usize,
+    name: String,
+    registry: Option<HostViewRegistry>,
+    datasets: Vec<DatasetDisplayState>,
+    warning: Option<String>,
+}
+
+#[derive(PartialEq)]
+struct DatasetDisplayState {
+    id: String,
+    generation: u64,
+    status: Option<Result<(), String>>,
+}
+
+impl From<&LivePluginHostSnapshot> for HostDisplayState {
+    fn from(snapshot: &LivePluginHostSnapshot) -> Self {
+        Self {
+            index: snapshot.index,
+            name: snapshot.name.clone(),
+            registry: snapshot.registry.clone(),
+            datasets: snapshot
+                .datasets
+                .iter()
+                .map(|dataset| DatasetDisplayState {
+                    id: dataset.id.clone(),
+                    generation: dataset.generation,
+                    status: dataset
+                        .payload
+                        .as_ref()
+                        .map(|payload| payload.as_ref().map(|_| ()).map_err(Clone::clone)),
+                })
+                .collect(),
+            warning: snapshot.warning.clone(),
+        }
+    }
 }
 
 impl WorkerState {
@@ -2067,10 +2362,15 @@ impl WorkerState {
             active_epoch: 0,
             control: ControlPlaneState::default(),
             load_warning,
+            last_control_display: None,
         }
     }
 
-    fn publish_control(&mut self, tx: &mpsc::Sender<LiveControlResult>) -> bool {
+    fn publish_control(
+        &mut self,
+        results: &SnapshotMailbox<LiveControlResult>,
+        notifications: &WorkerNotifications,
+    ) {
         let mut result = tick_control_plane(
             &mut self.manager,
             &mut self.control,
@@ -2078,21 +2378,36 @@ impl WorkerState {
             &mut self.host_snapshot_sequence,
         );
         result.epoch = self.active_epoch;
-        tx.send(result).is_ok()
+        let display = ControlDisplayState {
+            epoch: result.epoch,
+            execution: result.execution.clone(),
+            plugins: result.plugins.clone(),
+            host_snapshots: result
+                .host_snapshots
+                .iter()
+                .map(HostDisplayState::from)
+                .collect(),
+        };
+        let changed = self.last_control_display.as_ref() != Some(&display);
+        self.last_control_display = Some(display);
+        let reliable = !result.host_requests.is_empty() || !result.warnings.is_empty();
+        // Host requests are emitted only once by the dedupe table. Carry them
+        // forward when replacing the display portion until the GUI consumes it.
+        results.publish(result, merge_control_results);
+        if changed || reliable {
+            notifications.notify();
+        }
     }
 
-    /// Handles one command. Shared by the idle `recv_timeout` path and the
-    /// drain that runs ahead of a pending analysis job — the two used to carry
-    /// byte-identical copies of every arm.
+    /// Handles one reliable control command or the latest pending frame.
     fn handle_command(
         &mut self,
         command: LiveAnalysisCommand,
-        control_tx: &mpsc::Sender<LiveControlResult>,
+        control_results: &SnapshotMailbox<LiveControlResult>,
+        notifications: &WorkerNotifications,
         last_control_tick: &mut Instant,
     ) -> WorkerStep {
-        let handled = WorkerStep::Handled {
-            persistent_cleared: false,
-        };
+        let handled = WorkerStep::Handled;
         match command {
             LiveAnalysisCommand::Stop => WorkerStep::Stop,
             LiveAnalysisCommand::Analyze(job) => WorkerStep::Analyze(job),
@@ -2102,9 +2417,7 @@ impl WorkerState {
             }
             LiveAnalysisCommand::SetControlExecution { execution, ack } => {
                 self.control.execution = execution;
-                if !self.publish_control(control_tx) {
-                    return WorkerStep::Stop;
-                }
+                self.publish_control(control_results, notifications);
                 *last_control_tick = Instant::now();
                 let _ = ack.send(());
                 handled
@@ -2158,12 +2471,17 @@ impl WorkerState {
             LiveAnalysisCommand::ClearPersistent { epoch } => {
                 self.active_epoch = self.active_epoch.max(epoch);
                 self.persistent_data.clear();
-                WorkerStep::Handled {
-                    persistent_cleared: true,
-                }
+                handled
             }
         }
     }
+}
+
+fn merge_control_results(mut previous: LiveControlResult, latest: &mut LiveControlResult) {
+    previous.host_requests.append(&mut latest.host_requests);
+    latest.host_requests = previous.host_requests;
+    previous.warnings.append(&mut latest.warnings);
+    latest.warnings = previous.warnings;
 }
 
 fn process_live_analysis_job(
@@ -2196,7 +2514,23 @@ fn process_live_analysis_job(
 
     if retained_history_needed {
         if let Some(source) = job.frame.event_source.clone() {
-            event_store.attach_upstream(source, None);
+            let new_source = event_store
+                .upstream
+                .as_ref()
+                .is_none_or(|previous| !previous.ptr_eq(&source));
+            if let (true, Some(range)) = (new_source, job.frame.event_range.as_ref()) {
+                if let Err(err) = event_store.attach_upstream_with_backlog(source, range.start) {
+                    output.warnings.push(AnalysisWarning {
+                        source: "plugin-runtime".into(),
+                        severity: CoreSeverity::Warning,
+                        message: err,
+                    });
+                    notify_plugins_of_discontinuity(manager, PluginDiscontinuity::HistoryEvicted);
+                    host_snapshot_cache.clear();
+                }
+            } else {
+                event_store.attach_upstream(source, None);
+            }
         }
         if let Err(err) = event_store.sync_from_upstream() {
             output.warnings.push(AnalysisWarning {
@@ -2379,6 +2713,24 @@ struct ContextBridge<'a> {
 #[derive(Default)]
 pub struct EventHistoryMaterializationCache {
     frames: UnsafeCell<HashMap<usize, Box<[FfiCdEvent]>>>,
+    borrowed_bytes: Cell<u64>,
+    copied_bytes: Cell<u64>,
+}
+
+impl EventHistoryMaterializationCache {
+    /// Call-scoped retained-history traffic, useful for copy-volume profiling.
+    pub fn read_stats(&self) -> EventHistoryReadStats {
+        EventHistoryReadStats {
+            borrowed_bytes: self.borrowed_bytes.get(),
+            copied_bytes: self.copied_bytes.get(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventHistoryReadStats {
+    pub borrowed_bytes: u64,
+    pub copied_bytes: u64,
 }
 
 /// Retained-history inputs shared by every plugin call of one analysis pass.
@@ -2392,7 +2744,7 @@ pub struct AnalysisPassContext<'a> {
 
 struct EventStoreBridge<'a> {
     store: &'a PluginEventHistory,
-    materialized_frames: &'a UnsafeCell<HashMap<usize, Box<[FfiCdEvent]>>>,
+    cache: &'a EventHistoryMaterializationCache,
 }
 
 unsafe extern "C" fn add_highlight_pixels(
@@ -2631,13 +2983,39 @@ unsafe extern "C" fn frame_at_callback(
     let bridge = ctx.cast::<EventStoreBridge>().as_ref();
     let frame = bridge.and_then(|bridge| {
         let (window_start_us, window_end_us) = bridge.store.frame_window(index)?;
-        // SAFETY: `frame_at_callback` is only called synchronously during
-        // `process_frame`, and the host guarantees non-reentrancy.
-        let materialized = unsafe { &mut *bridge.materialized_frames.get() };
-        if let std::collections::hash_map::Entry::Vacant(entry) = materialized.entry(index) {
-            entry.insert(bridge.store.materialize_frame(index)?);
-        }
-        let events = materialized.get(&index)?;
+        let retained = bridge.store.frames.get(index)?;
+        let events = match &retained.data {
+            // The store is immutably borrowed throughout the plugin call. Its
+            // boxes remain stable until the call returns, even across callbacks.
+            PluginEventFrameData::Inline(events) => {
+                bridge.cache.borrowed_bytes.set(
+                    bridge
+                        .cache
+                        .borrowed_bytes
+                        .get()
+                        .saturating_add(retained.byte_len as u64),
+                );
+                events.as_ref()
+            }
+            PluginEventFrameData::Upstream { .. } => {
+                // SAFETY: callbacks run synchronously, non-reentrantly on the
+                // worker thread. Boxes remain stable if the map reallocates.
+                let materialized = unsafe { &mut *bridge.cache.frames.get() };
+                if let std::collections::hash_map::Entry::Vacant(entry) = materialized.entry(index)
+                {
+                    let events = bridge.store.materialize_frame(index)?;
+                    bridge.cache.copied_bytes.set(
+                        bridge
+                            .cache
+                            .copied_bytes
+                            .get()
+                            .saturating_add(retained.byte_len as u64),
+                    );
+                    entry.insert(events);
+                }
+                materialized.get(&index)?.as_ref()
+            }
+        };
         Some(FfiEventFrame::from_slice(
             events,
             window_start_us,
@@ -2969,6 +3347,7 @@ mod tests {
             .expect("test events fit in default live event source");
 
         PreviewFrame {
+            produced_at: Instant::now(),
             width: 4,
             height: 4,
             pixels: vec![0; 16],
@@ -2989,6 +3368,7 @@ mod tests {
 
     fn empty_preview_frame() -> PreviewFrame {
         PreviewFrame {
+            produced_at: Instant::now(),
             width: 4,
             height: 4,
             pixels: vec![0; 16],
@@ -3026,7 +3406,7 @@ mod tests {
         let cache = EventHistoryMaterializationCache::default();
         let bridge = EventStoreBridge {
             store: &store,
-            materialized_frames: &cache.frames,
+            cache: &cache,
         };
         let mut out = FfiEventFrame::empty();
 
@@ -3040,7 +3420,7 @@ mod tests {
         assert_eq!(
             unsafe { (*cache.frames.get()).len() },
             1,
-            "repeated frame_at calls for one index reuse the materialized cache"
+            "upstream history materializes once per analysis pass"
         );
         assert_eq!(
             unsafe { oldest_timestamp_callback((&bridge as *const EventStoreBridge).cast()) },
@@ -3060,7 +3440,7 @@ mod tests {
         let cache = EventHistoryMaterializationCache::default();
         let bridge = EventStoreBridge {
             store: &store,
-            materialized_frames: &cache.frames,
+            cache: &cache,
         };
         let mut out_start = usize::MAX;
         let mut out_end = usize::MAX;
@@ -3964,7 +4344,7 @@ host_commands = ["start_recording", "stop_recording"]
         0
     }
 
-    fn test_vtable() -> PluginVTable {
+    pub(super) fn test_vtable() -> PluginVTable {
         PluginVTable {
             vtable_size: std::mem::size_of::<PluginVTable>(),
             abi_version: PLUGIN_ABI_VERSION,
@@ -4019,5 +4399,624 @@ host_commands = ["start_recording", "stop_recording"]
             Err(err) => err,
         };
         assert!(err.contains("invalid function pointers"));
+    }
+
+    fn analysis_job(epoch: u64, timestamp_us: u64) -> LiveAnalysisJob {
+        let mut frame = empty_preview_frame();
+        frame.window_start_us = timestamp_us;
+        frame.window_end_us = timestamp_us + 1;
+        LiveAnalysisJob {
+            epoch,
+            frame,
+            execution: ExecutionContext::fail_closed(),
+            global_settings_json: None,
+            sensor_monitoring_json: None,
+            persistent_seed: None,
+            persistent_updates: HashMap::new(),
+            action_request_watermark: timestamp_us,
+        }
+    }
+
+    #[test]
+    fn admission_bounds_pending_frames_and_preserves_clear_barriers() {
+        let inbox = SharedWorkerInbox::default();
+        for index in 0..1_000 {
+            let mut job = analysis_job(1, index);
+            job.persistent_updates
+                .insert(format!("key{index}"), Some(index.to_le_bytes().to_vec()));
+            assert!(inbox.send(LiveAnalysisCommand::Analyze(Box::new(job))));
+        }
+        {
+            let state = inbox.state.lock().unwrap();
+            assert_eq!(state.replaced_frames, 999);
+            assert!(state.commands.is_empty());
+            assert_eq!(
+                state.pending_frame.as_ref().unwrap().frame.window_start_us,
+                999
+            );
+            assert_eq!(
+                state
+                    .pending_frame
+                    .as_ref()
+                    .unwrap()
+                    .persistent_updates
+                    .len(),
+                1_000
+            );
+        }
+        inbox.send(LiveAnalysisCommand::ClearPersistent { epoch: 2 });
+        let mut fresh = analysis_job(2, 1_000);
+        fresh
+            .persistent_updates
+            .insert("after_clear".into(), Some(b"new".to_vec()));
+        inbox.send(LiveAnalysisCommand::Analyze(Box::new(fresh)));
+        // A delayed stale producer cannot replace the newest epoch/frame.
+        inbox.send(LiveAnalysisCommand::Analyze(Box::new(analysis_job(
+            1, 9_999,
+        ))));
+        assert!(matches!(
+            inbox.recv_timeout(Duration::ZERO),
+            Some(LiveAnalysisCommand::ClearPersistent { epoch: 2 })
+        ));
+        let Some(LiveAnalysisCommand::Analyze(mut job)) = inbox.recv_timeout(Duration::ZERO) else {
+            panic!("newest frame is pending")
+        };
+        let mut persistent = HashMap::new();
+        job.apply_persistent_changes(&mut persistent);
+        assert_eq!(job.epoch, 2);
+        assert_eq!(job.frame.window_start_us, 1_000);
+        assert_eq!(
+            persistent,
+            HashMap::from([("after_clear".to_owned(), b"new".to_vec())])
+        );
+        inbox.close();
+        assert!(
+            !inbox.send(LiveAnalysisCommand::Analyze(Box::new(analysis_job(
+                2, 2_000
+            ))))
+        );
+    }
+
+    #[test]
+    fn replacing_control_display_preserves_host_requests_across_epochs() {
+        let mailbox = SnapshotMailbox::default();
+        for epoch in 1..=100 {
+            mailbox.publish(
+                LiveControlResult {
+                    epoch,
+                    execution: ExecutionContext::fail_closed(),
+                    plugins: Vec::new(),
+                    host_snapshot_sequence: epoch,
+                    host_snapshots: Vec::new(),
+                    host_requests: vec![RoutedHostCommandRequest {
+                        source_plugin_id: "fixture".into(),
+                        request: HostCommandRequest {
+                            request_id: epoch,
+                            command: HostCommand::StopRecording,
+                        },
+                    }],
+                    warnings: vec![format!("warning{epoch}")],
+                },
+                merge_control_results,
+            );
+        }
+        let result = mailbox.try_recv().unwrap();
+        assert_eq!(result.epoch, 100);
+        assert_eq!(
+            result
+                .host_requests
+                .iter()
+                .map(|request| request.request.request_id)
+                .collect::<Vec<_>>(),
+            (1..=100).collect::<Vec<_>>()
+        );
+        assert_eq!(result.warnings.len(), 100);
+        assert!(matches!(mailbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(mailbox.state.lock().unwrap().replaced, 99);
+    }
+
+    #[test]
+    fn inline_history_ffi_borrows_stable_segments_across_plugins_and_passes() {
+        let mut store = PluginEventHistory::default();
+        store.push_upstream_batch(LiveEventFrameBatch {
+            events: vec![event(10, 1), event(20, 2)],
+            event_range: 0..2,
+            window_start_us: 10,
+            window_end_us: 20,
+        });
+        let PluginEventFrameData::Inline(events) = &store.frames[0].data else {
+            panic!("inline batch")
+        };
+        let expected = events.as_ptr();
+        for _pass in 0..3 {
+            let cache = EventHistoryMaterializationCache::default();
+            let bridge = EventStoreBridge {
+                store: &store,
+                cache: &cache,
+            };
+            let mut out = FfiEventFrame::empty();
+            for _plugin in 0..4 {
+                // SAFETY: the bridge and immutable store outlive all descriptors.
+                assert!(unsafe {
+                    frame_at_callback((&bridge as *const EventStoreBridge).cast(), 0, &mut out)
+                });
+                let actual = unsafe { out.as_slice() };
+                assert_eq!(actual.as_ptr(), expected);
+                assert_eq!(actual, &[event(10, 1), event(20, 2)]);
+            }
+            assert_eq!(
+                cache.read_stats(),
+                EventHistoryReadStats {
+                    borrowed_bytes: (8 * std::mem::size_of::<FfiCdEvent>()) as u64,
+                    copied_bytes: 0
+                }
+            );
+            assert!(unsafe { &*cache.frames.get() }.is_empty());
+        }
+        // Eviction and reset occur only after every call-scoped descriptor expires.
+        store.set_memory_budget(1);
+        store.push_upstream_batch(LiveEventFrameBatch {
+            events: vec![event(30, 3)],
+            event_range: 2..3,
+            window_start_us: 30,
+            window_end_us: 30,
+        });
+        assert_eq!(store.frame_count(), 1);
+        assert_eq!(store.oldest_timestamp_us(), Some(30));
+        store.clear();
+        assert_eq!(store.frame_count(), 0);
+    }
+
+    #[test]
+    fn stable_control_service_ticks_do_not_request_repaint() {
+        let plugins_dir = unique_temp_dir("worker-notifications");
+        let mut state = WorkerState::new(plugins_dir.clone(), 1024);
+        let mailbox = SnapshotMailbox::default();
+        let notifications = WorkerNotifications::default();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_count = Arc::clone(&count);
+        *notifications.repaint.lock().unwrap() = Some(Arc::new(move || {
+            callback_count.fetch_add(1, Ordering::Relaxed);
+        }));
+        for _ in 0..20 {
+            state.publish_control(&mailbox, &notifications);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        state.active_epoch = 1;
+        state.publish_control(&mailbox, &notifications);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        let _ = fs::remove_dir_all(plugins_dir);
+    }
+
+    #[test]
+    fn analysis_results_are_replaced_without_blocking_a_paused_consumer() {
+        let plugins_dir = unique_temp_dir("worker-results-bound");
+        let (worker, receiver) = LiveAnalysisWorker::spawn(plugins_dir.clone(), 1024);
+        for index in 0..20 {
+            worker.analyze(analysis_job(1, index));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while worker.queue_stats().pending_frames != 0 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(result) = receiver.try_recv() {
+                if result.action_request_watermark == 19 {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(worker.queue_stats().replaced_results > 0);
+        drop(worker);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        let _ = fs::remove_dir_all(plugins_dir);
+    }
+
+    #[test]
+    #[ignore = "release measurement; run with --release --ignored --nocapture"]
+    fn performance_history_borrow_comparison() {
+        use std::hint::black_box;
+        let mut store = PluginEventHistory::default();
+        for frame in 0..50_u64 {
+            store.push_upstream_batch(LiveEventFrameBatch {
+                events: (0..10_000)
+                    .map(|index| event(frame * 10_000 + index, index as u16))
+                    .collect(),
+                event_range: frame * 10_000..(frame + 1) * 10_000,
+                window_start_us: frame * 10_000,
+                window_end_us: (frame + 1) * 10_000 - 1,
+            });
+        }
+        let passes = 30;
+        let copied = (store.memory_usage_bytes() * passes) as u64;
+        let before = Instant::now();
+        for _ in 0..passes {
+            for index in 0..store.frame_count() {
+                black_box(store.materialize_frame(index).unwrap());
+            }
+        }
+        let clone_time = before.elapsed();
+        let before = Instant::now();
+        let mut total = EventHistoryReadStats::default();
+        for _ in 0..passes {
+            let cache = EventHistoryMaterializationCache::default();
+            let bridge = EventStoreBridge {
+                store: &store,
+                cache: &cache,
+            };
+            for index in 0..store.frame_count() {
+                let mut out = FfiEventFrame::empty();
+                unsafe {
+                    assert!(frame_at_callback(
+                        (&bridge as *const EventStoreBridge).cast(),
+                        index,
+                        &mut out
+                    ));
+                }
+                black_box(unsafe { out.as_slice() });
+            }
+            total.borrowed_bytes += cache.read_stats().borrowed_bytes;
+            total.copied_bytes += cache.read_stats().copied_bytes;
+        }
+        let borrow_time = before.elapsed();
+        assert_eq!(total.copied_bytes, 0);
+        assert_eq!(total.borrowed_bytes, copied);
+        eprintln!("history clone={clone_time:?} borrow={borrow_time:?} baseline_copied_bytes={copied} optimized_copied_bytes={} passes={passes} events=500000", total.copied_bytes);
+    }
+
+    struct SlowPluginFixture {
+        entered: mpsc::Sender<()>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        seen: Arc<Mutex<Vec<(u64, usize)>>>,
+        first_call: bool,
+    }
+
+    unsafe extern "C" fn slow_fixture_process(
+        instance: *mut c_void,
+        frame: *const FfiPreviewFrame,
+        _: *mut FfiOutputCallbacks,
+        _: *mut FfiPluginContext,
+        history: *const FfiEventStoreHandle,
+    ) {
+        // SAFETY: the test owns this instance until the worker drops the plugin.
+        let fixture = unsafe { &mut *instance.cast::<SlowPluginFixture>() };
+        let frame = unsafe { &*frame };
+        let history = unsafe { &*history };
+        let count = unsafe { (history.frame_count)(history.ctx) };
+        fixture
+            .seen
+            .lock()
+            .unwrap()
+            .push((frame.window_start_us, count));
+        if !fixture.first_call {
+            fixture.first_call = true;
+            let _ = fixture.entered.send(());
+            let (gate, ready) = &*fixture.gate;
+            let guard = gate.lock().unwrap();
+            drop(ready.wait_while(guard, |released| !*released).unwrap());
+        }
+    }
+
+    unsafe extern "C" fn slow_fixture_destroy(instance: *mut c_void) {
+        // SAFETY: the fixture was allocated with Box::into_raw exactly once.
+        drop(unsafe { Box::from_raw(instance.cast::<SlowPluginFixture>()) });
+    }
+
+    unsafe extern "C" fn fixture_enabled(_: *const c_void) -> bool {
+        true
+    }
+
+    pub(super) fn test_fixture_plugin(
+        name: &str,
+        instance: *mut c_void,
+        vtable: PluginVTable,
+        input_kind: PluginInput,
+        capabilities: PluginCapabilities,
+    ) -> ManagedPlugin {
+        #[cfg(unix)]
+        let library = libloading::os::unix::Library::this().into();
+        #[cfg(windows)]
+        let library = libloading::os::windows::Library::this().unwrap().into();
+        let manifest = PluginManifest {
+            id: None,
+            name: name.into(),
+            version: "1.0.0".into(),
+            min_augur_version: None,
+            description: None,
+            domain: None,
+            library: None,
+            host_commands: Vec::new(),
+        };
+        ManagedPlugin {
+            spec: PluginSpec {
+                entry_dir: PathBuf::new(),
+                manifest: Some(manifest.clone()),
+                display_name: manifest.name.clone(),
+            },
+            load_error: None,
+            plugin: Some(DynPlugin {
+                _lib: library,
+                vtable,
+                instance,
+                manifest,
+                cached_name: name.into(),
+                cached_description: String::new(),
+                cached_schema: SettingsSchema::default(),
+                cached_dependencies: Vec::new(),
+                input_kind,
+                state_kind: PluginStateKind::Stateless,
+                capabilities,
+                cached_setting_values: HashMap::new(),
+                cached_status_entries: None,
+                schema_fetched_at: None,
+                ui_dirty: false,
+            }),
+        }
+    }
+
+    fn slow_fixture_plugin(fixture: SlowPluginFixture) -> ManagedPlugin {
+        let mut vtable = test_vtable();
+        vtable.process_frame = slow_fixture_process;
+        vtable.enabled = fixture_enabled;
+        vtable.destroy = slow_fixture_destroy;
+        test_fixture_plugin(
+            "slow-fixture",
+            Box::into_raw(Box::new(fixture)).cast(),
+            vtable,
+            PluginInput::FrameOnly,
+            PluginCapabilities {
+                retained_event_history: true,
+            },
+        )
+    }
+
+    #[test]
+    fn slow_plugin_bounds_backlog_keeps_history_and_acknowledges_control() {
+        let plugins_dir = unique_temp_dir("slow-plugin");
+        let inbox = Arc::new(SharedWorkerInbox::default());
+        let results = Arc::new(SnapshotMailbox::default());
+        let control = Arc::new(SnapshotMailbox::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fixture = SlowPluginFixture {
+            entered: entered_tx,
+            gate: Arc::clone(&gate),
+            seen: Arc::clone(&seen),
+            first_call: false,
+        };
+        let worker_inbox = Arc::clone(&inbox);
+        let worker_results = Arc::clone(&results);
+        let worker_control = Arc::clone(&control);
+        let join = thread::spawn(move || {
+            let mut state = WorkerState::new(plugins_dir, 1024 * 1024);
+            state.manager.records.push(slow_fixture_plugin(fixture));
+            run_live_analysis_loop(
+                state,
+                &worker_inbox,
+                &worker_results,
+                &worker_control,
+                &WorkerNotifications::default(),
+                &AtomicBool::new(false),
+            );
+        });
+        let mut first = analysis_job(1, 0);
+        first.frame = retained_frame(&[event(0, 1)], 0, 0);
+        let source = first.frame.event_source.clone().unwrap();
+        for timestamp in 1..=10 {
+            source
+                .append_cd_frame(
+                    &[CdEvent {
+                        x: 1,
+                        y: 0,
+                        timestamp,
+                        polarity: true,
+                    }],
+                    timestamp,
+                    timestamp,
+                )
+                .unwrap();
+        }
+        inbox.send(LiveAnalysisCommand::Analyze(Box::new(first)));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        for timestamp in 11..=110 {
+            let range = source
+                .append_cd_frame(
+                    &[CdEvent {
+                        x: 1,
+                        y: 0,
+                        timestamp,
+                        polarity: true,
+                    }],
+                    timestamp,
+                    timestamp,
+                )
+                .unwrap();
+            let mut job = analysis_job(1, timestamp);
+            job.frame.event_source = Some(source.clone());
+            job.frame.event_range = Some(range);
+            job.persistent_updates
+                .insert(format!("update{timestamp}"), Some(vec![1]));
+            inbox.send(LiveAnalysisCommand::Analyze(Box::new(job)));
+        }
+        {
+            let pending = inbox.state.lock().unwrap();
+            assert!(pending.pending_frame.is_some());
+            assert_eq!(pending.replaced_frames, 99);
+            assert_eq!(
+                pending
+                    .pending_frame
+                    .as_ref()
+                    .unwrap()
+                    .persistent_updates
+                    .len(),
+                100
+            );
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
+        inbox.send(LiveAnalysisCommand::SetControlExecution {
+            execution: ExecutionContext::fail_closed(),
+            ack: ack_tx,
+        });
+        let started = Instant::now();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_one();
+        ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let receiver = LiveAnalysisReceiver {
+            mailbox: Arc::clone(&results),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let latest = loop {
+            let result = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if result.action_request_watermark == 110 {
+                break result;
+            }
+        };
+        assert_eq!(latest.persistent_data.len(), 100);
+        assert_eq!(&*seen.lock().unwrap(), &[(0, 11), (110, 111)]);
+        inbox.send(LiveAnalysisCommand::Stop);
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn epoch_controls_preserve_updates_until_an_explicit_clear_or_seed() {
+        for command in [
+            LiveAnalysisCommand::Configure {
+                epoch: 2,
+                snapshot: LivePluginStateSnapshot::default(),
+                reason: PluginDiscontinuity::SettingsChanged,
+            },
+            LiveAnalysisCommand::Reload {
+                epoch: 2,
+                snapshot: LivePluginStateSnapshot::default(),
+                reason: PluginDiscontinuity::SettingsChanged,
+            },
+            LiveAnalysisCommand::Discontinuity {
+                epoch: 2,
+                reason: PluginDiscontinuity::SettingsChanged,
+            },
+        ] {
+            let inbox = SharedWorkerInbox::default();
+            let mut old = analysis_job(1, 1);
+            old.persistent_updates
+                .insert("before".into(), Some(vec![1]));
+            inbox.send(LiveAnalysisCommand::Analyze(Box::new(old)));
+            inbox.send(command);
+            inbox.send(LiveAnalysisCommand::Analyze(Box::new(analysis_job(2, 2))));
+            assert!(!matches!(
+                inbox.recv_timeout(Duration::ZERO),
+                Some(LiveAnalysisCommand::Analyze(_))
+            ));
+            let Some(LiveAnalysisCommand::Analyze(job)) = inbox.recv_timeout(Duration::ZERO) else {
+                panic!("latest job")
+            };
+            assert_eq!(job.epoch, 2);
+            assert!(job.persistent_updates.contains_key("before"));
+        }
+    }
+
+    #[test]
+    #[ignore = "60 second idle/process-CPU measurement; run alone with --release --ignored --nocapture"]
+    fn performance_idle_worker_notifications() {
+        let plugins_dir = unique_temp_dir("idle-worker");
+        let (worker, receiver) = LiveAnalysisWorker::spawn(plugins_dir.clone(), 1024);
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&notifications);
+        worker.set_repaint_callback(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        await_control_result(&worker);
+        let baseline = notifications.load(Ordering::Relaxed);
+        let process = || {
+            Command::new("ps")
+                .args(["-o", "time=,rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .unwrap_or_default()
+        };
+        let before_cpu_rss = process();
+        let started = Instant::now();
+        thread::sleep(Duration::from_secs(60));
+        let idle_duration = started.elapsed();
+        let after_cpu_rss = process();
+        assert_eq!(notifications.load(Ordering::Relaxed), baseline);
+        let control = worker.try_recv_control().unwrap();
+        let update_started = Instant::now();
+        worker.analyze(analysis_job(1, 1));
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        let update_latency = update_started.elapsed();
+        let stop_started = Instant::now();
+        drop(worker);
+        let stop_latency = stop_started.elapsed();
+        eprintln!("idle_worker elapsed={idle_duration:?} initial_notifications={baseline} idle_repaints=0 service_ticks={} update_latency={update_latency:?} stop_latency={stop_latency:?} before_cpu_time_rss={before_cpu_rss:?} after_cpu_time_rss={after_cpu_rss:?} baseline_gui_poll_checks=1200", control.host_snapshot_sequence);
+        let _ = fs::remove_dir_all(plugins_dir);
+    }
+
+    #[test]
+    #[ignore = "release backlog/RSS comparison; AUGUR_ANALYSIS_BACKLOG_MODE=unbounded or slot"]
+    fn performance_backlog_admission() {
+        let mode = std::env::var("AUGUR_ANALYSIS_BACKLOG_MODE").unwrap_or_else(|_| "slot".into());
+        assert!(matches!(mode.as_str(), "unbounded" | "slot"));
+        let (sender, receiver) = mpsc::channel();
+        let inbox = SharedWorkerInbox::default();
+        let mut admission_us = Vec::new();
+        let mut frame_bytes = 0;
+        for index in 0..64 {
+            let mut job = analysis_job(1, index);
+            job.frame = augur_core::pipeline::accumulate_compact_frame(
+                &[],
+                &[],
+                1280,
+                720,
+                index,
+                index + 1,
+                false,
+            );
+            // Touch the pages so the separate-process RSS probe includes them.
+            job.frame.pixels.fill(1);
+            job.frame.pixels_on.fill(1);
+            job.frame.pixels_off.fill(1);
+            frame_bytes =
+                (job.frame.pixels.len() + job.frame.pixels_on.len() + job.frame.pixels_off.len())
+                    * std::mem::size_of::<u16>()
+                    + (job.frame.cached_total_histogram.len()
+                        + job.frame.cached_signed_histogram.len())
+                        * std::mem::size_of::<u64>();
+            let started = Instant::now();
+            if mode == "unbounded" {
+                sender.send(job).unwrap();
+            } else {
+                assert!(inbox.send(LiveAnalysisCommand::Analyze(Box::new(job))));
+            }
+            admission_us.push(started.elapsed().as_secs_f64() * 1e6);
+        }
+        thread::sleep(Duration::from_millis(20));
+        let (pending, replaced, oldest_age_ms) = if mode == "unbounded" {
+            let oldest = receiver.try_recv().unwrap();
+            let age = oldest.frame.produced_at.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(oldest.action_request_watermark, 0);
+            (64, 0, age)
+        } else {
+            let state = inbox.state.lock().unwrap();
+            let latest = state.pending_frame.as_ref().unwrap();
+            assert_eq!(latest.action_request_watermark, 63);
+            (
+                1,
+                state.replaced_frames,
+                latest.frame.produced_at.elapsed().as_secs_f64() * 1000.0,
+            )
+        };
+        admission_us.sort_by(f64::total_cmp);
+        eprintln!("analysis_backlog mode={mode} submitted=64 pending={pending} replaced={replaced} pending_payload_bytes={} oldest_age_ms={oldest_age_ms:.3} admission_median_us={:.3} admission_p95_us={:.3}", frame_bytes * pending, admission_us[32], admission_us[60]);
     }
 }

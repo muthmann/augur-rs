@@ -552,7 +552,7 @@ version = "2.2.1"
 dependencies = [
  "augur-event-types",
  "crossbeam-channel",
- "evt3-core",
+ "evt3",
  "gethostname",
  "hdf5-metno",
  "serde",
@@ -1558,10 +1558,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "evt3-core"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48554d6c7fb65ccdb702032c80f02c89708d1dfdf04cf448904a50d09bb1f1f1"
+name = "evt3"
+version = "0.5.0"
+source = "git+https://github.com/muthmann/evt3.git?rev=1e06847abe911b4221991cfece1aee88cb6715a9#1e06847abe911b4221991cfece1aee88cb6715a9"
 dependencies = [
  "byteorder",
  "thiserror 1.0.69",

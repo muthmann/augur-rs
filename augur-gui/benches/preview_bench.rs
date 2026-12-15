@@ -84,6 +84,7 @@ fn synthetic_frame(width: u16, height: u16, density: FixtureDensity) -> PreviewF
     }
 
     PreviewFrame {
+        produced_at: std::time::Instant::now(),
         width,
         height,
         pixels_on,

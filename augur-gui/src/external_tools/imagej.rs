@@ -230,6 +230,7 @@ mod tests {
 
     fn blank_frame() -> PreviewFrame {
         PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1,
             height: 1,
             pixels: vec![0],

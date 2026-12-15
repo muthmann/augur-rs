@@ -1,4 +1,7 @@
-use std::time::Instant;
+use std::{
+    sync::{mpsc, Mutex},
+    time::Instant,
+};
 
 use augur_core::pipeline::PREVIEW_HISTOGRAM_BINS;
 use bytemuck::{Pod, Zeroable};
@@ -8,9 +11,9 @@ use egui_wgpu::wgpu;
 use crate::{
     colormap::Colormap,
     preview::{
-        encode_time_surface_tick, query_time_surface_value, with_prepared_preview_frame,
-        CpuPreviewImageCache, PreparedPreviewFrame, PreviewDisplaySettings, PreviewMode,
-        TIME_SURFACE_BINS, TIME_SURFACE_TICK_US,
+        compute_frame_histogram, encode_time_surface_tick, query_time_surface_value,
+        with_prepared_preview_frame, CpuPreviewImageCache, PreparedPreviewFrame,
+        PreviewDisplaySettings, PreviewMode, TIME_SURFACE_BINS, TIME_SURFACE_TICK_US,
     },
     preview_perf::PreviewPerfStats,
     viewer_widget::PreviewHistogramRequest,
@@ -110,7 +113,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let counts = textureLoad(polarity_tex, coord, 0).rg;
         let on = counts.r;
         let off = counts.g;
-        let total = on + off;
+        let total = min(on + off, 65535u);
         if total == 0u {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
@@ -129,7 +132,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let counts = textureLoad(polarity_tex, coord, 0).rg;
         let on = counts.r;
         let off = counts.g;
-        let total = on + off;
+        let total = min(on + off, 65535u);
         if total == 0u {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
@@ -320,7 +323,7 @@ fn pixel_index(x: u32, y: u32, width: u32) -> u32 {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let coord = clamp_coord(in.uv);
     let index = pixel_index(coord.x, coord.y, uniforms.width);
-    let total = total_counts_ro[index];
+    let total = min(total_counts_ro[index], 65535u);
     if uniforms.mode == 0u {
         return vec4<f32>(
             lut_color(uniforms.colormap_row, normalize_value(total)),
@@ -328,8 +331,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
     }
 
-    let on = on_counts_ro[index];
-    let off = off_counts_ro[index];
+    let on = min(on_counts_ro[index], 65535u);
+    let off = min(off_counts_ro[index], 65535u);
     if total == 0u {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
@@ -584,7 +587,7 @@ pub enum PreviewRenderer {
 impl PreviewRenderer {
     pub fn new(cc: &eframe::CreationContext<'_>) -> (Self, Option<String>) {
         if let Some(render_state) = cc.wgpu_render_state.clone() {
-            match WgpuPreviewRenderer::new(render_state) {
+            match WgpuPreviewRenderer::new(render_state, cc.egui_ctx.clone()) {
                 Ok(renderer) => return (Self::Wgpu(Box::new(renderer)), None),
                 Err(err) => {
                     return (
@@ -626,6 +629,30 @@ impl PreviewRenderer {
                 renderer.compute_histogram(frame, mode, time_surface_tau_us, histogram_request)
             }
         }
+    }
+
+    pub fn set_gpu_timing_enabled(&mut self, enabled: bool) {
+        if let Self::Wgpu(renderer) = self {
+            renderer.gpu_timing_enabled = enabled;
+        }
+    }
+
+    pub fn gpu_timing_supported(&self) -> bool {
+        matches!(self, Self::Wgpu(renderer) if renderer.gpu_timer.lock().unwrap().is_some())
+    }
+
+    pub fn collect_gpu_perf(&self, perf: &mut PreviewPerfStats) {
+        if let Self::Wgpu(renderer) = self {
+            if let Some(timer) = renderer.gpu_timer.lock().unwrap().as_mut() {
+                for elapsed in timer.collect() {
+                    perf.record_gpu_render_pass(elapsed);
+                }
+            }
+        }
+    }
+
+    pub fn histogram_pending(&self) -> bool {
+        matches!(self, Self::Wgpu(renderer) if renderer.histogram_readbacks.iter().any(|slot| slot.pending.is_some()))
     }
 
     pub fn query_time_surface_value(
@@ -839,13 +866,100 @@ struct TimeSurfaceHoverCache {
     value: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistogramTag {
+    session: u64,
+    width: u16,
+    height: u16,
+    start_us: u64,
+    end_us: u64,
+    tau_us: u64,
+    request: PreviewHistogramRequest,
+}
+
+impl HistogramTag {
+    fn accepted_by(self, current: Self) -> bool {
+        self.session == current.session
+            && self.width == current.width
+            && self.height == current.height
+            && self.tau_us == current.tau_us
+            && self.request == current.request
+            && self.end_us <= current.end_us
+            && current.end_us.saturating_sub(self.end_us)
+                <= current
+                    .end_us
+                    .saturating_sub(current.start_us)
+                    .saturating_mul(3)
+                    .max(100_000)
+    }
+}
+
+struct HistogramReadback {
+    buffer: wgpu::Buffer,
+    pending: Option<(
+        HistogramTag,
+        mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    )>,
+}
+
+/// CPU preparation/submission cost is learned separately for each representation.
+/// Byte volume is the conservative prior before both paths have samples. GPU
+/// completion is not inferred from queue submission time.
+#[derive(Debug, Default)]
+struct CountUploadSelector {
+    events: bool,
+    frames: u64,
+    nanos_per_byte: [Option<f64>; 2],
+}
+
+impl CountUploadSelector {
+    fn choose(&mut self, event_bytes: usize, plane_bytes: usize) -> bool {
+        self.frames = self.frames.wrapping_add(1);
+        let bytes = [plane_bytes.max(1), event_bytes.max(1)];
+        if self.frames == 1 {
+            self.events = event_bytes < plane_bytes;
+        }
+        let current = usize::from(self.events);
+        let alternate = 1 - current;
+        let costs = [
+            bytes[0] as f64 * self.nanos_per_byte[0].unwrap_or(1.0),
+            bytes[1] as f64 * self.nanos_per_byte[1].unwrap_or(1.0),
+        ];
+        // Limit exploration to representations within twice the payload volume.
+        // A 20% margin prevents density/timing noise from changing paths each frame.
+        if self.nanos_per_byte.iter().all(Option::is_some)
+            && costs[alternate] < costs[current] * 0.8
+        {
+            self.events = alternate == 1;
+        } else if self.nanos_per_byte.iter().any(Option::is_none) {
+            if bytes[alternate] * 5 < bytes[current] * 4 {
+                self.events = alternate == 1;
+            }
+            if self.nanos_per_byte[alternate].is_none()
+                && bytes[alternate] <= bytes[current].saturating_mul(2)
+            {
+                return alternate == 1;
+            }
+        }
+        if self.frames.is_multiple_of(64) && bytes[alternate] <= bytes[current].saturating_mul(2) {
+            return alternate == 1;
+        }
+        self.events
+    }
+
+    fn record(&mut self, events: bool, bytes: usize, elapsed: std::time::Duration) {
+        let sample = elapsed.as_nanos() as f64 / bytes.max(1) as f64;
+        let estimate = &mut self.nanos_per_byte[usize::from(events)];
+        *estimate = Some(estimate.map_or(sample, |previous| previous * 0.8 + sample * 0.2));
+    }
+}
+
 pub struct WgpuPreviewRenderer {
     render_state: egui_wgpu::RenderState,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     count_compute_pipeline: wgpu::ComputePipeline,
-    count_histogram_pipeline: wgpu::ComputePipeline,
     count_compute_bind_group_layout: wgpu::BindGroupLayout,
     count_render_pipeline: wgpu::RenderPipeline,
     count_render_bind_group_layout: wgpu::BindGroupLayout,
@@ -867,7 +981,6 @@ pub struct WgpuPreviewRenderer {
     count_on_buffer: Option<wgpu::Buffer>,
     count_off_buffer: Option<wgpu::Buffer>,
     count_histogram_buffer: wgpu::Buffer,
-    count_histogram_readback: wgpu::Buffer,
     count_packed_events: Vec<u32>,
     count_accumulation_key: Option<CountAccumulationKey>,
     time_surface_compute_bind_group: Option<wgpu::BindGroup>,
@@ -877,7 +990,16 @@ pub struct WgpuPreviewRenderer {
     time_surface_event_capacity: usize,
     time_surface_tick_buffer: Option<wgpu::Buffer>,
     time_surface_histogram_buffer: wgpu::Buffer,
-    time_surface_histogram_readback: wgpu::Buffer,
+    histogram_readbacks: Vec<HistogramReadback>,
+    histogram_session: u64,
+    histogram_context: Option<(PreviewMode, u64, PreviewHistogramRequest)>,
+    histogram_last_requested: Option<HistogramTag>,
+    histogram_last_completed: Option<(HistogramTag, Vec<u64>)>,
+    histogram_repaint: egui::Context,
+    histogram_poller: mpsc::SyncSender<()>,
+    gpu_timer: Mutex<Option<crate::gpu_timing::GpuPassTimer>>,
+    gpu_timing_enabled: bool,
+    count_upload_selector: CountUploadSelector,
     time_surface_packed_events: Vec<u32>,
     time_surface_accumulation_key: Option<TimeSurfaceAccumulationKey>,
     time_surface_hover_cache: Option<TimeSurfaceHoverCache>,
@@ -935,6 +1057,11 @@ impl WgpuPreviewRenderer {
         pipeline: &wgpu::RenderPipeline,
         bind_group: &wgpu::BindGroup,
     ) -> Result<(), String> {
+        let mut timer = self.gpu_timer.lock().unwrap();
+        let slot = self
+            .gpu_timing_enabled
+            .then(|| timer.as_ref().and_then(|timer| timer.available_slot()))
+            .flatten();
         let mut encoder = self
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
@@ -955,18 +1082,26 @@ impl WgpuPreviewRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: slot
+                    .and_then(|index| timer.as_ref().map(|timer| timer.writes(index))),
                 occlusion_query_set: None,
             });
             render_pass.set_pipeline(pipeline);
             render_pass.set_bind_group(0, bind_group, &[]);
             render_pass.draw(0..3, 0..1);
         }
+        if let (Some(index), Some(timer)) = (slot, timer.as_ref()) {
+            timer.resolve(&mut encoder, index);
+        }
         self.queue().submit(Some(encoder.finish()));
+        if let (Some(index), Some(timer)) = (slot, timer.as_mut()) {
+            timer.map(index, self.histogram_repaint.clone());
+            let _ = self.histogram_poller.try_send(());
+        }
         Ok(())
     }
 
-    fn new(render_state: egui_wgpu::RenderState) -> Result<Self, String> {
+    fn new(render_state: egui_wgpu::RenderState, repaint: egui::Context) -> Result<Self, String> {
         let device = render_state.device.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("augur_preview_shader"),
@@ -1190,15 +1325,6 @@ impl WgpuPreviewRenderer {
                 compilation_options: Default::default(),
                 cache: None,
             });
-        let count_histogram_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("augur_count_histogram_pipeline"),
-                layout: Some(&count_compute_pipeline_layout),
-                module: &count_compute_shader,
-                entry_point: Some("cs_histogram"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
         let count_render_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("augur_count_preview_pipeline"),
@@ -1321,12 +1447,6 @@ impl WgpuPreviewRenderer {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let count_histogram_readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("augur_count_histogram_readback"),
-            size: (PREVIEW_HISTOGRAM_BINS * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let time_surface_histogram_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("augur_time_surface_histogram"),
             size: (TIME_SURFACE_BINS * std::mem::size_of::<u32>()) as u64,
@@ -1335,20 +1455,42 @@ impl WgpuPreviewRenderer {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let time_surface_histogram_readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("augur_time_surface_histogram_readback"),
-            size: (TIME_SURFACE_BINS * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let histogram_readbacks = (0..3)
+            .map(|_| HistogramReadback {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("augur_histogram_readback"),
+                    size: (TIME_SURFACE_BINS * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                pending: None,
+            })
+            .collect();
+        let (histogram_poller, poll_rx) = mpsc::sync_channel(1);
+        let poll_device = device.clone();
+        std::thread::Builder::new()
+            .name("preview-readback".to_owned())
+            .spawn(move || {
+                while poll_rx.recv().is_ok() {
+                    // Waiting is confined to this worker. The GUI only tries ready slots.
+                    let _ = poll_device.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
+                }
+            })
+            .map_err(|err| format!("histogram completion worker: {err}"))?;
 
+        let gpu_timer = Mutex::new(crate::gpu_timing::GpuPassTimer::new(
+            &device,
+            &render_state.queue,
+        ));
         Ok(Self {
             render_state,
             pipeline,
             bind_group_layout,
             uniform_buffer,
             count_compute_pipeline,
-            count_histogram_pipeline,
             count_compute_bind_group_layout,
             count_render_pipeline,
             count_render_bind_group_layout,
@@ -1370,7 +1512,6 @@ impl WgpuPreviewRenderer {
             count_on_buffer: None,
             count_off_buffer: None,
             count_histogram_buffer,
-            count_histogram_readback,
             count_packed_events: Vec::new(),
             count_accumulation_key: None,
             time_surface_compute_bind_group: None,
@@ -1380,7 +1521,16 @@ impl WgpuPreviewRenderer {
             time_surface_event_capacity: 0,
             time_surface_tick_buffer: None,
             time_surface_histogram_buffer,
-            time_surface_histogram_readback,
+            histogram_readbacks,
+            histogram_session: 0,
+            histogram_context: None,
+            histogram_last_requested: None,
+            histogram_last_completed: None,
+            histogram_repaint: repaint,
+            histogram_poller,
+            gpu_timer,
+            gpu_timing_enabled: false,
+            count_upload_selector: CountUploadSelector::default(),
             time_surface_packed_events: Vec::new(),
             time_surface_accumulation_key: None,
             time_surface_hover_cache: None,
@@ -1420,7 +1570,34 @@ impl WgpuPreviewRenderer {
             ..
         } = request;
         if uses_gpu_count_accumulation(mode) && frame.raw_events_available() {
-            return self.render_count_accumulated(frame, settings, mode, perf);
+            let pixel_count = usize::from(frame.width) * usize::from(frame.height);
+            let event_bytes = frame.event_count().unwrap_or(0).saturating_mul(4);
+            let plane_bytes =
+                pixel_count.saturating_mul(if matches!(mode, PreviewMode::Intensity(_)) {
+                    2
+                } else {
+                    4
+                });
+            let events = frame.height <= 32768
+                && frame
+                    .event_count()
+                    .is_some_and(|count| count <= u32::MAX as usize)
+                && self.count_upload_selector.choose(event_bytes, plane_bytes);
+            let started = Instant::now();
+            let result = if events {
+                self.render_count_accumulated(frame, settings, mode, perf)
+            } else {
+                with_prepared_preview_frame(frame, mode, time_surface_tau_us, |prepared| {
+                    let payload = self.pack_payload(prepared);
+                    self.render_packed_payload(payload, settings, mode, time_surface_tau_us, perf)
+                })
+            };
+            self.count_upload_selector.record(
+                events,
+                if events { event_bytes } else { plane_bytes },
+                started.elapsed(),
+            );
+            return result;
         }
 
         if matches!(mode, PreviewMode::TimeSurface) {
@@ -1452,19 +1629,41 @@ impl WgpuPreviewRenderer {
         time_surface_tau_us: u64,
         histogram_request: PreviewHistogramRequest,
     ) -> Result<Option<Vec<u64>>, String> {
+        let context = (mode, time_surface_tau_us, histogram_request);
+        if self.histogram_context != Some(context) {
+            self.histogram_context = Some(context);
+            self.histogram_session = self.histogram_session.wrapping_add(1);
+            self.histogram_last_completed = None;
+            self.histogram_last_requested = None;
+        }
+        self.collect_histograms(HistogramTag {
+            session: self.histogram_session,
+            width: frame.width,
+            height: frame.height,
+            start_us: frame.window_start_us,
+            end_us: frame.window_end_us,
+            tau_us: time_surface_tau_us,
+            request: histogram_request,
+        })?;
         if histogram_request == PreviewHistogramRequest::None {
             return Ok(None);
         }
-        if matches!(mode, PreviewMode::TimeSurface) && frame.raw_events_available() {
-            return self
-                .compute_time_surface_histogram(frame, time_surface_tau_us, histogram_request)
-                .map(Some);
+        // Count planes already carry the filtered, bounded, saturating values.
+        if uses_gpu_count_accumulation(mode) {
+            return Ok(Some(compute_frame_histogram(
+                frame,
+                mode,
+                time_surface_tau_us,
+            )));
         }
-        if !uses_gpu_count_accumulation(mode) || !frame.raw_events_available() {
-            return Ok(None);
+        if frame.raw_events_available() {
+            return self.compute_time_surface_histogram(
+                frame,
+                time_surface_tau_us,
+                histogram_request,
+            );
         }
-
-        self.compute_count_histogram(frame, mode).map(Some)
+        Ok(None)
     }
 
     fn query_time_surface_value(
@@ -1521,7 +1720,32 @@ impl WgpuPreviewRenderer {
         frame: &augur_core::pipeline::PreviewFrame,
         time_surface_tau_us: u64,
         histogram_request: PreviewHistogramRequest,
-    ) -> Result<Vec<u64>, String> {
+    ) -> Result<Option<Vec<u64>>, String> {
+        let tag = HistogramTag {
+            session: self.histogram_session,
+            width: frame.width,
+            height: frame.height,
+            start_us: frame.window_start_us,
+            end_us: frame.window_end_us,
+            tau_us: time_surface_tau_us,
+            request: histogram_request,
+        };
+        self.collect_histograms(tag)?;
+        let completed = self
+            .histogram_last_completed
+            .as_ref()
+            .filter(|(previous, _)| previous.accepted_by(tag))
+            .map(|(_, histogram)| histogram.clone());
+        if self.histogram_last_requested == Some(tag) {
+            return Ok(completed);
+        }
+        let Some(slot_index) = self
+            .histogram_readbacks
+            .iter()
+            .position(|slot| slot.pending.is_none())
+        else {
+            return Ok(completed);
+        };
         self.ensure_time_surface_accumulation(frame)?;
         self.ensure_time_surface_histogram_bind_group()?;
 
@@ -1573,17 +1797,66 @@ impl WgpuPreviewRenderer {
         encoder.copy_buffer_to_buffer(
             &self.time_surface_histogram_buffer,
             0,
-            &self.time_surface_histogram_readback,
+            &self.histogram_readbacks[slot_index].buffer,
             0,
             histogram_bytes,
         );
         self.queue().submit(Some(encoder.finish()));
 
-        read_histogram_buffer(
-            self.device(),
-            &self.time_surface_histogram_readback,
-            TIME_SURFACE_BINS,
-        )
+        let (tx, rx) = mpsc::sync_channel(1);
+        let repaint = self.histogram_repaint.clone();
+        self.histogram_readbacks[slot_index]
+            .buffer
+            .slice(..histogram_bytes)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            });
+        self.histogram_readbacks[slot_index].pending = Some((tag, rx));
+        self.histogram_last_requested = Some(tag);
+        let _ = self.histogram_poller.try_send(());
+        Ok(completed)
+    }
+
+    fn collect_histograms(&mut self, current: HistogramTag) -> Result<(), String> {
+        for slot in &mut self.histogram_readbacks {
+            let Some((tag, receiver)) = slot.pending.as_ref() else {
+                continue;
+            };
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    slot.pending = None;
+                    slot.buffer.unmap();
+                    continue;
+                }
+            };
+            let tag = *tag;
+            slot.pending = None;
+            result.map_err(|err| format!("histogram readback failed: {err}"))?;
+            if tag.accepted_by(current)
+                && self
+                    .histogram_last_completed
+                    .as_ref()
+                    .is_none_or(|(previous, _)| {
+                        previous.end_us <= tag.end_us || !previous.accepted_by(current)
+                    })
+            {
+                let mapped = slot.buffer.slice(..).get_mapped_range();
+                let values = bytemuck::cast_slice::<u8, u32>(&mapped);
+                let mut histogram: Vec<_> = values.iter().copied().map(u64::from).collect();
+                histogram.truncate(
+                    histogram
+                        .iter()
+                        .rposition(|&count| count != 0)
+                        .map_or(1, |index| index + 1),
+                );
+                self.histogram_last_completed = Some((tag, histogram));
+            }
+            slot.buffer.unmap();
+        }
+        Ok(())
     }
 
     fn render_count_accumulated(
@@ -1625,65 +1898,6 @@ impl WgpuPreviewRenderer {
         perf.record_upload_submit(submit_started.elapsed());
 
         self.display_texture_result(size)
-    }
-
-    fn compute_count_histogram(
-        &mut self,
-        frame: &augur_core::pipeline::PreviewFrame,
-        mode: PreviewMode,
-    ) -> Result<Vec<u64>, String> {
-        self.ensure_count_accumulation(frame, mode)?;
-        let size = [frame.width as usize, frame.height as usize];
-        // One invocation per pixel here, not per event.
-        let grid = self.dispatch_grid(size[0].saturating_mul(size[1]) as u32);
-        self.queue().write_buffer(
-            &self.count_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&count_preview_uniforms(
-                mode,
-                size,
-                PreviewDisplaySettings::default(),
-                frame.event_count().unwrap_or(0),
-                grid.span,
-            )),
-        );
-
-        let histogram_bytes = (PREVIEW_HISTOGRAM_BINS * std::mem::size_of::<u32>()) as u64;
-        let mut encoder = self
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("augur_count_histogram_encoder"),
-            });
-        encoder.clear_buffer(&self.count_histogram_buffer, 0, None);
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("augur_count_histogram_pass"),
-                timestamp_writes: None,
-            });
-            compute_pass.set_pipeline(&self.count_histogram_pipeline);
-            compute_pass.set_bind_group(
-                0,
-                self.count_compute_bind_group
-                    .as_ref()
-                    .ok_or_else(|| "missing count compute bind group".to_owned())?,
-                &[],
-            );
-            compute_pass.dispatch_workgroups(grid.x, grid.y, 1);
-        }
-        encoder.copy_buffer_to_buffer(
-            &self.count_histogram_buffer,
-            0,
-            &self.count_histogram_readback,
-            0,
-            histogram_bytes,
-        );
-        self.queue().submit(Some(encoder.finish()));
-
-        read_histogram_buffer(
-            self.device(),
-            &self.count_histogram_readback,
-            histogram_bytes as usize / std::mem::size_of::<u32>(),
-        )
     }
 
     fn render_packed_payload(
@@ -2220,6 +2434,12 @@ impl WgpuPreviewRenderer {
     }
 
     fn reset(&mut self) {
+        self.histogram_session = self.histogram_session.wrapping_add(1);
+        self.histogram_last_requested = None;
+        self.histogram_last_completed = None;
+        self.histogram_context = None;
+        self.count_upload_selector = CountUploadSelector::default();
+        // Pending slots remain owned until their callback completes; session tags reject them.
         self.free_display_texture();
         self.bind_group = None;
         self.count_compute_bind_group = None;
@@ -2316,7 +2536,9 @@ impl WgpuPreviewRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
         });
         let display_view = display_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2666,6 +2888,7 @@ impl DispatchGrid {
     }
 }
 
+#[cfg(test)]
 fn map_buffer_sync(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
@@ -2692,27 +2915,6 @@ fn map_buffer_sync(
     drop(mapped);
     buffer.unmap();
     Ok(values)
-}
-
-fn read_histogram_buffer(
-    device: &wgpu::Device,
-    buffer: &wgpu::Buffer,
-    len: usize,
-) -> Result<Vec<u64>, String> {
-    let values = map_buffer_sync(
-        device,
-        buffer,
-        (len * std::mem::size_of::<u32>()) as u64,
-        "histogram",
-    )?;
-    let mut histogram: Vec<u64> = values.into_iter().take(len).map(u64::from).collect();
-    let trimmed_len = histogram
-        .iter()
-        .rposition(|&count| count != 0)
-        .map(|index| index + 1)
-        .unwrap_or(1);
-    histogram.truncate(trimmed_len);
-    Ok(histogram)
 }
 
 fn create_dummy_texture(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
@@ -2806,6 +3008,40 @@ fn write_texture(
             depth_or_array_layers: 1,
         },
     );
+}
+
+#[cfg(test)]
+pub(crate) fn test_render_state() -> Option<egui_wgpu::RenderState> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()?;
+    let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        ..Default::default()
+    }))
+    .ok()?;
+    eprintln!(
+        "GPU test adapter: {} ({:?}); timestamps={}",
+        adapter.get_info().name,
+        adapter.get_info().backend,
+        features.contains(wgpu::Features::TIMESTAMP_QUERY)
+    );
+    let target_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let renderer = egui_wgpu::Renderer::new(&device, target_format, Default::default());
+    Some(egui_wgpu::RenderState {
+        adapter,
+        available_adapters: Vec::new(),
+        device,
+        queue,
+        target_format,
+        renderer: std::sync::Arc::new(egui::epaint::mutex::RwLock::new(renderer)),
+        surface_config: egui_wgpu::WgpuConfiguration::default().surface,
+    })
 }
 
 #[cfg(test)]
@@ -3104,6 +3340,7 @@ mod tests {
 
     fn frame() -> PreviewFrame {
         PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 2,
             height: 1,
             pixels: vec![4, 6],
@@ -3352,6 +3589,614 @@ mod tests {
             });
 
             assert_eq!(cpu.pixels, reference, "mode {mode:?}");
+        }
+    }
+    #[test]
+    fn histogram_tags_reject_old_sessions_geometry_settings_and_future_frames() {
+        let tag = super::HistogramTag {
+            session: 1,
+            width: 8,
+            height: 4,
+            start_us: 100,
+            end_us: 200,
+            tau_us: 30_000,
+            request: crate::viewer_widget::PreviewHistogramRequest::Full,
+        };
+        assert!(tag.accepted_by(tag));
+        for changed in [
+            super::HistogramTag { session: 2, ..tag },
+            super::HistogramTag { width: 9, ..tag },
+            super::HistogramTag { height: 5, ..tag },
+            super::HistogramTag {
+                tau_us: 40_000,
+                ..tag
+            },
+            super::HistogramTag {
+                request: crate::viewer_widget::PreviewHistogramRequest::AutoContrast,
+                ..tag
+            },
+            super::HistogramTag {
+                start_us: 0,
+                end_us: 199,
+                ..tag
+            },
+            super::HistogramTag {
+                start_us: 200_000,
+                end_us: 200_100,
+                ..tag
+            },
+        ] {
+            assert!(!tag.accepted_by(changed), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn upload_selector_uses_measured_cost_and_a_switching_margin() {
+        let mut selector = super::CountUploadSelector::default();
+        assert!(!selector.choose(20_000_000, 1_843_200));
+        selector.record(false, 1000, std::time::Duration::from_micros(10));
+        selector.record(true, 1000, std::time::Duration::from_micros(100));
+        assert!(!selector.choose(1000, 1000));
+        selector.nanos_per_byte = [Some(100.0), Some(10.0)];
+        assert!(selector.choose(1000, 1000));
+        selector.nanos_per_byte = [Some(9.0), Some(10.0)];
+        assert!(
+            selector.choose(1000, 1000),
+            "10% noise must not change representation"
+        );
+        selector.nanos_per_byte = [Some(7.0), Some(10.0)];
+        assert!(!selector.choose(1000, 1000));
+    }
+
+    fn count_fixture(width: u16, height: u16, count: usize, concentrated: bool) -> PreviewFrame {
+        use augur_event_types::CompactEvent;
+        let events: Vec<_> = (0..count)
+            .map(|index| {
+                CompactEvent::from(CdEvent {
+                    x: if concentrated {
+                        0
+                    } else {
+                        (index % usize::from(width)) as u16
+                    },
+                    y: if concentrated {
+                        0
+                    } else {
+                        ((index / usize::from(width)) % usize::from(height)) as u16
+                    },
+                    timestamp: index as u64 + 1,
+                    polarity: index % 3 != 0,
+                })
+            })
+            .collect();
+        augur_core::pipeline::accumulate_compact_frame(
+            &events,
+            &[],
+            width,
+            height,
+            0,
+            count as u64 + 1,
+            true,
+        )
+    }
+
+    fn read_preview_rgba(renderer: &super::WgpuPreviewRenderer) -> Vec<u8> {
+        let [width, height] = renderer.size.unwrap();
+        let stride = (width * 4).div_ceil(256) * 256;
+        let readback = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview parity"),
+            size: (stride * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = renderer
+            .device()
+            .create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            renderer.display_texture.as_ref().unwrap().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride as u32),
+                    rows_per_image: Some(height as u32),
+                },
+            },
+            wgpu::Extent3d {
+                width: width as u32,
+                height: height as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.queue().submit(Some(encoder.finish()));
+        let words = super::map_buffer_sync(
+            renderer.device(),
+            &readback,
+            (stride * height) as u64,
+            "preview parity",
+        )
+        .unwrap();
+        bytemuck::cast_slice::<u32, u8>(&words)
+            .chunks(stride)
+            .flat_map(|row| row[..width * 4].iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn gpu_count_and_plane_paths_match_with_saturated_polarities_and_filtered_pixels() {
+        let Some(state) = super::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut renderer =
+            super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+        // Both polarities exceed u16 independently; signed magnitude must be zero.
+        let mut frame = count_fixture(8, 4, 240_000, true);
+        // A masked pixel is absent from both the retained events and CPU planes.
+        assert_eq!(frame.pixels[1], 0);
+        assert_eq!(
+            (frame.pixels_on[0], frame.pixels_off[0]),
+            (u16::MAX, u16::MAX)
+        );
+        let settings = PreviewDisplaySettings {
+            display_max: u16::MAX,
+            ..Default::default()
+        };
+        let mut perf = crate::preview_perf::PreviewPerfStats::default();
+        for mode in [
+            PreviewMode::Intensity(Colormap::Grays),
+            PreviewMode::RedBlue,
+            PreviewMode::SignedCount,
+        ] {
+            renderer
+                .render_count_accumulated(&frame, settings, mode, &mut perf)
+                .unwrap();
+            let event_image = read_preview_rgba(&renderer);
+            with_prepared_preview_frame(&frame, mode, 30_000, |prepared| {
+                let payload = renderer.pack_payload(prepared);
+                renderer
+                    .render_packed_payload(payload, settings, mode, 30_000, &mut perf)
+                    .unwrap();
+            });
+            let plane_image = read_preview_rgba(&renderer);
+            assert_eq!(event_image, plane_image, "{mode:?}");
+            let histogram = renderer
+                .compute_histogram(
+                    &frame,
+                    mode,
+                    30_000,
+                    crate::viewer_widget::PreviewHistogramRequest::Full,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(histogram, compute_frame_histogram(&frame, mode, 30_000));
+            assert_eq!(histogram.iter().sum::<u64>(), 32);
+        }
+        // Coordinates outside the image are ignored by GPU accumulation.
+        frame.events.as_mut().unwrap().push(CdEvent {
+            x: 90,
+            y: 90,
+            timestamp: 1,
+            polarity: true,
+        });
+        frame.window_end_us += 1;
+        renderer
+            .render_count_accumulated(&frame, settings, PreviewMode::SignedCount, &mut perf)
+            .unwrap();
+        assert_eq!(read_preview_rgba(&renderer)[4..8], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn gpu_time_histograms_are_async_bounded_and_drop_reset_and_decay_completions() {
+        use crate::viewer_widget::PreviewHistogramRequest::Full;
+        let Some(state) = super::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut renderer =
+            super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+        let frame = count_fixture(8, 4, 100, false);
+        assert!(renderer
+            .compute_histogram(&frame, PreviewMode::TimeSurface, 30_000, Full)
+            .unwrap()
+            .is_none());
+        renderer
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        let histogram = renderer
+            .compute_histogram(&frame, PreviewMode::TimeSurface, 30_000, Full)
+            .unwrap()
+            .unwrap();
+        assert_eq!(histogram.iter().sum::<u64>(), 32);
+        assert!(renderer
+            .compute_histogram(&frame, PreviewMode::TimeSurface, 40_000, Full)
+            .unwrap()
+            .is_none());
+        renderer.reset();
+        renderer
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        assert!(renderer
+            .compute_histogram(&frame, PreviewMode::TimeSurface, 40_000, Full)
+            .unwrap()
+            .is_none());
+        assert_eq!(renderer.histogram_readbacks.len(), 3);
+        for tau in 1..20 {
+            let _ = renderer
+                .compute_histogram(&frame, PreviewMode::TimeSurface, tau, Full)
+                .unwrap();
+            assert!(
+                renderer
+                    .histogram_readbacks
+                    .iter()
+                    .filter(|slot| slot.pending.is_some())
+                    .count()
+                    <= 3
+            );
+        }
+        // A mode change retires surface completions before count histograms
+        // are used. Returning to the surface starts a fresh request context.
+        renderer
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        let count_histogram = renderer
+            .compute_histogram(&frame, PreviewMode::SignedCount, 30_000, Full)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            count_histogram,
+            compute_frame_histogram(&frame, PreviewMode::SignedCount, 30_000)
+        );
+        assert!(renderer
+            .compute_histogram(&frame, PreviewMode::TimeSurface, 30_000, Full)
+            .unwrap()
+            .is_none());
+        let resized = count_fixture(16, 8, 200, false);
+        assert!(renderer
+            .compute_histogram(&resized, PreviewMode::TimeSurface, 30_000, Full)
+            .unwrap()
+            .is_none());
+        renderer
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        let resized_histogram = renderer
+            .compute_histogram(&resized, PreviewMode::TimeSurface, 30_000, Full)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resized_histogram.iter().sum::<u64>(), 128);
+    }
+
+    #[test]
+    fn switching_count_uploads_preserves_the_gpu_time_surface() {
+        let Some(state) = super::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut renderer =
+            super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+        let frame = count_fixture(8, 4, 100, false);
+        let mut perf = crate::preview_perf::PreviewPerfStats::default();
+        renderer
+            .render_time_surface_accumulated(&frame, Default::default(), 30_000, &mut perf)
+            .unwrap();
+        let surface = read_preview_rgba(&renderer);
+        assert!(surface.chunks_exact(4).any(|pixel| pixel[0] > 0));
+        let surface_key = renderer.time_surface_accumulation_key;
+        renderer
+            .render_count_accumulated(
+                &frame,
+                Default::default(),
+                PreviewMode::SignedCount,
+                &mut perf,
+            )
+            .unwrap();
+        with_prepared_preview_frame(&frame, PreviewMode::SignedCount, 30_000, |prepared| {
+            let payload = renderer.pack_payload(prepared);
+            renderer
+                .render_packed_payload(
+                    payload,
+                    Default::default(),
+                    PreviewMode::SignedCount,
+                    30_000,
+                    &mut perf,
+                )
+                .unwrap();
+        });
+        assert_eq!(renderer.time_surface_accumulation_key, surface_key);
+        let mut next = count_fixture(8, 4, 0, false);
+        next.window_start_us = frame.window_end_us;
+        next.window_end_us = frame.window_end_us + 1;
+        renderer
+            .render_time_surface_accumulated(&next, Default::default(), 30_000, &mut perf)
+            .unwrap();
+        assert_eq!(read_preview_rgba(&renderer), surface);
+    }
+
+    #[test]
+    fn optional_gpu_timestamps_complete_without_a_gui_wait() {
+        let Some(state) = super::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut renderer =
+            super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+        let supported = renderer.gpu_timer.lock().unwrap().is_some();
+        renderer.gpu_timing_enabled = true;
+        let frame = count_fixture(8, 4, 20, false);
+        let mut perf = crate::preview_perf::PreviewPerfStats::default();
+        renderer
+            .render_count_accumulated(
+                &frame,
+                Default::default(),
+                PreviewMode::Intensity(Colormap::Grays),
+                &mut perf,
+            )
+            .unwrap();
+        renderer
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        if let Some(timer) = renderer.gpu_timer.lock().unwrap().as_mut() {
+            let samples = timer.collect();
+            assert_eq!(samples.len(), 1);
+            assert!(samples[0].as_nanos() > 0);
+        } else {
+            assert!(!supported);
+            eprintln!("TIMESTAMP_QUERY unsupported");
+        };
+    }
+
+    #[test]
+    #[ignore = "release CPU+GPU comparison; run explicitly with --release --ignored --nocapture"]
+    fn count_upload_performance_comparison() {
+        let Some(state) = super::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut renderer =
+            super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+        let mode = PreviewMode::Intensity(Colormap::Grays);
+        let mut perf = crate::preview_perf::PreviewPerfStats::default();
+        for (label, count, concentrated) in [
+            ("sparse", 1000, false),
+            ("dense", 1_000_000, false),
+            ("concentrated", 1_000_000, true),
+        ] {
+            let mut frame = count_fixture(1280, 720, count, concentrated);
+            for events in [true, false] {
+                let mut elapsed = Vec::new();
+                for iteration in 0..18 {
+                    frame.window_end_us += 1;
+                    let started = std::time::Instant::now();
+                    if events {
+                        renderer
+                            .render_count_accumulated(&frame, Default::default(), mode, &mut perf)
+                            .unwrap();
+                    } else {
+                        with_prepared_preview_frame(&frame, mode, 30_000, |prepared| {
+                            let payload = renderer.pack_payload(prepared);
+                            renderer
+                                .render_packed_payload(
+                                    payload,
+                                    Default::default(),
+                                    mode,
+                                    30_000,
+                                    &mut perf,
+                                )
+                                .unwrap();
+                        });
+                    }
+                    renderer
+                        .device()
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: None,
+                        })
+                        .unwrap();
+                    if iteration >= 3 {
+                        elapsed.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                elapsed.sort_by(f64::total_cmp);
+                eprintln!(
+                    "COUNT {label} events={events} median_ms={:.6} p95_ms={:.6} bytes={}",
+                    elapsed[elapsed.len() / 2],
+                    elapsed[elapsed.len() - 1],
+                    if events { count * 4 } else { 1280 * 720 * 2 }
+                );
+            }
+        }
+    }
+    #[test]
+    #[ignore = "release histogram request latency comparison; requires a GPU adapter"]
+    fn histogram_readback_performance_comparison() {
+        use crate::viewer_widget::PreviewHistogramRequest::Full;
+        use std::time::Instant;
+        let Some(state) = super::test_render_state() else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut renderer =
+            super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+        let module = renderer
+            .device()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("reference count histogram"),
+                source: wgpu::ShaderSource::Wgsl(super::COUNT_COMPUTE_SHADER.into()),
+            });
+        let layout = renderer
+            .device()
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&renderer.count_compute_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let pipeline =
+            renderer
+                .device()
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some("cs_histogram"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+        let bytes = (super::PREVIEW_HISTOGRAM_BINS * 4) as u64;
+        let readback = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mode = PreviewMode::Intensity(Colormap::Grays);
+        for (label, count) in [("sparse", 1000), ("dense", 1_000_000)] {
+            let frame = count_fixture(1280, 720, count, false);
+            renderer.ensure_count_accumulation(&frame, mode).unwrap();
+            renderer
+                .device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+            for synchronous in [true, false] {
+                let mut elapsed = Vec::new();
+                for iteration in 0..23 {
+                    let started = Instant::now();
+                    let mut histogram = if synchronous {
+                        let grid = renderer.dispatch_grid(1280 * 720);
+                        renderer.queue().write_buffer(
+                            &renderer.count_uniform_buffer,
+                            0,
+                            bytemuck::bytes_of(&super::count_preview_uniforms(
+                                mode,
+                                [1280, 720],
+                                Default::default(),
+                                count,
+                                grid.span,
+                            )),
+                        );
+                        let mut encoder = renderer
+                            .device()
+                            .create_command_encoder(&Default::default());
+                        encoder.clear_buffer(&renderer.count_histogram_buffer, 0, None);
+                        {
+                            let mut pass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: None,
+                                    timestamp_writes: None,
+                                });
+                            pass.set_pipeline(&pipeline);
+                            pass.set_bind_group(
+                                0,
+                                renderer.count_compute_bind_group.as_ref().unwrap(),
+                                &[],
+                            );
+                            pass.dispatch_workgroups(grid.x, grid.y, 1);
+                        }
+                        encoder.copy_buffer_to_buffer(
+                            &renderer.count_histogram_buffer,
+                            0,
+                            &readback,
+                            0,
+                            bytes,
+                        );
+                        renderer.queue().submit(Some(encoder.finish()));
+                        super::map_buffer_sync(
+                            renderer.device(),
+                            &readback,
+                            bytes,
+                            "reference histogram",
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .map(u64::from)
+                        .collect::<Vec<_>>()
+                    } else {
+                        renderer
+                            .compute_histogram(&frame, mode, 30_000, Full)
+                            .unwrap()
+                            .unwrap()
+                    };
+                    histogram.truncate(
+                        histogram
+                            .iter()
+                            .rposition(|&count| count != 0)
+                            .map_or(1, |index| index + 1),
+                    );
+                    if iteration >= 3 {
+                        elapsed.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    assert_eq!(histogram.iter().sum::<u64>(), 1280 * 720);
+                    assert_eq!(histogram, compute_frame_histogram(&frame, mode, 30_000));
+                }
+                elapsed.sort_by(f64::total_cmp);
+                eprintln!("HIST count={label} synchronous={synchronous} median_ms={:.6} p95_ms={:.6} p99_ms={:.6}", elapsed[10], elapsed[18], elapsed[19]);
+            }
+        }
+        let mut frame = count_fixture(1280, 720, 100_000, false);
+        for synchronous in [true, false] {
+            let mut elapsed = Vec::new();
+            let mut completion = Vec::new();
+            for iteration in 0..23 {
+                frame.window_end_us += 1;
+                let started = Instant::now();
+                renderer
+                    .compute_histogram(&frame, PreviewMode::TimeSurface, 30_000, Full)
+                    .unwrap();
+                if synchronous {
+                    renderer
+                        .device()
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: None,
+                        })
+                        .unwrap();
+                    assert!(renderer
+                        .compute_histogram(&frame, PreviewMode::TimeSurface, 30_000, Full)
+                        .unwrap()
+                        .is_some());
+                }
+                let call_ms = started.elapsed().as_secs_f64() * 1000.0;
+                // Drain outside the measured GUI call on the asynchronous path.
+                renderer
+                    .device()
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    })
+                    .unwrap();
+                assert!(renderer
+                    .compute_histogram(&frame, PreviewMode::TimeSurface, 30_000, Full)
+                    .unwrap()
+                    .is_some());
+                if iteration >= 3 {
+                    elapsed.push(call_ms);
+                    completion.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            elapsed.sort_by(f64::total_cmp);
+            completion.sort_by(f64::total_cmp);
+            eprintln!("HIST time_surface synchronous={synchronous} median_ms={:.6} p95_ms={:.6} p99_ms={:.6} completion_p95_ms={:.6}", elapsed[10], elapsed[18], elapsed[19], completion[18]);
         }
     }
 }
