@@ -1,0 +1,15 @@
+[package]
+name = "augur-template-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "template_plugin"
+crate-type = ["cdylib"]
+
+[dependencies]
+augur-plugin-api = { git = "https://github.com/muthmann/augur-rs.git", tag = "v3.0.0" }
+# For local development, replace the git dependency above with:
+# augur-plugin-api = { path = "../../augur-plugin-api" }
+serde_json = "1"

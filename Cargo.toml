@@ -9,6 +9,7 @@ members = [
   "augur-plugin-api",
   "augur-update",
 ]
+exclude = ["templates/plugin-repo"]
 resolver = "2"
 
 [workspace.package]
