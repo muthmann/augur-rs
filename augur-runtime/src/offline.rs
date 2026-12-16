@@ -16,9 +16,8 @@ use augur_core::{
 };
 use augur_event_types::{CompactEvent, ExternalTriggerEvent, FetchError};
 use augur_plugin_api::{
-    ExecutionContext, ExecutionMode, GlobalSettings, HostDatasetKind, Image2dV1, PluginInput,
-    PluginRuntimeRole, Series1dV1, TableColumnValues, TableDatasetV1, TableSchema,
-    CTX_GLOBAL_SETTINGS,
+    ExecutionContext, ExecutionMode, HostDatasetKind, Image2dV1, Series1dV1, StreamMetadata,
+    TableColumnValues, TableDatasetV1, TableSchema, CTX_STREAM_METADATA,
 };
 use image::{ImageFormat, RgbaImage};
 use serde::Deserialize;
@@ -287,13 +286,11 @@ pub fn run_offline_analysis(
     let total_windows =
         TimestampWindower::new(t_start_us, acq_time_us, last_event_ts_us).count() as u64;
 
-    let mut plugin_manager = match options.plugins_dir {
-        Some(path) => PluginManager::with_runtime_role(path, PluginRuntimeRole::OfflineAnalysis),
-        None => PluginManager::with_runtime_role(
-            crate::default_plugins_dir(),
-            PluginRuntimeRole::OfflineAnalysis,
-        ),
-    };
+    let mut plugin_manager = PluginManager::new(
+        options
+            .plugins_dir
+            .unwrap_or_else(crate::default_plugins_dir),
+    );
     plugin_manager.scan_and_load()?;
     validate_configured_offline_plugins(&plugin_manager, &options.config)?;
     apply_offline_plugin_config(&mut plugin_manager, &options.config)?;
@@ -304,9 +301,10 @@ pub fn run_offline_analysis(
     }
 
     let retained_history_needed = plugin_manager.records().iter().any(|record| {
-        record
-            .plugin()
-            .is_some_and(|plugin| plugin.enabled() && plugin.capabilities().retained_event_history)
+        record.enabled()
+            && record
+                .plugin()
+                .is_some_and(|plugin| plugin.capabilities().retained_event_history)
     });
 
     let mut event_store = PluginEventHistory::default();
@@ -342,21 +340,19 @@ pub fn run_offline_analysis(
         }
 
         context_data.clear();
-        publish_global_settings(
+        publish_stream_metadata(
             &mut context_data,
-            GlobalSettings {
-                nm_per_pixel: info.metadata.pixel_pitch_nm.unwrap_or(1.0),
+            StreamMetadata {
                 sensor_width: info.width,
                 sensor_height: info.height,
+                pixel_pitch_nm: info.metadata.pixel_pitch_nm.unwrap_or(1.0),
+                pixel_scale_calibrated: info.metadata.pixel_pitch_nm.is_some(),
                 acq_time_ms: acq_time_us.div_ceil(1_000),
                 event_store_budget_bytes: event_store.memory_budget_bytes(),
                 record_sensor_telemetry: false,
                 roi: Default::default(),
                 masked_pixels: Vec::new(),
-                // An offline pass replays a file. Any filtering the sensor did
-                // happened before that file existed, so there is no live state
-                // to mirror here.
-                event_filters: Default::default(),
+                active_filters: Vec::new(),
             },
         )?;
 
@@ -372,31 +368,14 @@ pub fn run_offline_analysis(
             history_cache: &history_cache,
             execution: &execution,
         };
-        for phase in [
-            PluginInput::FrameOnly,
-            PluginInput::RawEvents,
-            PluginInput::DerivedData,
-        ] {
-            for record in plugin_manager.records_mut() {
-                let Some(plugin) = record.plugin_mut() else {
-                    continue;
-                };
-                if plugin.enabled() && plugin.input_kind() == phase {
-                    plugin.process_frame(
-                        &frame,
-                        if phase == PluginInput::RawEvents {
-                            &raw_events
-                        } else {
-                            &[]
-                        },
-                        &pass,
-                        &mut analysis_output,
-                        &mut context_data,
-                        &mut persistent_context_data,
-                    );
-                }
-            }
-        }
+        plugin_manager.execute_pass(
+            &frame,
+            &raw_events,
+            &pass,
+            &mut analysis_output,
+            &mut context_data,
+            &mut persistent_context_data,
+        );
 
         processed_windows = processed_windows.saturating_add(1);
         progress(OfflineProgress {
@@ -427,15 +406,24 @@ fn apply_offline_plugin_config(
     config: &OfflineAnalysisConfig,
 ) -> Result<(), String> {
     for record in plugin_manager.records_mut() {
-        let Some(plugin) = record.plugin_mut() else {
-            continue;
-        };
-        let Some(plugin_config) = config.plugins.get(plugin.name()) else {
+        let plugin_id = record
+            .plugin()
+            .and_then(|plugin| plugin.id())
+            .map(str::to_owned);
+        let plugin_config = plugin_id
+            .as_deref()
+            .and_then(|id| config.plugins.get(id))
+            .or_else(|| config.plugins.get(record.name()))
+            .cloned();
+        let Some(plugin_config) = plugin_config else {
             continue;
         };
         if let Some(enabled) = plugin_config.enabled {
-            plugin.set_enabled(enabled);
+            record.set_enabled(enabled);
         }
+        let Some(plugin) = record.plugin_mut() else {
+            continue;
+        };
         for (key, value) in plugin_config.setting_values() {
             plugin.set_setting_value(&key, &toml_value_to_json(value)?)?;
         }
@@ -451,11 +439,13 @@ fn validate_configured_offline_plugins(
         if plugin_config.enabled == Some(false) {
             continue;
         }
-        let Some(record) = plugin_manager
-            .records()
-            .iter()
-            .find(|record| record.name() == name)
-        else {
+        let Some(record) = plugin_manager.records().iter().find(|record| {
+            record.name() == name
+                || record
+                    .plugin()
+                    .and_then(|plugin| plugin.id())
+                    .is_some_and(|id| id == name)
+        }) else {
             return Err(format!(
                 "offline analysis requires enabled plugin '{name}', but it was not found"
             ));
@@ -482,13 +472,13 @@ impl OfflinePluginConfig {
     }
 }
 
-fn publish_global_settings(
+fn publish_stream_metadata(
     context_data: &mut HashMap<String, Vec<u8>>,
-    global_settings: GlobalSettings,
+    metadata: StreamMetadata,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(&global_settings)
-        .map_err(|err| format!("serializing global settings failed: {err}"))?;
-    context_data.insert(CTX_GLOBAL_SETTINGS.to_owned(), bytes);
+    let bytes = serde_json::to_vec(&metadata)
+        .map_err(|err| format!("serializing stream metadata failed: {err}"))?;
+    context_data.insert(CTX_STREAM_METADATA.to_owned(), bytes);
     Ok(())
 }
 
@@ -545,12 +535,12 @@ fn export_outputs_to_tmp(
 ) -> Result<Vec<PathBuf>, String> {
     let mut exported = Vec::new();
     for record in plugin_manager.records_mut() {
+        if !record.enabled() {
+            continue;
+        }
         let Some(plugin) = record.plugin_mut() else {
             continue;
         };
-        if !plugin.enabled() {
-            continue;
-        }
         let registry = plugin.host_views()?;
         for descriptor in registry.datasets {
             if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
@@ -563,26 +553,25 @@ fn export_outputs_to_tmp(
             let dataset_slug = slugify(&descriptor.id);
             let path = match &descriptor.kind {
                 HostDatasetKind::TableV1(schema) => {
-                    let dataset: TableDatasetV1 =
-                        serde_json::from_slice(&bytes).map_err(|err| {
-                            format!("table dataset {} JSON is invalid: {err}", descriptor.id)
-                        })?;
+                    let dataset = TableDatasetV1::from_bytes(&bytes).map_err(|err| {
+                        format!("table dataset {} is invalid: {err}", descriptor.id)
+                    })?;
                     dataset.validate_against_schema(schema)?;
                     let path = output_dir.join(format!("{plugin_slug}__{dataset_slug}.csv"));
                     export_table_csv_to_path(&path, schema, &dataset)?;
                     path
                 }
                 HostDatasetKind::Image2dV1 => {
-                    let dataset: Image2dV1 = serde_json::from_slice(&bytes).map_err(|err| {
-                        format!("image dataset {} JSON is invalid: {err}", descriptor.id)
+                    let dataset = Image2dV1::from_bytes(&bytes).map_err(|err| {
+                        format!("image dataset {} is invalid: {err}", descriptor.id)
                     })?;
                     let path = output_dir.join(format!("{plugin_slug}__{dataset_slug}.png"));
                     export_image_to_path(&path, &dataset)?;
                     path
                 }
                 HostDatasetKind::Series1dV1 => {
-                    let dataset: Series1dV1 = serde_json::from_slice(&bytes).map_err(|err| {
-                        format!("series dataset {} JSON is invalid: {err}", descriptor.id)
+                    let dataset = Series1dV1::from_bytes(&bytes).map_err(|err| {
+                        format!("series dataset {} is invalid: {err}", descriptor.id)
                     })?;
                     let path = output_dir.join(format!("{plugin_slug}__{dataset_slug}.json"));
                     let file = File::create(&path)
@@ -950,12 +939,10 @@ mod tests {
         drop(unsafe { Box::from_raw(instance.cast::<ExportProbe>()) });
     }
 
-    unsafe extern "C" fn export_probe_enabled(_: *const std::ffi::c_void) -> bool {
-        true
-    }
-
     fn export_probe() -> crate::ManagedPlugin {
-        use augur_plugin_api::{HostDatasetDescriptor, HostViewRegistry, Series1dLine};
+        use augur_plugin_api::{
+            HostDatasetDescriptor, HostViewRegistry, PluginInput, Series1dLine,
+        };
         let registry = HostViewRegistry {
             datasets: vec![HostDatasetDescriptor {
                 id: "probe".into(),
@@ -980,17 +967,18 @@ mod tests {
         };
         let mut vtable = crate::tests::test_vtable();
         vtable.process_frame = export_probe_process;
-        vtable.enabled = export_probe_enabled;
         vtable.destroy = export_probe_destroy;
         vtable.host_views = export_probe_registry;
         vtable.host_view_dataset = export_probe_dataset;
-        crate::tests::test_fixture_plugin(
+        let mut record = crate::tests::test_fixture_plugin(
             "export-probe",
             Box::into_raw(Box::new(probe)).cast(),
             vtable,
             PluginInput::RawEvents,
             Default::default(),
-        )
+        );
+        record.set_enabled(true);
+        record
     }
 
     #[test]
@@ -1005,10 +993,7 @@ mod tests {
         let mut forward = OfflineInput::open(&path).unwrap();
         let mut exports = Vec::new();
         for optimized in [false, true] {
-            let mut manager = PluginManager::with_runtime_role(
-                root.join("plugins"),
-                PluginRuntimeRole::OfflineAnalysis,
-            );
+            let mut manager = PluginManager::new(root.join("plugins"));
             manager.records.push(export_probe());
             let mut context = HashMap::new();
             let mut persistent = HashMap::new();

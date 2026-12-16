@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, UnsafeCell},
-    collections::{HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     ffi::c_void,
     fs,
     ops::Range,
@@ -25,21 +26,21 @@ pub use offline::{
 use augur_core::{
     analysis::{
         AnalysisOutput, AnalysisSeverity as CoreSeverity, AnalysisWarning, MarkerOverlayItem,
-        MarkerShape, Overlay, Pixel, SubpixelMarker,
+        MarkerShape, Overlay,
     },
     pipeline::{LiveEventFrameBatch, LiveEventSource, PreviewFrame},
 };
 use augur_event_types::{BackpressureBehavior, CursorId, CursorPolicy};
 use augur_plugin_api::{
-    AnalysisSeverity, ExecutionContext, FfiCdEvent, FfiColorRgba, FfiEventFrame,
-    FfiEventStoreHandle, FfiMarkerOverlayItem, FfiMarkerShape, FfiOutputCallbacks, FfiPixel,
-    FfiPluginContext, FfiPluginControlContext, FfiPreviewFrame, FfiSlice, FfiString,
-    FfiSubpixelMarker, HostCommand, HostCommandReply, HostCommandRequest, HostDatasetDescriptor,
-    HostDatasetKind, HostViewRegistry, Image2dV1, PluginCapabilities, PluginControlInbox,
-    PluginControlSnapshot, PluginDiscontinuity, PluginEntry, PluginInput, PluginRuntimeRole,
-    PluginServiceOutcome, PluginServiceReply, PluginServiceRequest, PluginStateKind, PluginVTable,
-    Series1dV1, SettingsSchema, StatusEntry, TableDatasetV1, CTX_SENSOR_MONITORING,
-    PLUGIN_ABI_VERSION, PLUGIN_ENTRY_SYMBOL,
+    AnalysisSeverity, ExecutionContext, FfiCdEvent, FfiEventFrame, FfiEventStoreHandle,
+    FfiMarkerOverlayItem, FfiOutputCallbacks, FfiPluginContext, FfiPluginControlContext,
+    FfiPreviewFrame, FfiSlice, FfiString, HostCommand, HostCommandReply, HostCommandRequest,
+    HostDatasetDescriptor, HostDatasetKind, HostViewRegistry, Image2dV1,
+    MarkerShape as AbiMarkerShape, PluginActionRequest, PluginCapabilities, PluginControlInbox,
+    PluginControlSnapshot, PluginControlVTable, PluginDiscontinuity, PluginEntry, PluginInput,
+    PluginServiceOutcome, PluginServiceReply, PluginServiceRequest, PluginVTable, Series1dV1,
+    SettingKind, SettingsSchema, StatusEntry, TableDatasetV1, CTX_SENSOR_MONITORING,
+    CTX_STREAM_METADATA, PLUGIN_ABI_VERSION, PLUGIN_ENTRY_SYMBOL,
 };
 use libloading::Library;
 use serde::Deserialize;
@@ -50,16 +51,36 @@ const MIN_PLAUSIBLE_FUNCTION_POINTER: usize = 4096;
 const DEFAULT_EVENT_HISTORY_BUDGET_BYTES: usize = 100 * 1024 * 1024;
 const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone)]
-pub struct LivePluginState {
+/// Host-published UI snapshot for one managed plugin owned by the worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginUiDescriptor {
+    pub index: usize,
     pub name: String,
+    pub id: Option<String>,
+    pub description: String,
+    pub domain: String,
+    pub version: String,
+    pub phase_label: &'static str,
+    pub status_label: &'static str,
+    pub load_error: Option<String>,
     pub enabled: bool,
-    pub settings: Vec<(String, Value)>,
+    pub input_kind: PluginInput,
+    pub capabilities: PluginCapabilities,
+    pub dependencies: Vec<String>,
+    pub declared_host_commands: Vec<String>,
+    pub settings_schema: SettingsSchema,
+    pub setting_values: HashMap<String, Value>,
+    pub status_entries: Vec<StatusEntry>,
+    pub has_control_extension: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct LivePluginStateSnapshot {
-    pub plugins: Vec<LivePluginState>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePluginActionOutcome {
+    pub plugin_index: usize,
+    pub plugin_name: String,
+    pub request_id: u64,
+    pub action_id: String,
+    pub result: Result<(), String>,
 }
 
 /// A host-view dataset decoded once on the worker thread. Payloads are
@@ -81,19 +102,16 @@ pub fn decode_dataset_snapshot(
 ) -> Result<HostDatasetSnapshot, String> {
     match &descriptor.kind {
         HostDatasetKind::TableV1(schema) => {
-            let dataset: TableDatasetV1 = serde_json::from_slice(bytes)
-                .map_err(|err| format!("table dataset JSON is invalid: {err}"))?;
+            let dataset = TableDatasetV1::from_bytes(bytes)?;
             dataset.validate_against_schema(schema)?;
             Ok(HostDatasetSnapshot::Table(Arc::new(dataset)))
         }
         HostDatasetKind::Image2dV1 => {
-            let dataset: Image2dV1 = serde_json::from_slice(bytes)
-                .map_err(|err| format!("image dataset JSON is invalid: {err}"))?;
+            let dataset = Image2dV1::from_bytes(bytes)?;
             Ok(HostDatasetSnapshot::Image2d(Arc::new(dataset)))
         }
         HostDatasetKind::Series1dV1 => {
-            let dataset: Series1dV1 = serde_json::from_slice(bytes)
-                .map_err(|err| format!("series dataset JSON is invalid: {err}"))?;
+            let dataset = Series1dV1::from_bytes(bytes)?;
             Ok(HostDatasetSnapshot::Series1d(Arc::new(dataset)))
         }
     }
@@ -213,9 +231,6 @@ pub struct LiveAnalysisResult {
     /// freshness from receive order.
     pub host_snapshot_sequence: u64,
     pub host_snapshots: Vec<LivePluginHostSnapshot>,
-    /// Highest host action request id that was visible on the persistent bus
-    /// while this job ran. The GUI retires delivered requests up to this id.
-    pub action_request_watermark: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +254,7 @@ pub struct LivePluginControlStatus {
 pub struct LiveControlResult {
     pub epoch: u64,
     pub execution: ExecutionContext,
+    pub ui_descriptors: Vec<PluginUiDescriptor>,
     pub plugins: Vec<LivePluginControlStatus>,
     /// Worker-local monotonic order for `host_snapshots` across both result
     /// channels.
@@ -247,7 +263,10 @@ pub struct LiveControlResult {
     /// datasets even when no camera preview frames are being analyzed.
     pub host_snapshots: Vec<LivePluginHostSnapshot>,
     pub host_requests: Vec<RoutedHostCommandRequest>,
+    pub action_outcomes: Vec<LivePluginActionOutcome>,
     pub warnings: Vec<String>,
+    pub event_store_usage_bytes: usize,
+    pub event_store_frame_count: usize,
 }
 
 /// Queue counters for overload diagnostics. A worker retains at most one pending
@@ -531,30 +550,50 @@ impl LiveAnalysisWorker {
         }
     }
 
-    pub fn configure(
-        &self,
-        epoch: u64,
-        snapshot: LivePluginStateSnapshot,
-        reason: PluginDiscontinuity,
-    ) {
-        let _ = self.inbox.send(LiveAnalysisCommand::Configure {
+    pub fn set_plugin_enabled(&self, index: usize, enabled: bool, epoch: u64) {
+        let _ = self.inbox.send(LiveAnalysisCommand::SetPluginEnabled {
             epoch,
-            snapshot,
-            reason,
+            index,
+            enabled,
         });
     }
 
-    pub fn reload_plugins(
-        &self,
-        epoch: u64,
-        snapshot: LivePluginStateSnapshot,
-        reason: PluginDiscontinuity,
-    ) {
-        let _ = self.inbox.send(LiveAnalysisCommand::Reload {
+    pub fn set_plugin_setting(&self, index: usize, key: String, value: Value, epoch: u64) {
+        let _ = self.inbox.send(LiveAnalysisCommand::SetPluginSetting {
             epoch,
-            snapshot,
-            reason,
+            index,
+            key,
+            value,
         });
+    }
+
+    pub fn invoke_plugin_action(
+        &self,
+        index: usize,
+        request: PluginActionRequest,
+        execution: ExecutionContext,
+    ) {
+        let _ = self.inbox.send(LiveAnalysisCommand::InvokePluginAction {
+            index,
+            request,
+            execution,
+        });
+    }
+
+    pub fn scan_plugins(&self, epoch: u64) {
+        let _ = self.inbox.send(LiveAnalysisCommand::ScanPlugins { epoch });
+    }
+
+    pub fn reload_plugin(&self, index: usize, epoch: u64) {
+        let _ = self
+            .inbox
+            .send(LiveAnalysisCommand::ReloadPlugin { epoch, index });
+    }
+
+    pub fn reset_plugin(&self, index: usize, epoch: u64) {
+        let _ = self
+            .inbox
+            .send(LiveAnalysisCommand::ResetPlugin { epoch, index });
     }
 
     pub fn analyze(&self, job: LiveAnalysisJob) {
@@ -628,7 +667,8 @@ pub struct LiveAnalysisJob {
     /// Defaults to fail-closed (replay, no effects); the dispatching host
     /// sets `LiveCapture` + effects for the active live-capture worker only.
     pub execution: ExecutionContext,
-    pub global_settings_json: Option<Vec<u8>>,
+    /// Serialized `StreamMetadata` for this frame pass.
+    pub stream_metadata_json: Option<Vec<u8>>,
     /// Serialized `SensorMonitoringV1` for this frame, when the host is
     /// streaming from a camera that can measure it. `None` on replay and any
     /// source without a monitoring block.
@@ -642,9 +682,6 @@ pub struct LiveAnalysisJob {
     /// Host-authored upserts (`Some`) and removals (`None`) since the last
     /// dispatched job, applied on top of the worker's persistent map.
     pub persistent_updates: HashMap<String, Option<Vec<u8>>>,
-    /// Highest host action request id published into this job's bus view.
-    /// Echoed back through [`LiveAnalysisResult::action_request_watermark`].
-    pub action_request_watermark: u64,
 }
 
 impl LiveAnalysisJob {
@@ -655,16 +692,15 @@ impl LiveAnalysisJob {
             epoch,
             frame,
             execution,
-            global_settings_json,
+            stream_metadata_json,
             sensor_monitoring_json,
             persistent_seed,
             persistent_updates,
-            action_request_watermark,
         } = next;
         self.epoch = epoch;
         self.frame = frame;
         self.execution = execution;
-        self.global_settings_json = global_settings_json;
+        self.stream_metadata_json = stream_metadata_json;
         self.sensor_monitoring_json = sensor_monitoring_json;
         if persistent_seed.is_some() {
             // A newer full snapshot already contains every older update.
@@ -673,7 +709,6 @@ impl LiveAnalysisJob {
         } else {
             self.persistent_updates.extend(persistent_updates);
         }
-        self.action_request_watermark = self.action_request_watermark.max(action_request_watermark);
     }
 
     /// Applies this job's persistent-bus seed/updates to the worker map.
@@ -696,15 +731,32 @@ impl LiveAnalysisJob {
 
 #[derive(Debug)]
 enum LiveAnalysisCommand {
-    Configure {
+    SetPluginEnabled {
         epoch: u64,
-        snapshot: LivePluginStateSnapshot,
-        reason: PluginDiscontinuity,
+        index: usize,
+        enabled: bool,
     },
-    Reload {
+    SetPluginSetting {
         epoch: u64,
-        snapshot: LivePluginStateSnapshot,
-        reason: PluginDiscontinuity,
+        index: usize,
+        key: String,
+        value: Value,
+    },
+    InvokePluginAction {
+        index: usize,
+        request: PluginActionRequest,
+        execution: ExecutionContext,
+    },
+    ScanPlugins {
+        epoch: u64,
+    },
+    ReloadPlugin {
+        epoch: u64,
+        index: usize,
+    },
+    ResetPlugin {
+        epoch: u64,
+        index: usize,
     },
     Discontinuity {
         epoch: u64,
@@ -1115,6 +1167,7 @@ impl PluginSpec {
 pub struct DynPlugin {
     _lib: Library,
     vtable: PluginVTable,
+    control_vtable: Option<PluginControlVTable>,
     instance: *mut c_void,
     manifest: PluginManifest,
     cached_name: String,
@@ -1122,12 +1175,10 @@ pub struct DynPlugin {
     cached_schema: SettingsSchema,
     cached_dependencies: Vec<String>,
     input_kind: PluginInput,
-    state_kind: PluginStateKind,
     capabilities: PluginCapabilities,
     cached_setting_values: HashMap<String, CachedSettingValue>,
     cached_status_entries: Option<CachedStatusEntries>,
     schema_fetched_at: Option<Instant>,
-    ui_dirty: bool,
 }
 
 impl DynPlugin {
@@ -1139,6 +1190,8 @@ impl DynPlugin {
         let entry = unsafe { lib.get::<PluginEntry>(b"augur_plugin_vtable\0") }
             .map_err(|err| format!("loading symbol {PLUGIN_ENTRY_SYMBOL} failed: {err}"))?;
         let vtable = validate_plugin_vtable(unsafe { entry() })?;
+        let control_vtable =
+            (!vtable.control_vtable.is_null()).then(|| unsafe { *vtable.control_vtable });
         let instance = unsafe { (vtable.create)() };
         if instance.is_null() {
             return Err("plugin create() returned a null instance".into());
@@ -1147,6 +1200,7 @@ impl DynPlugin {
         let mut plugin = Self {
             _lib: lib,
             vtable,
+            control_vtable,
             instance,
             manifest: manifest.clone(),
             cached_name: String::new(),
@@ -1154,12 +1208,10 @@ impl DynPlugin {
             cached_schema: SettingsSchema::default(),
             cached_dependencies: Vec::new(),
             input_kind: PluginInput::FrameOnly,
-            state_kind: PluginStateKind::default(),
             capabilities: PluginCapabilities::default(),
             cached_setting_values: HashMap::new(),
             cached_status_entries: None,
             schema_fetched_at: None,
-            ui_dirty: false,
         };
         if let Err(err) = plugin.refresh_cached_metadata() {
             unsafe {
@@ -1181,7 +1233,6 @@ impl DynPlugin {
             .unwrap_or_default();
         let schema = self.read_json(self.vtable.settings_schema)?;
         let input_kind = unsafe { (self.vtable.input_kind)(self.instance) };
-        let state_kind = unsafe { (self.vtable.plugin_state_kind)(self.instance) };
         let capabilities = unsafe { (self.vtable.capabilities)(self.instance) };
         let dependency_count = unsafe { (self.vtable.num_dependencies)(self.instance) };
         let mut dependencies = Vec::with_capacity(dependency_count);
@@ -1196,7 +1247,6 @@ impl DynPlugin {
         self.cached_schema = schema;
         self.cached_dependencies = dependencies;
         self.input_kind = input_kind;
-        self.state_kind = state_kind;
         self.capabilities = capabilities;
         self.invalidate_ui_cache();
         Ok(())
@@ -1252,12 +1302,12 @@ impl DynPlugin {
         self.input_kind
     }
 
-    pub fn plugin_state_kind(&self) -> PluginStateKind {
-        self.state_kind
-    }
-
     pub fn capabilities(&self) -> PluginCapabilities {
         self.capabilities
+    }
+
+    pub fn has_control_extension(&self) -> bool {
+        self.control_vtable.is_some()
     }
 
     pub fn dependencies(&self) -> &[String] {
@@ -1286,29 +1336,11 @@ impl DynPlugin {
         Ok(())
     }
 
-    pub fn enabled(&self) -> bool {
-        unsafe { (self.vtable.enabled)(self.instance) }
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        let changed = self.enabled() != enabled;
-        unsafe {
-            (self.vtable.set_enabled)(self.instance, enabled);
-        }
-        self.invalidate_ui_cache();
-        self.ui_dirty |= changed;
-    }
-
-    pub fn set_runtime_role(&mut self, role: PluginRuntimeRole) {
-        unsafe { (self.vtable.set_runtime_role)(self.instance, role) };
-    }
-
     pub fn reset(&mut self) {
         unsafe {
             (self.vtable.reset)(self.instance);
         }
         self.invalidate_ui_cache();
-        self.ui_dirty = false;
     }
 
     pub fn on_discontinuity(&mut self, reason: PluginDiscontinuity) {
@@ -1316,7 +1348,38 @@ impl DynPlugin {
             (self.vtable.on_discontinuity)(self.instance, reason);
         }
         self.invalidate_ui_cache();
-        self.ui_dirty = false;
+    }
+
+    pub fn on_action(
+        &mut self,
+        request: &PluginActionRequest,
+        execution: &ExecutionContext,
+    ) -> Result<(), String> {
+        let json = serde_json::to_vec(request)
+            .map_err(|err| format!("serializing action request failed: {err}"))?;
+        let mut out_ptr = std::ptr::null();
+        let mut out_len = 0usize;
+        let ok = unsafe {
+            (self.vtable.on_action)(
+                self.instance,
+                FfiSlice::from_slice(&json),
+                execution.as_ffi(),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        self.invalidate_ui_cache();
+        if ok {
+            Ok(())
+        } else {
+            let bytes = unsafe { bytes_from_out_ptr(out_ptr, out_len) };
+            let message = String::from_utf8_lossy(bytes).into_owned();
+            if message.is_empty() {
+                Err(format!("action '{}' failed", request.action_id))
+            } else {
+                Err(message)
+            }
+        }
     }
 
     pub fn get_setting_value(&self, key: &str) -> Result<Option<Value>, String> {
@@ -1370,13 +1433,26 @@ impl DynPlugin {
         };
         if updated {
             self.invalidate_ui_cache();
-            self.ui_dirty = true;
         }
         Ok(updated)
     }
 
-    pub fn is_dirty(&self) -> bool {
-        self.ui_dirty
+    fn snapshot_setting_values(&mut self) -> HashMap<String, Value> {
+        let keys: Vec<String> = self
+            .cached_schema
+            .sections
+            .iter()
+            .flat_map(|section| &section.items)
+            .filter(|item| !matches!(item.kind, SettingKind::Button { .. }))
+            .map(|item| item.key.clone())
+            .collect();
+        let mut values = HashMap::with_capacity(keys.len());
+        for key in keys {
+            if let Ok(Some(value)) = self.get_setting_value_cached(&key) {
+                values.insert(key, value);
+            }
+        }
+        values
     }
 
     pub fn status_entries(&self) -> Result<Vec<StatusEntry>, String> {
@@ -1467,14 +1543,11 @@ impl DynPlugin {
         };
         let mut callbacks = FfiOutputCallbacks {
             ctx: (&mut output_bridge as *mut OutputBridge).cast(),
-            add_highlight_pixels,
-            add_crosshair_markers,
             add_marker_overlay,
             add_warning,
         };
         let mut plugin_context = FfiPluginContext {
             ctx: (&mut context_bridge as *mut ContextBridge).cast(),
-            raw_events: FfiSlice::from_slice(raw_events),
             publish: publish_context_value,
             get: get_context_value,
             publish_persistent: publish_persistent_context_value,
@@ -1489,7 +1562,6 @@ impl DynPlugin {
             oldest_timestamp_us: oldest_timestamp_callback,
         };
 
-        self.ui_dirty = false;
         unsafe {
             (self.vtable.process_frame)(
                 self.instance,
@@ -1506,6 +1578,9 @@ impl DynPlugin {
         inbox: &PluginControlInbox,
         execution: &ExecutionContext,
     ) -> Result<ControlEmissions, String> {
+        let Some(control) = self.control_vtable.as_ref() else {
+            return Ok(ControlEmissions::default());
+        };
         let inbox_json = serde_json::to_vec(inbox)
             .map_err(|err| format!("serializing control inbox failed: {err}"))?;
         let mut emissions = ControlEmissions::default();
@@ -1519,7 +1594,7 @@ impl DynPlugin {
             emit_service_request,
             emit_host_command,
         };
-        unsafe { (self.vtable.process_control)(self.instance, &mut context) };
+        unsafe { (control.process_control)(self.instance, &mut context) };
         Ok(emissions)
     }
 
@@ -1528,12 +1603,19 @@ impl DynPlugin {
         request: &PluginServiceRequest,
         execution: &ExecutionContext,
     ) -> Result<PluginServiceReply, String> {
+        let Some(control) = self.control_vtable.as_ref() else {
+            return Ok(rejected_service_reply(
+                request,
+                "unsupported_service",
+                format!("service '{}' is not supported", request.service),
+            ));
+        };
         let json = serde_json::to_vec(request)
             .map_err(|err| format!("serializing service request failed: {err}"))?;
         let mut out_ptr = std::ptr::null();
         let mut out_len = 0usize;
         unsafe {
-            (self.vtable.handle_service_request)(
+            (control.handle_service_request)(
                 self.instance,
                 FfiSlice::from_slice(&json),
                 execution.as_ffi(),
@@ -1547,7 +1629,10 @@ impl DynPlugin {
     }
 
     fn control_snapshots(&self) -> Result<Vec<PluginControlSnapshot>, String> {
-        self.read_json(self.vtable.control_snapshots)
+        let Some(control) = self.control_vtable.as_ref() else {
+            return Ok(Vec::new());
+        };
+        self.read_json(control.control_snapshots)
     }
 }
 
@@ -1610,7 +1695,33 @@ fn validate_plugin_vtable(vtable_ptr: *const PluginVTable) -> Result<PluginVTabl
         );
     }
 
+    if !vtable.control_vtable.is_null() {
+        validate_plugin_control_vtable(vtable.control_vtable)?;
+    }
+
     Ok(vtable)
+}
+
+fn validate_plugin_control_vtable(vtable_ptr: *const PluginControlVTable) -> Result<(), String> {
+    let expected_size = std::mem::size_of::<PluginControlVTable>();
+    let reported_size = unsafe { (*vtable_ptr).vtable_size };
+    if reported_size != expected_size {
+        return Err(format!(
+            "plugin control vtable size mismatch (plugin: {reported_size}, host: {expected_size}) — \
+             rebuild the plugin against the current augur-plugin-api"
+        ));
+    }
+
+    let control = unsafe { *vtable_ptr };
+    if !plugin_control_vtable_looks_plausible(&control) {
+        return Err(
+            "plugin control vtable contains invalid function pointers — rebuild the plugin against \
+             the current augur-plugin-api"
+                .into(),
+        );
+    }
+
+    Ok(())
 }
 
 fn plugin_vtable_looks_plausible(vtable: &PluginVTable) -> bool {
@@ -1619,20 +1730,14 @@ fn plugin_vtable_looks_plausible(vtable: &PluginVTable) -> bool {
         vtable.destroy as usize,
         vtable.name as usize,
         vtable.description as usize,
-        vtable.enabled as usize,
-        vtable.set_enabled as usize,
-        vtable.set_runtime_role as usize,
         vtable.reset as usize,
         vtable.on_discontinuity as usize,
         vtable.input_kind as usize,
         vtable.capabilities as usize,
-        vtable.plugin_state_kind as usize,
         vtable.num_dependencies as usize,
         vtable.dependency as usize,
         vtable.process_frame as usize,
-        vtable.process_control as usize,
-        vtable.handle_service_request as usize,
-        vtable.control_snapshots as usize,
+        vtable.on_action as usize,
         vtable.settings_schema as usize,
         vtable.get_setting as usize,
         vtable.set_setting as usize,
@@ -1640,6 +1745,16 @@ fn plugin_vtable_looks_plausible(vtable: &PluginVTable) -> bool {
         vtable.host_views as usize,
         vtable.host_view_dataset as usize,
         vtable.host_view_dataset_generation as usize,
+    ]
+    .into_iter()
+    .all(|address| address >= MIN_PLAUSIBLE_FUNCTION_POINTER)
+}
+
+fn plugin_control_vtable_looks_plausible(vtable: &PluginControlVTable) -> bool {
+    [
+        vtable.process_control as usize,
+        vtable.handle_service_request as usize,
+        vtable.control_snapshots as usize,
     ]
     .into_iter()
     .all(|address| address >= MIN_PLAUSIBLE_FUNCTION_POINTER)
@@ -1657,6 +1772,7 @@ pub struct ManagedPlugin {
     spec: PluginSpec,
     plugin: Option<DynPlugin>,
     load_error: Option<String>,
+    enabled: bool,
 }
 
 impl ManagedPlugin {
@@ -1670,6 +1786,30 @@ impl ManagedPlugin {
 
     pub fn load_error(&self) -> Option<&str> {
         self.load_error.as_deref()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled && self.plugin.is_some()
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) -> bool {
+        if self.plugin.is_none() {
+            let changed = self.enabled;
+            self.enabled = false;
+            return changed;
+        }
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        if let Some(plugin) = self.plugin.as_mut() {
+            if enabled {
+                plugin.invalidate_ui_cache();
+            } else {
+                plugin.on_discontinuity(PluginDiscontinuity::Disabled);
+            }
+        }
+        true
     }
 
     pub fn name(&self) -> &str {
@@ -1733,19 +1873,13 @@ impl ManagedPlugin {
 pub struct PluginManager {
     plugins_dir: PathBuf,
     records: Vec<ManagedPlugin>,
-    runtime_role: PluginRuntimeRole,
 }
 
 impl PluginManager {
     pub fn new(plugins_dir: PathBuf) -> Self {
-        Self::with_runtime_role(plugins_dir, PluginRuntimeRole::UiMirror)
-    }
-
-    pub fn with_runtime_role(plugins_dir: PathBuf, runtime_role: PluginRuntimeRole) -> Self {
         Self {
             plugins_dir,
             records: Vec::new(),
-            runtime_role,
         }
     }
 
@@ -1769,6 +1903,13 @@ impl PluginManager {
         fs::create_dir_all(&self.plugins_dir)
             .map_err(|err| format!("creating plugin directory failed: {err}"))?;
 
+        let previously_enabled: HashSet<PathBuf> = self
+            .records
+            .iter()
+            .filter(|record| record.enabled())
+            .map(|record| record.spec.entry_dir.clone())
+            .collect();
+
         let mut records = Vec::new();
         let entries = fs::read_dir(&self.plugins_dir)
             .map_err(|err| format!("reading plugin directory failed: {err}"))?;
@@ -1778,7 +1919,7 @@ impl PluginManager {
             if !path.is_dir() {
                 continue;
             }
-            records.push(load_record(path, self.runtime_role));
+            records.push(load_record(path));
         }
 
         let mut id_counts = HashMap::new();
@@ -1797,9 +1938,13 @@ impl PluginManager {
                 .map(str::to_owned);
             if let Some(id) = duplicate_id {
                 record.plugin = None;
+                record.enabled = false;
                 record.load_error = Some(format!(
                     "duplicate stable plugin id `{id}`; every control-plane participant must have a unique manifest id"
                 ));
+            } else if record.plugin.is_some() && previously_enabled.contains(&record.spec.entry_dir)
+            {
+                record.enabled = true;
             }
         }
         records.sort_by_key(|record| record.name().to_ascii_lowercase());
@@ -1811,14 +1956,322 @@ impl PluginManager {
         let Some(record) = self.records.get_mut(index) else {
             return Err(format!("plugin index {index} is out of range"));
         };
-        let refreshed = load_record(record.spec.entry_dir.clone(), self.runtime_role);
+        let was_enabled = record.enabled();
+        let mut refreshed = load_record(record.spec.entry_dir.clone());
         let result = match &refreshed.load_error {
             Some(err) => Err(err.clone()),
-            None => Ok(()),
+            None => {
+                refreshed.enabled = was_enabled && refreshed.plugin.is_some();
+                Ok(())
+            }
         };
         *record = refreshed;
         result
     }
+
+    pub fn set_plugin_enabled(&mut self, index: usize, enabled: bool) -> Result<bool, String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        if enabled && record.plugin.is_none() {
+            return Err(format!("plugin '{}' is not loaded", record.name()));
+        }
+        Ok(record.set_enabled(enabled))
+    }
+
+    pub fn set_plugin_setting(
+        &mut self,
+        index: usize,
+        key: &str,
+        value: &Value,
+    ) -> Result<bool, String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        let plugin_name = record.name().to_owned();
+        let Some(plugin) = record.plugin_mut() else {
+            return Err(format!("plugin '{plugin_name}' is not loaded"));
+        };
+        let updated = plugin.set_setting_value(key, value)?;
+        if updated {
+            plugin.on_discontinuity(PluginDiscontinuity::SettingsChanged);
+        }
+        Ok(updated)
+    }
+
+    pub fn invoke_plugin_action(
+        &mut self,
+        index: usize,
+        request: &PluginActionRequest,
+        execution: &ExecutionContext,
+    ) -> Result<(), String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        let plugin_name = record.name().to_owned();
+        let Some(plugin) = record.plugin_mut() else {
+            return Err(format!("plugin '{plugin_name}' is not loaded"));
+        };
+        plugin.on_action(request, execution)
+    }
+
+    pub fn reset_plugin(&mut self, index: usize) -> Result<(), String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        let plugin_name = record.name().to_owned();
+        let Some(plugin) = record.plugin_mut() else {
+            return Err(format!("plugin '{plugin_name}' is not loaded"));
+        };
+        plugin.reset();
+        Ok(())
+    }
+
+    pub fn ui_descriptors(&mut self, warnings: &mut Vec<String>) -> Vec<PluginUiDescriptor> {
+        self.records
+            .iter_mut()
+            .enumerate()
+            .map(|(index, record)| {
+                let enabled = record.enabled();
+                let name = record.name().to_owned();
+                let description = record.description().to_owned();
+                let domain = record.domain().to_owned();
+                let version = record.version().to_owned();
+                let phase_label = record.phase_label();
+                let status_label = record.status_label();
+                let load_error = record.load_error().map(str::to_owned);
+                let (
+                    id,
+                    input_kind,
+                    capabilities,
+                    dependencies,
+                    declared_host_commands,
+                    settings_schema,
+                    setting_values,
+                    status_entries,
+                    has_control_extension,
+                ) = if let Some(plugin) = record.plugin_mut() {
+                    if let Err(err) = plugin.refresh_settings_schema_if_stale() {
+                        warnings.push(format!("reading schema from {name} failed: {err}"));
+                    }
+                    let id = plugin.id().map(str::to_owned);
+                    let input_kind = plugin.input_kind();
+                    let capabilities = plugin.capabilities();
+                    let dependencies = plugin.dependencies().to_vec();
+                    let declared_host_commands = plugin.declared_host_commands().to_vec();
+                    let settings_schema = plugin.settings_schema().clone();
+                    let setting_values = plugin.snapshot_setting_values();
+                    let status_entries = match plugin.status_entries_cached() {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            warnings.push(format!("reading status from {name} failed: {err}"));
+                            Vec::new()
+                        }
+                    };
+                    let has_control_extension = plugin.has_control_extension();
+                    (
+                        id,
+                        input_kind,
+                        capabilities,
+                        dependencies,
+                        declared_host_commands,
+                        settings_schema,
+                        setting_values,
+                        status_entries,
+                        has_control_extension,
+                    )
+                } else {
+                    (
+                        record.spec.manifest.as_ref().and_then(|m| m.id.clone()),
+                        PluginInput::FrameOnly,
+                        PluginCapabilities::default(),
+                        Vec::new(),
+                        record
+                            .spec
+                            .manifest
+                            .as_ref()
+                            .map(|m| m.host_commands.clone())
+                            .unwrap_or_default(),
+                        SettingsSchema::default(),
+                        HashMap::new(),
+                        Vec::new(),
+                        false,
+                    )
+                };
+                PluginUiDescriptor {
+                    index,
+                    name,
+                    id,
+                    description,
+                    domain,
+                    version,
+                    phase_label,
+                    status_label,
+                    load_error,
+                    enabled,
+                    input_kind,
+                    capabilities,
+                    dependencies,
+                    declared_host_commands,
+                    settings_schema,
+                    setting_values,
+                    status_entries,
+                    has_control_extension,
+                }
+            })
+            .collect()
+    }
+
+    /// Computes deterministic execution order for enabled plugins using Kahn
+    /// topological sorting over `Plugin::dependencies()` (manifest IDs),
+    /// ordered by `(phase_rank, record_index)`. Missing/disabled dependencies
+    /// and dependency cycles produce warnings.
+    pub fn resolve_execution_order(&self) -> (Vec<usize>, Vec<AnalysisWarning>) {
+        let len = self.records.len();
+        let mut warnings = Vec::new();
+        let mut enabled_indices = Vec::new();
+        let mut phase_rank = vec![0_u8; len];
+        let mut loaded_ids: HashMap<&str, usize> = HashMap::new();
+
+        for (index, record) in self.records.iter().enumerate() {
+            let Some(plugin) = record.plugin() else {
+                continue;
+            };
+            if let Some(id) = plugin.id() {
+                loaded_ids.insert(id, index);
+            }
+            if record.enabled() {
+                enabled_indices.push(index);
+                phase_rank[index] = match plugin.input_kind() {
+                    PluginInput::FrameOnly => 0,
+                    PluginInput::RawEvents => 1,
+                    PluginInput::DerivedData => 2,
+                };
+            }
+        }
+
+        let mut dependents = vec![Vec::<usize>::new(); len];
+        let mut in_degree = vec![0_usize; len];
+        for &record_idx in &enabled_indices {
+            let plugin = self.records[record_idx]
+                .plugin()
+                .expect("enabled record has plugin");
+            let mut seen_deps = HashSet::new();
+            for dep_id in plugin.dependencies() {
+                if !seen_deps.insert(dep_id.as_str()) {
+                    continue;
+                }
+                match loaded_ids.get(dep_id.as_str()).copied() {
+                    None => warnings.push(AnalysisWarning {
+                        source: "plugin-runtime".into(),
+                        severity: CoreSeverity::Warning,
+                        message: format!(
+                            "plugin '{}' depends on '{}', which is not loaded",
+                            plugin.name(),
+                            dep_id
+                        ),
+                    }),
+                    Some(dep_idx) if !self.records[dep_idx].enabled() => {
+                        warnings.push(AnalysisWarning {
+                            source: "plugin-runtime".into(),
+                            severity: CoreSeverity::Warning,
+                            message: format!(
+                                "plugin '{}' depends on '{}', which is disabled",
+                                plugin.name(),
+                                dep_id
+                            ),
+                        })
+                    }
+                    Some(dep_idx) if dep_idx == record_idx => {
+                        warnings.push(AnalysisWarning {
+                            source: "plugin-runtime".into(),
+                            severity: CoreSeverity::Warning,
+                            message: format!(
+                                "plugin '{}' declares a dependency cycle on itself ('{}')",
+                                plugin.name(),
+                                dep_id
+                            ),
+                        });
+                    }
+                    Some(dep_idx) => {
+                        dependents[dep_idx].push(record_idx);
+                        in_degree[record_idx] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ready = BinaryHeap::new();
+        for &record_idx in &enabled_indices {
+            if in_degree[record_idx] == 0 {
+                ready.push(Reverse((phase_rank[record_idx], record_idx)));
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(enabled_indices.len());
+        let mut visited = vec![false; len];
+        while let Some(Reverse((_, u))) = ready.pop() {
+            visited[u] = true;
+            ordered.push(u);
+            for &v in &dependents[u] {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    ready.push(Reverse((phase_rank[v], v)));
+                }
+            }
+        }
+
+        if ordered.len() < enabled_indices.len() {
+            let mut remaining: Vec<usize> = enabled_indices
+                .into_iter()
+                .filter(|&idx| !visited[idx])
+                .collect();
+            remaining.sort_by_key(|&idx| (phase_rank[idx], idx));
+            let cycle_names: Vec<&str> = remaining
+                .iter()
+                .map(|&idx| self.records[idx].name())
+                .collect();
+            warnings.push(AnalysisWarning {
+                source: "plugin-runtime".into(),
+                severity: CoreSeverity::Warning,
+                message: format!(
+                    "plugin dependency cycle detected involving {}; falling back to phase order",
+                    cycle_names.join(", ")
+                ),
+            });
+            ordered.extend(remaining);
+        }
+
+        (ordered, warnings)
+    }
+
+    pub fn execute_pass(
+        &mut self,
+        frame: &PreviewFrame,
+        raw_events: &[FfiCdEvent],
+        pass: &AnalysisPassContext<'_>,
+        output: &mut AnalysisOutput,
+        context_data: &mut HashMap<String, Vec<u8>>,
+        persistent_data: &mut HashMap<String, Vec<u8>>,
+    ) {
+        let (order, mut warnings) = self.resolve_execution_order();
+        output.warnings.append(&mut warnings);
+        for record_idx in order {
+            let Some(plugin) = self.records[record_idx].plugin_mut() else {
+                continue;
+            };
+            // Only RawEvents plugins receive the current frame's raw events —
+            // declaring an input kind decides visibility cleanly across live
+            // and offline execution.
+            let events = if plugin.input_kind() == PluginInput::RawEvents {
+                raw_events
+            } else {
+                &[]
+            };
+            plugin.process_frame(frame, events, pass, output, context_data, persistent_data);
+        }
+    }
+
     pub fn open_plugins_dir(&self) -> Result<(), String> {
         fs::create_dir_all(&self.plugins_dir)
             .map_err(|err| format!("creating plugin directory failed: {err}"))?;
@@ -1949,9 +2402,10 @@ impl ControlPlaneState {
         let live: HashSet<&str> = manager
             .records()
             .iter()
-            .filter_map(|record| record.plugin())
-            .filter(|plugin| plugin.enabled())
-            .filter_map(|plugin| plugin.id())
+            .filter(|record| record.enabled())
+            .filter_map(ManagedPlugin::plugin)
+            .filter(|plugin| plugin.has_control_extension())
+            .filter_map(DynPlugin::id)
             .collect();
         self.service_replies
             .retain(|plugin_id, _| live.contains(plugin_id.as_str()));
@@ -1992,10 +2446,13 @@ fn collect_control_snapshots(
 ) -> Vec<PluginControlSnapshot> {
     let mut snapshots = Vec::new();
     for record in manager.records() {
+        if !record.enabled() {
+            continue;
+        }
         let Some(plugin) = record.plugin() else {
             continue;
         };
-        if !plugin.enabled() {
+        if !plugin.has_control_extension() {
             continue;
         }
         let Some(plugin_id) = plugin.id() else {
@@ -2028,10 +2485,13 @@ fn tick_control_plane(
     let mut routed_host_requests = Vec::new();
 
     for record in manager.records_mut() {
+        if !record.enabled() {
+            continue;
+        }
         let Some(plugin) = record.plugin_mut() else {
             continue;
         };
-        if !plugin.enabled() {
+        if !plugin.has_control_extension() {
             continue;
         }
         let Some(plugin_id) = plugin.id().map(str::to_owned) else {
@@ -2122,10 +2582,9 @@ fn tick_control_plane(
             let target = manager
                 .records_mut()
                 .iter_mut()
+                .filter(|record| record.enabled())
                 .filter_map(ManagedPlugin::plugin_mut)
-                .find(|plugin| {
-                    plugin.enabled() && plugin.id() == Some(request.target_plugin_id.as_str())
-                });
+                .find(|plugin| plugin.id() == Some(request.target_plugin_id.as_str()));
             let reply = match target {
                 Some(target) => target
                     .handle_service_request(&request, &state.execution)
@@ -2163,12 +2622,10 @@ fn tick_control_plane(
     let plugins = manager
         .records()
         .iter()
+        .filter(|record| record.enabled())
         .filter_map(|record| {
             let plugin = record.plugin()?;
             let plugin_id = plugin.id()?.to_owned();
-            if !plugin.enabled() {
-                return None;
-            }
             let status_entries = plugin.status_entries().unwrap_or_else(|err| {
                 warnings.push(format!("reading status from {plugin_id} failed: {err}"));
                 Vec::new()
@@ -2185,17 +2642,22 @@ fn tick_control_plane(
             })
         })
         .collect();
+    let ui_descriptors = manager.ui_descriptors(&mut warnings);
 
     let (host_snapshot_sequence, host_snapshots) =
         collect_sequenced_live_host_snapshots(manager, host_snapshot_cache, host_snapshot_sequence);
     LiveControlResult {
         epoch: 0,
         execution: state.execution.clone(),
+        ui_descriptors,
         plugins,
         host_snapshot_sequence,
         host_snapshots,
         host_requests: routed_host_requests,
+        action_outcomes: Vec::new(),
         warnings,
+        event_store_usage_bytes: 0,
+        event_store_frame_count: 0,
     }
 }
 
@@ -2220,6 +2682,7 @@ fn run_live_analysis_loop(
     notifications: &WorkerNotifications,
     stop: &AtomicBool,
 ) {
+    state.publish_control(control_results, notifications);
     let mut last_control_tick = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
@@ -2290,6 +2753,8 @@ struct WorkerState {
     active_epoch: u64,
     control: ControlPlaneState,
     load_warning: Option<String>,
+    pending_control_warnings: Vec<String>,
+    pending_action_outcomes: Vec<LivePluginActionOutcome>,
     last_control_display: Option<ControlDisplayState>,
 }
 
@@ -2303,8 +2768,11 @@ enum WorkerStep {
 struct ControlDisplayState {
     epoch: u64,
     execution: ExecutionContext,
+    ui_descriptors: Vec<PluginUiDescriptor>,
     plugins: Vec<LivePluginControlStatus>,
     host_snapshots: Vec<HostDisplayState>,
+    event_store_usage_bytes: usize,
+    event_store_frame_count: usize,
 }
 
 #[derive(PartialEq)]
@@ -2348,8 +2816,7 @@ impl From<&LivePluginHostSnapshot> for HostDisplayState {
 
 impl WorkerState {
     fn new(plugins_dir: PathBuf, memory_budget_bytes: usize) -> Self {
-        let mut manager =
-            PluginManager::with_runtime_role(plugins_dir, PluginRuntimeRole::LiveWorker);
+        let mut manager = PluginManager::new(plugins_dir);
         let load_warning = manager.scan_and_load().err();
         let mut event_store = PluginEventHistory::default();
         event_store.set_memory_budget(memory_budget_bytes);
@@ -2362,6 +2829,8 @@ impl WorkerState {
             active_epoch: 0,
             control: ControlPlaneState::default(),
             load_warning,
+            pending_control_warnings: Vec::new(),
+            pending_action_outcomes: Vec::new(),
             last_control_display: None,
         }
     }
@@ -2378,19 +2847,30 @@ impl WorkerState {
             &mut self.host_snapshot_sequence,
         );
         result.epoch = self.active_epoch;
+        result.event_store_usage_bytes = self.event_store.memory_usage_bytes();
+        result.event_store_frame_count = self.event_store.frame_count();
+        result.warnings.append(&mut self.pending_control_warnings);
+        result
+            .action_outcomes
+            .append(&mut self.pending_action_outcomes);
         let display = ControlDisplayState {
             epoch: result.epoch,
             execution: result.execution.clone(),
+            ui_descriptors: result.ui_descriptors.clone(),
             plugins: result.plugins.clone(),
             host_snapshots: result
                 .host_snapshots
                 .iter()
                 .map(HostDisplayState::from)
                 .collect(),
+            event_store_usage_bytes: result.event_store_usage_bytes,
+            event_store_frame_count: result.event_store_frame_count,
         };
         let changed = self.last_control_display.as_ref() != Some(&display);
         self.last_control_display = Some(display);
-        let reliable = !result.host_requests.is_empty() || !result.warnings.is_empty();
+        let reliable = !result.host_requests.is_empty()
+            || !result.warnings.is_empty()
+            || !result.action_outcomes.is_empty();
         // Host requests are emitted only once by the dedupe table. Carry them
         // forward when replacing the display portion until the GUI consumes it.
         results.publish(result, merge_control_results);
@@ -2426,35 +2906,100 @@ impl WorkerState {
                 self.control.resolve_host_request(plugin_id, *reply);
                 handled
             }
-            LiveAnalysisCommand::Configure {
+            LiveAnalysisCommand::SetPluginEnabled {
                 epoch,
-                snapshot,
-                reason,
+                index,
+                enabled,
             } => {
                 self.active_epoch = self.active_epoch.max(epoch);
-                apply_live_plugin_snapshot(&mut self.manager, &snapshot);
-                notify_plugins_of_discontinuity(&mut self.manager, reason);
-                // Settings changes keep the same plugin instances, so in-flight
-                // requests stay valid and must not be dropped.
-                self.host_snapshot_cache.clear();
-                self.event_store.clear();
+                match self.manager.set_plugin_enabled(index, enabled) {
+                    Ok(true) => {
+                        self.host_snapshot_cache.clear();
+                        self.event_store.clear();
+                    }
+                    Ok(false) => {}
+                    Err(err) => self.pending_control_warnings.push(err),
+                }
+                self.publish_control(control_results, notifications);
+                *last_control_tick = Instant::now();
                 handled
             }
-            LiveAnalysisCommand::Reload {
+            LiveAnalysisCommand::SetPluginSetting {
                 epoch,
-                snapshot,
-                reason,
+                index,
+                key,
+                value,
             } => {
                 self.active_epoch = self.active_epoch.max(epoch);
+                match self.manager.set_plugin_setting(index, &key, &value) {
+                    Ok(true) => {
+                        self.host_snapshot_cache.clear();
+                        self.event_store.clear();
+                    }
+                    Ok(false) => {}
+                    Err(err) => self.pending_control_warnings.push(err),
+                }
+                self.publish_control(control_results, notifications);
+                *last_control_tick = Instant::now();
+                handled
+            }
+            LiveAnalysisCommand::InvokePluginAction {
+                index,
+                request,
+                execution,
+            } => {
+                let plugin_name = self
+                    .manager
+                    .records()
+                    .get(index)
+                    .map(|record| record.name().to_owned())
+                    .unwrap_or_else(|| format!("plugin #{index}"));
+                let result = self
+                    .manager
+                    .invoke_plugin_action(index, &request, &execution);
+                self.host_snapshot_cache.clear();
+                self.pending_action_outcomes.push(LivePluginActionOutcome {
+                    plugin_index: index,
+                    plugin_name,
+                    request_id: request.request_id,
+                    action_id: request.action_id,
+                    result,
+                });
+                self.publish_control(control_results, notifications);
+                *last_control_tick = Instant::now();
+                handled
+            }
+            LiveAnalysisCommand::ScanPlugins { epoch } => {
+                self.active_epoch = self.active_epoch.max(epoch);
                 self.load_warning = self.manager.scan_and_load().err();
-                apply_live_plugin_snapshot(&mut self.manager, &snapshot);
-                notify_plugins_of_discontinuity(&mut self.manager, reason);
                 self.host_snapshot_cache.clear();
                 self.event_store.clear();
-                // Instances were destroyed and recreated, so their request-id
-                // counters restart at 1. Every dedupe entry is keyed by those
-                // counters and would now alias a different request.
                 self.control.reset_requests();
+                self.publish_control(control_results, notifications);
+                *last_control_tick = Instant::now();
+                handled
+            }
+            LiveAnalysisCommand::ReloadPlugin { epoch, index } => {
+                self.active_epoch = self.active_epoch.max(epoch);
+                if let Err(err) = self.manager.reload_plugin(index) {
+                    self.pending_control_warnings.push(err);
+                }
+                self.host_snapshot_cache.clear();
+                self.event_store.clear();
+                self.control.reset_requests();
+                self.publish_control(control_results, notifications);
+                *last_control_tick = Instant::now();
+                handled
+            }
+            LiveAnalysisCommand::ResetPlugin { epoch, index } => {
+                self.active_epoch = self.active_epoch.max(epoch);
+                if let Err(err) = self.manager.reset_plugin(index) {
+                    self.pending_control_warnings.push(err);
+                }
+                self.host_snapshot_cache.clear();
+                self.event_store.clear();
+                self.publish_control(control_results, notifications);
+                *last_control_tick = Instant::now();
                 handled
             }
             LiveAnalysisCommand::Discontinuity { epoch, reason } => {
@@ -2480,6 +3025,8 @@ impl WorkerState {
 fn merge_control_results(mut previous: LiveControlResult, latest: &mut LiveControlResult) {
     previous.host_requests.append(&mut latest.host_requests);
     latest.host_requests = previous.host_requests;
+    previous.action_outcomes.append(&mut latest.action_outcomes);
+    latest.action_outcomes = previous.action_outcomes;
     previous.warnings.append(&mut latest.warnings);
     latest.warnings = previous.warnings;
 }
@@ -2494,22 +3041,24 @@ fn process_live_analysis_job(
 ) -> LiveAnalysisResult {
     let mut output = AnalysisOutput::default();
     let mut context_data = HashMap::new();
-    if let Some(json) = &job.global_settings_json {
-        context_data.insert("augur.global_settings".to_owned(), json.clone());
+    if let Some(json) = &job.stream_metadata_json {
+        context_data.insert(CTX_STREAM_METADATA.to_owned(), json.clone());
     }
     if let Some(json) = &job.sensor_monitoring_json {
         context_data.insert(CTX_SENSOR_MONITORING.to_owned(), json.clone());
     }
 
     let retained_history_needed = manager.records().iter().any(|record| {
-        record
-            .plugin()
-            .is_some_and(|plugin| plugin.enabled() && plugin.capabilities().retained_event_history)
+        record.enabled()
+            && record
+                .plugin()
+                .is_some_and(|plugin| plugin.capabilities().retained_event_history)
     });
     let raw_events_needed = manager.records().iter().any(|record| {
-        record
-            .plugin()
-            .is_some_and(|plugin| plugin.enabled() && plugin.input_kind() == PluginInput::RawEvents)
+        record.enabled()
+            && record
+                .plugin()
+                .is_some_and(|plugin| plugin.input_kind() == PluginInput::RawEvents)
     });
 
     if retained_history_needed {
@@ -2559,34 +3108,14 @@ fn process_live_analysis_job(
         history_cache: &history_cache,
         execution: &job.execution,
     };
-    for phase in [
-        PluginInput::FrameOnly,
-        PluginInput::RawEvents,
-        PluginInput::DerivedData,
-    ] {
-        for record in manager.records_mut() {
-            let Some(plugin) = record.plugin_mut() else {
-                continue;
-            };
-            if plugin.enabled() && plugin.input_kind() == phase {
-                // Only RawEvents-phase plugins receive the current frame's raw
-                // events — matching the offline pipeline, so declaring an
-                // input kind (not another plugin's needs) decides visibility.
-                plugin.process_frame(
-                    &job.frame,
-                    if phase == PluginInput::RawEvents {
-                        &raw_events
-                    } else {
-                        &[]
-                    },
-                    &pass,
-                    &mut output,
-                    &mut context_data,
-                    persistent_data,
-                );
-            }
-        }
-    }
+    manager.execute_pass(
+        &job.frame,
+        &raw_events,
+        &pass,
+        &mut output,
+        &mut context_data,
+        persistent_data,
+    );
 
     let (host_snapshot_sequence, host_snapshots) =
         collect_sequenced_live_host_snapshots(manager, host_snapshot_cache, host_snapshot_sequence);
@@ -2597,30 +3126,11 @@ fn process_live_analysis_job(
         persistent_data: persistent_data.clone(),
         host_snapshot_sequence,
         host_snapshots,
-        action_request_watermark: job.action_request_watermark,
     }
 }
 
-fn apply_live_plugin_snapshot(manager: &mut PluginManager, snapshot: &LivePluginStateSnapshot) {
-    for state in &snapshot.plugins {
-        let Some(plugin) = manager
-            .records_mut()
-            .iter_mut()
-            .filter_map(ManagedPlugin::plugin_mut)
-            .find(|plugin| plugin.name() == state.name)
-        else {
-            continue;
-        };
-        plugin.set_enabled(state.enabled);
-        for (key, value) in &state.settings {
-            let _ = plugin.set_setting_value(key, value);
-        }
-    }
-}
-
-/// Delivers a discontinuity to every loaded plugin. The default trait
-/// implementation resets only `Accumulating` plugins; `Stateless` plugins
-/// that override `on_discontinuity` still get to observe the boundary.
+/// Delivers a discontinuity to every loaded plugin. Host-managed enablement
+/// state stays untouched while plugins reset or update internal state.
 fn notify_plugins_of_discontinuity(manager: &mut PluginManager, reason: PluginDiscontinuity) {
     for record in manager.records_mut() {
         let Some(plugin) = record.plugin_mut() else {
@@ -2639,10 +3149,10 @@ fn collect_live_host_snapshots(
         .iter()
         .enumerate()
         .filter_map(|(index, record)| {
-            let plugin = record.plugin()?;
-            if !plugin.enabled() {
+            if !record.enabled() {
                 return None;
             }
+            let plugin = record.plugin()?;
             let name = plugin.name().to_owned();
             match plugin.host_views() {
                 Ok(registry) => {
@@ -2747,52 +3257,6 @@ struct EventStoreBridge<'a> {
     cache: &'a EventHistoryMaterializationCache,
 }
 
-unsafe extern "C" fn add_highlight_pixels(
-    ctx: *mut c_void,
-    pixels: FfiSlice<FfiPixel>,
-    color: FfiColorRgba,
-) {
-    let Some(bridge) = ctx.cast::<OutputBridge>().as_mut() else {
-        return;
-    };
-    let pixels = pixels
-        .as_slice()
-        .iter()
-        .map(|pixel| Pixel {
-            x: pixel.x,
-            y: pixel.y,
-        })
-        .collect();
-    bridge.output.overlays.push(Overlay::HighlightPixels {
-        pixels,
-        color: color.to_rgba(),
-    });
-}
-
-unsafe extern "C" fn add_crosshair_markers(
-    ctx: *mut c_void,
-    markers: FfiSlice<FfiSubpixelMarker>,
-    color: FfiColorRgba,
-    arm_len: u16,
-) {
-    let Some(bridge) = ctx.cast::<OutputBridge>().as_mut() else {
-        return;
-    };
-    let markers = markers
-        .as_slice()
-        .iter()
-        .map(|marker| SubpixelMarker {
-            x: marker.x,
-            y: marker.y,
-        })
-        .collect();
-    bridge.output.overlays.push(Overlay::CrosshairMarkers {
-        markers,
-        color: color.to_rgba(),
-        arm_len,
-    });
-}
-
 unsafe extern "C" fn add_marker_overlay(
     ctx: *mut c_void,
     markers: FfiSlice<FfiMarkerOverlayItem>,
@@ -2833,14 +3297,14 @@ unsafe extern "C" fn add_marker_overlay(
                 x: marker.x,
                 y: marker.y,
                 shape: match marker.shape {
-                    FfiMarkerShape::Circle => MarkerShape::FilledCircle,
-                    FfiMarkerShape::Square => MarkerShape::Box,
-                    FfiMarkerShape::Point => MarkerShape::Point,
-                    FfiMarkerShape::Cross => MarkerShape::Cross,
-                    FfiMarkerShape::Box => MarkerShape::Box,
-                    FfiMarkerShape::Ellipse => MarkerShape::Ellipse,
-                    FfiMarkerShape::Diamond => MarkerShape::Diamond,
-                    FfiMarkerShape::FilledCircle => MarkerShape::FilledCircle,
+                    AbiMarkerShape::Circle => MarkerShape::Circle,
+                    AbiMarkerShape::FilledCircle => MarkerShape::FilledCircle,
+                    AbiMarkerShape::Square => MarkerShape::Square,
+                    AbiMarkerShape::Box => MarkerShape::Box,
+                    AbiMarkerShape::Diamond => MarkerShape::Diamond,
+                    AbiMarkerShape::Cross => MarkerShape::Cross,
+                    AbiMarkerShape::Point => MarkerShape::Point,
+                    AbiMarkerShape::Ellipse => MarkerShape::Ellipse,
                 },
                 size: marker.size,
                 color: marker.color.to_rgba(),
@@ -3091,7 +3555,7 @@ unsafe fn bytes_from_out_ptr<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-fn load_record(entry_dir: PathBuf, runtime_role: PluginRuntimeRole) -> ManagedPlugin {
+fn load_record(entry_dir: PathBuf) -> ManagedPlugin {
     let display_name = entry_dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -3107,6 +3571,7 @@ fn load_record(entry_dir: PathBuf, runtime_role: PluginRuntimeRole) -> ManagedPl
                 },
                 plugin: None,
                 load_error: Some(err),
+                enabled: false,
             };
         }
     };
@@ -3117,20 +3582,17 @@ fn load_record(entry_dir: PathBuf, runtime_role: PluginRuntimeRole) -> ManagedPl
         display_name,
     };
     match DynPlugin::load(&spec) {
-        Ok(mut plugin) => {
-            // Role assignment precedes enablement/settings mirroring, so a
-            // GUI or offline instance can keep `set_setting` effect-free.
-            plugin.set_runtime_role(runtime_role);
-            ManagedPlugin {
-                spec,
-                plugin: Some(plugin),
-                load_error: None,
-            }
-        }
+        Ok(plugin) => ManagedPlugin {
+            spec,
+            plugin: Some(plugin),
+            load_error: None,
+            enabled: false,
+        },
         Err(err) => ManagedPlugin {
             spec,
             plugin: None,
             load_error: Some(err),
+            enabled: false,
         },
     }
 }
@@ -3259,7 +3721,7 @@ fn library_extension() -> &'static str {
     }
 }
 
-fn default_plugins_dir() -> PathBuf {
+pub fn default_plugins_dir() -> PathBuf {
     home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".augur")
@@ -3571,6 +4033,7 @@ mod tests {
             },
             plugin: None,
             load_error: Some("manifest missing".into()),
+            enabled: false,
         };
 
         assert_eq!(record.name(), "example-plugin");
@@ -3721,20 +4184,15 @@ host_commands = ["start_recording", "stop_recording"]
     fn live_worker_drops_stale_epoch_jobs_but_publishes_current_jobs() {
         let plugins_dir = unique_temp_dir("worker-epochs");
         let (worker, rx) = LiveAnalysisWorker::spawn(plugins_dir.clone(), 1024 * 1024);
-        worker.configure(
-            2,
-            LivePluginStateSnapshot::default(),
-            PluginDiscontinuity::SettingsChanged,
-        );
+        worker.discontinuity(2, PluginDiscontinuity::SettingsChanged);
         worker.analyze(LiveAnalysisJob {
             epoch: 1,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         });
         assert!(
             rx.recv_timeout(Duration::from_millis(50)).is_err(),
@@ -3745,11 +4203,10 @@ host_commands = ["start_recording", "stop_recording"]
             epoch: 2,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         });
         let result = rx
             .recv_timeout(Duration::from_secs(1))
@@ -3835,11 +4292,6 @@ host_commands = ["start_recording", "stop_recording"]
     fn clear_persistent_drops_worker_state_and_stale_echoes() {
         let plugins_dir = unique_temp_dir("worker-clear-persistent");
         let (worker, rx) = LiveAnalysisWorker::spawn(plugins_dir.clone(), 1024 * 1024);
-        worker.configure(
-            1,
-            LivePluginStateSnapshot::default(),
-            PluginDiscontinuity::SettingsChanged,
-        );
 
         let mut seed = HashMap::new();
         seed.insert("plugin.state".to_owned(), b"old-source".to_vec());
@@ -3847,11 +4299,10 @@ host_commands = ["start_recording", "stop_recording"]
             epoch: 1,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: Some(seed),
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         });
         let seeded = rx
             .recv_timeout(Duration::from_secs(1))
@@ -3866,11 +4317,10 @@ host_commands = ["start_recording", "stop_recording"]
             epoch: 2,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         });
         let cleared = rx
             .recv_timeout(Duration::from_secs(1))
@@ -3890,21 +4340,19 @@ host_commands = ["start_recording", "stop_recording"]
             epoch: 1,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: Some(b"older-reading".to_vec()),
             persistent_seed: None,
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         };
         job.coalesce_with(LiveAnalysisJob {
             epoch: 2,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: Some(b"newer-reading".to_vec()),
             persistent_seed: None,
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         });
 
         assert_eq!(
@@ -3919,11 +4367,10 @@ host_commands = ["start_recording", "stop_recording"]
             epoch: 3,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         });
         assert_eq!(job.sensor_monitoring_json, None);
     }
@@ -3934,25 +4381,22 @@ host_commands = ["start_recording", "stop_recording"]
             epoch: 1,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::from([("host.queue".to_owned(), Some(b"first".to_vec()))]),
-            action_request_watermark: 3,
         };
         job.coalesce_with(LiveAnalysisJob {
             epoch: 2,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::from([("host.other".to_owned(), None)]),
-            action_request_watermark: 2,
         });
 
         assert_eq!(job.epoch, 2);
-        assert_eq!(job.action_request_watermark, 3);
         assert_eq!(
             job.persistent_updates.get("host.queue"),
             Some(&Some(b"first".to_vec())),
@@ -3972,21 +4416,19 @@ host_commands = ["start_recording", "stop_recording"]
             epoch: 1,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: Some(HashMap::from([("stale".to_owned(), b"a".to_vec())])),
             persistent_updates: HashMap::from([("stale.update".to_owned(), Some(b"b".to_vec()))]),
-            action_request_watermark: 0,
         };
         job.coalesce_with(LiveAnalysisJob {
             epoch: 2,
             frame: empty_preview_frame(),
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: Some(HashMap::from([("fresh".to_owned(), b"c".to_vec())])),
             persistent_updates: HashMap::new(),
-            action_request_watermark: 0,
         });
 
         let mut persistent = HashMap::from([("pre".to_owned(), b"x".to_vec())]);
@@ -4264,22 +4706,12 @@ host_commands = ["start_recording", "stop_recording"]
         FfiString::default()
     }
 
-    unsafe extern "C" fn stub_enabled(_: *const c_void) -> bool {
-        false
-    }
-
-    unsafe extern "C" fn stub_set_enabled(_: *mut c_void, _: bool) {}
-
     unsafe extern "C" fn stub_reset(_: *mut c_void) {}
 
     unsafe extern "C" fn stub_on_discontinuity(_: *mut c_void, _: PluginDiscontinuity) {}
 
     unsafe extern "C" fn stub_input_kind(_: *const c_void) -> PluginInput {
         PluginInput::FrameOnly
-    }
-
-    unsafe extern "C" fn stub_plugin_state_kind(_: *const c_void) -> PluginStateKind {
-        PluginStateKind::Accumulating
     }
 
     unsafe extern "C" fn stub_capabilities(_: *const c_void) -> PluginCapabilities {
@@ -4303,17 +4735,14 @@ host_commands = ["start_recording", "stop_recording"]
     ) {
     }
 
-    unsafe extern "C" fn stub_set_runtime_role(_: *mut c_void, _: PluginRuntimeRole) {}
-
-    unsafe extern "C" fn stub_process_control(_: *mut c_void, _: *mut FfiPluginControlContext) {}
-
-    unsafe extern "C" fn stub_handle_service_request(
+    unsafe extern "C" fn stub_on_action(
         _: *mut c_void,
         _: FfiSlice<u8>,
         _: augur_plugin_api::FfiExecutionContext,
         _: *mut *const u8,
         _: *mut usize,
-    ) {
+    ) -> bool {
+        true
     }
 
     unsafe extern "C" fn stub_json(_: *const c_void, _: *mut *const u8, _: *mut usize) {}
@@ -4352,20 +4781,14 @@ host_commands = ["start_recording", "stop_recording"]
             destroy: stub_destroy,
             name: stub_string,
             description: stub_string,
-            enabled: stub_enabled,
-            set_enabled: stub_set_enabled,
-            set_runtime_role: stub_set_runtime_role,
             reset: stub_reset,
             on_discontinuity: stub_on_discontinuity,
             input_kind: stub_input_kind,
             capabilities: stub_capabilities,
-            plugin_state_kind: stub_plugin_state_kind,
             num_dependencies: stub_num_dependencies,
             dependency: stub_dependency,
             process_frame: stub_process_frame,
-            process_control: stub_process_control,
-            handle_service_request: stub_handle_service_request,
-            control_snapshots: stub_json,
+            on_action: stub_on_action,
             settings_schema: stub_json,
             get_setting: stub_get_setting,
             set_setting: stub_set_setting,
@@ -4373,6 +4796,7 @@ host_commands = ["start_recording", "stop_recording"]
             host_views: stub_json,
             host_view_dataset: stub_host_view_dataset,
             host_view_dataset_generation: stub_host_view_dataset_generation,
+            control_vtable: std::ptr::null(),
         }
     }
 
@@ -4409,11 +4833,10 @@ host_commands = ["start_recording", "stop_recording"]
             epoch,
             frame,
             execution: ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::new(),
-            action_request_watermark: timestamp_us,
         }
     }
 
@@ -4485,6 +4908,7 @@ host_commands = ["start_recording", "stop_recording"]
                 LiveControlResult {
                     epoch,
                     execution: ExecutionContext::fail_closed(),
+                    ui_descriptors: Vec::new(),
                     plugins: Vec::new(),
                     host_snapshot_sequence: epoch,
                     host_snapshots: Vec::new(),
@@ -4495,7 +4919,10 @@ host_commands = ["start_recording", "stop_recording"]
                             command: HostCommand::StopRecording,
                         },
                     }],
+                    action_outcomes: Vec::new(),
                     warnings: vec![format!("warning{epoch}")],
+                    event_store_usage_bytes: 0,
+                    event_store_frame_count: 0,
                 },
                 merge_control_results,
             );
@@ -4603,9 +5030,15 @@ host_commands = ["start_recording", "stop_recording"]
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if let Ok(result) = receiver.try_recv() {
-                if result.action_request_watermark == 19 {
+                if !result.output.warnings.is_empty() || worker.queue_stats().replaced_results > 0 {
                     break;
                 }
+                if result.epoch == 1 {
+                    // Any published result proves non-blocking slot replacement.
+                }
+            }
+            if worker.queue_stats().replaced_results > 0 && receiver.try_recv().is_ok() {
+                break;
             }
             assert!(Instant::now() < deadline);
             thread::yield_now();
@@ -4709,10 +5142,6 @@ host_commands = ["start_recording", "stop_recording"]
         drop(unsafe { Box::from_raw(instance.cast::<SlowPluginFixture>()) });
     }
 
-    unsafe extern "C" fn fixture_enabled(_: *const c_void) -> bool {
-        true
-    }
-
     pub(super) fn test_fixture_plugin(
         name: &str,
         instance: *mut c_void,
@@ -4741,9 +5170,11 @@ host_commands = ["start_recording", "stop_recording"]
                 display_name: manifest.name.clone(),
             },
             load_error: None,
+            enabled: false,
             plugin: Some(DynPlugin {
                 _lib: library,
                 vtable,
+                control_vtable: None,
                 instance,
                 manifest,
                 cached_name: name.into(),
@@ -4751,12 +5182,10 @@ host_commands = ["start_recording", "stop_recording"]
                 cached_schema: SettingsSchema::default(),
                 cached_dependencies: Vec::new(),
                 input_kind,
-                state_kind: PluginStateKind::Stateless,
                 capabilities,
                 cached_setting_values: HashMap::new(),
                 cached_status_entries: None,
                 schema_fetched_at: None,
-                ui_dirty: false,
             }),
         }
     }
@@ -4764,9 +5193,8 @@ host_commands = ["start_recording", "stop_recording"]
     fn slow_fixture_plugin(fixture: SlowPluginFixture) -> ManagedPlugin {
         let mut vtable = test_vtable();
         vtable.process_frame = slow_fixture_process;
-        vtable.enabled = fixture_enabled;
         vtable.destroy = slow_fixture_destroy;
-        test_fixture_plugin(
+        let mut record = test_fixture_plugin(
             "slow-fixture",
             Box::into_raw(Box::new(fixture)).cast(),
             vtable,
@@ -4774,7 +5202,9 @@ host_commands = ["start_recording", "stop_recording"]
             PluginCapabilities {
                 retained_event_history: true,
             },
-        )
+        );
+        record.set_enabled(true);
+        record
     }
 
     #[test]
@@ -4878,7 +5308,7 @@ host_commands = ["start_recording", "stop_recording"]
             let result = receiver
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap();
-            if result.action_request_watermark == 110 {
+            if result.persistent_data.len() == 100 {
                 break result;
             }
         };
@@ -4891,16 +5321,12 @@ host_commands = ["start_recording", "stop_recording"]
     #[test]
     fn epoch_controls_preserve_updates_until_an_explicit_clear_or_seed() {
         for command in [
-            LiveAnalysisCommand::Configure {
+            LiveAnalysisCommand::SetPluginEnabled {
                 epoch: 2,
-                snapshot: LivePluginStateSnapshot::default(),
-                reason: PluginDiscontinuity::SettingsChanged,
+                index: 0,
+                enabled: false,
             },
-            LiveAnalysisCommand::Reload {
-                epoch: 2,
-                snapshot: LivePluginStateSnapshot::default(),
-                reason: PluginDiscontinuity::SettingsChanged,
-            },
+            LiveAnalysisCommand::ScanPlugins { epoch: 2 },
             LiveAnalysisCommand::Discontinuity {
                 epoch: 2,
                 reason: PluginDiscontinuity::SettingsChanged,
@@ -5004,12 +5430,12 @@ host_commands = ["start_recording", "stop_recording"]
         let (pending, replaced, oldest_age_ms) = if mode == "unbounded" {
             let oldest = receiver.try_recv().unwrap();
             let age = oldest.frame.produced_at.elapsed().as_secs_f64() * 1000.0;
-            assert_eq!(oldest.action_request_watermark, 0);
+            assert_eq!(oldest.frame.window_start_us, 0);
             (64, 0, age)
         } else {
             let state = inbox.state.lock().unwrap();
             let latest = state.pending_frame.as_ref().unwrap();
-            assert_eq!(latest.action_request_watermark, 63);
+            assert_eq!(latest.frame.window_start_us, 63);
             (
                 1,
                 state.replaced_frames,
@@ -5018,5 +5444,303 @@ host_commands = ["start_recording", "stop_recording"]
         };
         admission_us.sort_by(f64::total_cmp);
         eprintln!("analysis_backlog mode={mode} submitted=64 pending={pending} replaced={replaced} pending_payload_bytes={} oldest_age_ms={oldest_age_ms:.3} admission_median_us={:.3} admission_p95_us={:.3}", frame_bytes * pending, admission_us[32], admission_us[60]);
+    }
+
+    struct OrderFixture {
+        name: &'static str,
+        deps: &'static [&'static str],
+        log: Arc<Mutex<Vec<(&'static str, usize)>>>,
+        discontinuities: Arc<Mutex<Vec<PluginDiscontinuity>>>,
+        action_log: Arc<Mutex<Vec<String>>>,
+        action_error: Option<&'static str>,
+    }
+
+    unsafe extern "C" fn order_fixture_name(instance: *const c_void) -> FfiString {
+        let fixture = unsafe { &*instance.cast::<OrderFixture>() };
+        FfiString::from(fixture.name)
+    }
+
+    unsafe extern "C" fn order_fixture_num_deps(instance: *const c_void) -> usize {
+        let fixture = unsafe { &*instance.cast::<OrderFixture>() };
+        fixture.deps.len()
+    }
+
+    unsafe extern "C" fn order_fixture_dep(instance: *const c_void, index: usize) -> FfiString {
+        let fixture = unsafe { &*instance.cast::<OrderFixture>() };
+        fixture
+            .deps
+            .get(index)
+            .copied()
+            .map(FfiString::from)
+            .unwrap_or_default()
+    }
+
+    unsafe extern "C" fn order_fixture_process(
+        instance: *mut c_void,
+        frame: *const FfiPreviewFrame,
+        _: *mut FfiOutputCallbacks,
+        _: *mut FfiPluginContext,
+        _: *const FfiEventStoreHandle,
+    ) {
+        let fixture = unsafe { &*instance.cast::<OrderFixture>() };
+        let frame = unsafe { &*frame };
+        let events_len = unsafe { frame.events.as_slice() }.len();
+        fixture.log.lock().unwrap().push((fixture.name, events_len));
+    }
+
+    unsafe extern "C" fn order_fixture_discontinuity(
+        instance: *mut c_void,
+        reason: PluginDiscontinuity,
+    ) {
+        let fixture = unsafe { &*instance.cast::<OrderFixture>() };
+        fixture.discontinuities.lock().unwrap().push(reason);
+    }
+
+    unsafe extern "C" fn order_fixture_on_action(
+        instance: *mut c_void,
+        request_json: FfiSlice<u8>,
+        _: augur_plugin_api::FfiExecutionContext,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> bool {
+        let fixture = unsafe { &mut *instance.cast::<OrderFixture>() };
+        let req: PluginActionRequest =
+            serde_json::from_slice(unsafe { request_json.as_slice() }).unwrap();
+        fixture.action_log.lock().unwrap().push(req.action_id);
+        if let Some(msg) = fixture.action_error {
+            unsafe {
+                *out_ptr = msg.as_ptr();
+                *out_len = msg.len();
+            }
+            false
+        } else {
+            unsafe {
+                *out_ptr = std::ptr::null();
+                *out_len = 0;
+            }
+            true
+        }
+    }
+
+    unsafe extern "C" fn order_fixture_destroy(instance: *mut c_void) {
+        drop(unsafe { Box::from_raw(instance.cast::<OrderFixture>()) });
+    }
+
+    type DagRecordTuple = (
+        ManagedPlugin,
+        Arc<Mutex<Vec<PluginDiscontinuity>>>,
+        Arc<Mutex<Vec<String>>>,
+    );
+
+    fn make_dag_record(
+        id: Option<&str>,
+        name: &'static str,
+        input_kind: PluginInput,
+        deps: &'static [&'static str],
+        log: Arc<Mutex<Vec<(&'static str, usize)>>>,
+        enabled: bool,
+    ) -> DagRecordTuple {
+        let discontinuities = Arc::new(Mutex::new(Vec::new()));
+        let action_log = Arc::new(Mutex::new(Vec::new()));
+        let fixture = Box::new(OrderFixture {
+            name,
+            deps,
+            log,
+            discontinuities: Arc::clone(&discontinuities),
+            action_log: Arc::clone(&action_log),
+            action_error: None,
+        });
+        let mut vtable = test_vtable();
+        vtable.name = order_fixture_name;
+        vtable.num_dependencies = order_fixture_num_deps;
+        vtable.dependency = order_fixture_dep;
+        vtable.process_frame = order_fixture_process;
+        vtable.on_discontinuity = order_fixture_discontinuity;
+        vtable.on_action = order_fixture_on_action;
+        vtable.destroy = order_fixture_destroy;
+        let mut record = test_fixture_plugin(
+            name,
+            Box::into_raw(fixture).cast(),
+            vtable,
+            input_kind,
+            Default::default(),
+        );
+        record.spec.manifest.as_mut().unwrap().id = id.map(str::to_owned);
+        if let Some(plugin) = record.plugin_mut() {
+            plugin.manifest.id = id.map(str::to_owned);
+            plugin.cached_dependencies = deps.iter().map(|s| (*s).to_owned()).collect();
+        }
+        record.set_enabled(enabled);
+        (record, discontinuities, action_log)
+    }
+
+    #[test]
+    fn host_managed_enable_toggle_delivers_disabled_discontinuity_once() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut record, discontinuities, _) = make_dag_record(
+            Some("test.toggle"),
+            "Toggle",
+            PluginInput::FrameOnly,
+            &[],
+            log,
+            false,
+        );
+        assert!(!record.enabled());
+        assert!(!record.set_enabled(false));
+        assert!(discontinuities.lock().unwrap().is_empty());
+
+        assert!(record.set_enabled(true));
+        assert!(record.enabled());
+        assert!(discontinuities.lock().unwrap().is_empty());
+
+        assert!(record.set_enabled(false));
+        assert!(!record.enabled());
+        assert_eq!(
+            *discontinuities.lock().unwrap(),
+            vec![PluginDiscontinuity::Disabled]
+        );
+    }
+
+    #[test]
+    fn execute_pass_respects_dag_dependencies_and_raw_event_gating() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new(unique_temp_dir("dag-order"));
+        // Plugin "consumer" is FrameOnly but depends on "producer" which is RawEvents,
+        // so DAG ordering must run producer before consumer regardless of phase rank.
+        let (consumer, _, _) = make_dag_record(
+            Some("org.test.consumer"),
+            "A-Consumer",
+            PluginInput::FrameOnly,
+            &["org.test.producer"],
+            Arc::clone(&log),
+            true,
+        );
+        let (producer, _, _) = make_dag_record(
+            Some("org.test.producer"),
+            "Z-Producer",
+            PluginInput::RawEvents,
+            &[],
+            Arc::clone(&log),
+            true,
+        );
+        manager.records.push(consumer);
+        manager.records.push(producer);
+
+        let frame = empty_preview_frame();
+        let history = PluginEventHistory::default();
+        let cache = EventHistoryMaterializationCache::default();
+        let execution = ExecutionContext::fail_closed();
+        let pass = AnalysisPassContext {
+            event_store: &history,
+            history_cache: &cache,
+            execution: &execution,
+        };
+        let mut output = AnalysisOutput::default();
+        let mut context = HashMap::new();
+        let mut persistent = HashMap::new();
+        manager.execute_pass(
+            &frame,
+            &[event(1, 2), event(2, 3)],
+            &pass,
+            &mut output,
+            &mut context,
+            &mut persistent,
+        );
+
+        assert!(output.warnings.is_empty());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("Z-Producer", 2), ("A-Consumer", 0)]
+        );
+    }
+
+    #[test]
+    fn resolve_execution_order_warns_on_missing_disabled_and_cyclic_dependencies() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new(unique_temp_dir("dag-warnings"));
+        let (disabled_dep, _, _) = make_dag_record(
+            Some("dep.off"),
+            "DisabledDep",
+            PluginInput::FrameOnly,
+            &[],
+            Arc::clone(&log),
+            false,
+        );
+        let (alpha, _, _) = make_dag_record(
+            Some("cycle.a"),
+            "Alpha",
+            PluginInput::FrameOnly,
+            &["cycle.b", "dep.off", "missing.id"],
+            Arc::clone(&log),
+            true,
+        );
+        let (beta, _, _) = make_dag_record(
+            Some("cycle.b"),
+            "Beta",
+            PluginInput::FrameOnly,
+            &["cycle.a"],
+            Arc::clone(&log),
+            true,
+        );
+        manager.records.push(disabled_dep);
+        manager.records.push(alpha);
+        manager.records.push(beta);
+
+        let (order, warnings) = manager.resolve_execution_order();
+        assert_eq!(order, vec![1, 2]);
+        let messages: Vec<&str> = warnings.iter().map(|w| w.message.as_str()).collect();
+        assert!(messages.iter().any(|m| m.contains("is disabled")));
+        assert!(messages.iter().any(|m| m.contains("is not loaded")));
+        assert!(messages.iter().any(|m| m.contains("dependency cycle")));
+    }
+
+    #[test]
+    fn invoke_plugin_action_and_control_vtable_validation_work() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut record, _, action_log) = make_dag_record(
+            Some("org.test.action"),
+            "ActionPlugin",
+            PluginInput::FrameOnly,
+            &[],
+            log,
+            true,
+        );
+        let request = PluginActionRequest {
+            request_id: 7,
+            action_id: "export".into(),
+            scope: augur_plugin_api::ActionScopePayload::Plugin,
+            params: serde_json::Value::Null,
+        };
+        record
+            .plugin_mut()
+            .unwrap()
+            .on_action(&request, &ExecutionContext::fail_closed())
+            .expect("action succeeds");
+        assert_eq!(*action_log.lock().unwrap(), vec!["export".to_owned()]);
+
+        let control = PluginControlVTable {
+            vtable_size: std::mem::size_of::<PluginControlVTable>() - 1,
+            process_control: stub_process_control,
+            handle_service_request: stub_handle_service_request,
+            control_snapshots: stub_json,
+        };
+        let mut vtable = test_vtable();
+        vtable.control_vtable = &control;
+        let err = match validate_plugin_vtable(&vtable) {
+            Ok(_) => panic!("control vtable size mismatch should fail"),
+            Err(err) => err,
+        };
+        assert!(err.contains("control vtable size mismatch"), "{err}");
+    }
+
+    unsafe extern "C" fn stub_process_control(_: *mut c_void, _: *mut FfiPluginControlContext) {}
+
+    unsafe extern "C" fn stub_handle_service_request(
+        _: *mut c_void,
+        _: FfiSlice<u8>,
+        _: augur_plugin_api::FfiExecutionContext,
+        _: *mut *const u8,
+        _: *mut usize,
+    ) {
     }
 }
