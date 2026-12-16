@@ -1,0 +1,568 @@
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use augur_core::analysis::{AnalysisOutput, AnalysisSeverity as CoreSeverity, AnalysisWarning};
+use augur_core::pipeline::PreviewFrame;
+use augur_plugin_api::{
+    ExecutionContext, FfiCdEvent, PluginActionRequest, PluginCapabilities, PluginDiscontinuity,
+    PluginInput, SettingsSchema, StatusEntry,
+};
+use serde_json::Value;
+
+use crate::{
+    event_history::AnalysisPassContext,
+    loader::DynPlugin,
+    manifest::{default_plugins_dir, load_record, open_directory, plugin_phase_label, PluginSpec},
+};
+
+/// Host-published UI snapshot for one managed plugin owned by the worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginUiDescriptor {
+    pub index: usize,
+    pub name: String,
+    pub id: Option<String>,
+    pub description: String,
+    pub domain: String,
+    pub version: String,
+    pub phase_label: &'static str,
+    pub status_label: &'static str,
+    pub load_error: Option<String>,
+    pub enabled: bool,
+    pub input_kind: PluginInput,
+    pub capabilities: PluginCapabilities,
+    pub dependencies: Vec<String>,
+    pub declared_host_commands: Vec<String>,
+    pub settings_schema: SettingsSchema,
+    pub setting_values: HashMap<String, Value>,
+    pub status_entries: Vec<StatusEntry>,
+    pub has_control_extension: bool,
+}
+
+pub struct ManagedPlugin {
+    pub(crate) spec: PluginSpec,
+    pub(crate) plugin: Option<DynPlugin>,
+    pub(crate) load_error: Option<String>,
+    pub(crate) enabled: bool,
+}
+
+impl ManagedPlugin {
+    pub fn plugin(&self) -> Option<&DynPlugin> {
+        self.plugin.as_ref()
+    }
+
+    pub fn plugin_mut(&mut self) -> Option<&mut DynPlugin> {
+        self.plugin.as_mut()
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled && self.plugin.is_some()
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) -> bool {
+        if self.plugin.is_none() {
+            let changed = self.enabled;
+            self.enabled = false;
+            return changed;
+        }
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        if let Some(plugin) = self.plugin.as_mut() {
+            if enabled {
+                plugin.invalidate_ui_cache();
+            } else {
+                plugin.on_discontinuity(PluginDiscontinuity::Disabled);
+            }
+        }
+        true
+    }
+
+    pub fn name(&self) -> &str {
+        self.plugin
+            .as_ref()
+            .map(|plugin| plugin.name())
+            .or_else(|| {
+                self.spec
+                    .manifest
+                    .as_ref()
+                    .map(|manifest| manifest.name.as_str())
+            })
+            .unwrap_or(&self.spec.display_name)
+    }
+
+    pub fn description(&self) -> &str {
+        self.plugin
+            .as_ref()
+            .map(|plugin| plugin.description())
+            .or_else(|| {
+                self.spec
+                    .manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.description.as_deref())
+            })
+            .unwrap_or("")
+    }
+
+    pub fn domain(&self) -> &str {
+        self.spec
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.domain.as_deref())
+            .unwrap_or("-")
+    }
+
+    pub fn version(&self) -> &str {
+        self.spec
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.version.as_str())
+            .unwrap_or("-")
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.plugin.is_some() {
+            "loaded"
+        } else {
+            "error"
+        }
+    }
+
+    pub fn phase_label(&self) -> &'static str {
+        self.plugin
+            .as_ref()
+            .map(|plugin| plugin_phase_label(plugin.input_kind()))
+            .unwrap_or("-")
+    }
+}
+
+pub struct PluginManager {
+    pub(crate) plugins_dir: PathBuf,
+    pub(crate) records: Vec<ManagedPlugin>,
+}
+
+impl PluginManager {
+    pub fn new(plugins_dir: PathBuf) -> Self {
+        Self {
+            plugins_dir,
+            records: Vec::new(),
+        }
+    }
+
+    pub fn new_default() -> Self {
+        Self::new(default_plugins_dir())
+    }
+
+    pub fn plugins_dir(&self) -> &Path {
+        &self.plugins_dir
+    }
+
+    pub fn records(&self) -> &[ManagedPlugin] {
+        &self.records
+    }
+
+    pub fn records_mut(&mut self) -> &mut [ManagedPlugin] {
+        &mut self.records
+    }
+
+    pub fn scan_and_load(&mut self) -> Result<(), String> {
+        fs::create_dir_all(&self.plugins_dir)
+            .map_err(|err| format!("creating plugin directory failed: {err}"))?;
+
+        let previously_enabled: HashSet<PathBuf> = self
+            .records
+            .iter()
+            .filter(|record| record.enabled())
+            .map(|record| record.spec.entry_dir.clone())
+            .collect();
+
+        let mut records = Vec::new();
+        let entries = fs::read_dir(&self.plugins_dir)
+            .map_err(|err| format!("reading plugin directory failed: {err}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("reading plugin entry failed: {err}"))?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            records.push(load_record(path));
+        }
+
+        let mut id_counts = HashMap::new();
+        for id in records
+            .iter()
+            .filter_map(|record| record.plugin.as_ref().and_then(DynPlugin::id))
+        {
+            *id_counts.entry(id.to_owned()).or_insert(0_usize) += 1;
+        }
+        for record in &mut records {
+            let duplicate_id = record
+                .plugin
+                .as_ref()
+                .and_then(DynPlugin::id)
+                .filter(|id| id_counts.get(*id).copied().unwrap_or_default() > 1)
+                .map(str::to_owned);
+            if let Some(id) = duplicate_id {
+                record.plugin = None;
+                record.enabled = false;
+                record.load_error = Some(format!(
+                    "duplicate stable plugin id `{id}`; every control-plane participant must have a unique manifest id"
+                ));
+            } else if record.plugin.is_some() && previously_enabled.contains(&record.spec.entry_dir)
+            {
+                record.enabled = true;
+            }
+        }
+        records.sort_by_key(|record| record.name().to_ascii_lowercase());
+        self.records = records;
+        Ok(())
+    }
+
+    pub fn reload_plugin(&mut self, index: usize) -> Result<(), String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        let was_enabled = record.enabled();
+        let mut refreshed = load_record(record.spec.entry_dir.clone());
+        let result = match &refreshed.load_error {
+            Some(err) => Err(err.clone()),
+            None => {
+                refreshed.enabled = was_enabled && refreshed.plugin.is_some();
+                Ok(())
+            }
+        };
+        *record = refreshed;
+        result
+    }
+
+    pub fn set_plugin_enabled(&mut self, index: usize, enabled: bool) -> Result<bool, String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        if enabled && record.plugin.is_none() {
+            return Err(format!("plugin '{}' is not loaded", record.name()));
+        }
+        Ok(record.set_enabled(enabled))
+    }
+
+    pub fn set_plugin_setting(
+        &mut self,
+        index: usize,
+        key: &str,
+        value: &Value,
+    ) -> Result<bool, String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        let plugin_name = record.name().to_owned();
+        let Some(plugin) = record.plugin_mut() else {
+            return Err(format!("plugin '{plugin_name}' is not loaded"));
+        };
+        let updated = plugin.set_setting_value(key, value)?;
+        if updated {
+            plugin.on_discontinuity(PluginDiscontinuity::SettingsChanged);
+        }
+        Ok(updated)
+    }
+
+    pub fn invoke_plugin_action(
+        &mut self,
+        index: usize,
+        request: &PluginActionRequest,
+        execution: &ExecutionContext,
+    ) -> Result<(), String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        let plugin_name = record.name().to_owned();
+        let Some(plugin) = record.plugin_mut() else {
+            return Err(format!("plugin '{plugin_name}' is not loaded"));
+        };
+        plugin.on_action(request, execution)
+    }
+
+    pub fn reset_plugin(&mut self, index: usize) -> Result<(), String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        let plugin_name = record.name().to_owned();
+        let Some(plugin) = record.plugin_mut() else {
+            return Err(format!("plugin '{plugin_name}' is not loaded"));
+        };
+        plugin.reset();
+        Ok(())
+    }
+
+    pub fn ui_descriptors(&mut self, warnings: &mut Vec<String>) -> Vec<PluginUiDescriptor> {
+        self.records
+            .iter_mut()
+            .enumerate()
+            .map(|(index, record)| {
+                let enabled = record.enabled();
+                let name = record.name().to_owned();
+                let description = record.description().to_owned();
+                let domain = record.domain().to_owned();
+                let version = record.version().to_owned();
+                let phase_label = record.phase_label();
+                let status_label = record.status_label();
+                let load_error = record.load_error().map(str::to_owned);
+                let (
+                    id,
+                    input_kind,
+                    capabilities,
+                    dependencies,
+                    declared_host_commands,
+                    settings_schema,
+                    setting_values,
+                    status_entries,
+                    has_control_extension,
+                ) = if let Some(plugin) = record.plugin_mut() {
+                    if let Err(err) = plugin.refresh_settings_schema_if_stale() {
+                        warnings.push(format!("reading schema from {name} failed: {err}"));
+                    }
+                    let id = plugin.id().map(str::to_owned);
+                    let input_kind = plugin.input_kind();
+                    let capabilities = plugin.capabilities();
+                    let dependencies = plugin.dependencies().to_vec();
+                    let declared_host_commands = plugin.declared_host_commands().to_vec();
+                    let settings_schema = plugin.settings_schema().clone();
+                    let setting_values = plugin.snapshot_setting_values();
+                    let status_entries = match plugin.status_entries_cached() {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            warnings.push(format!("reading status from {name} failed: {err}"));
+                            Vec::new()
+                        }
+                    };
+                    let has_control_extension = plugin.has_control_extension();
+                    (
+                        id,
+                        input_kind,
+                        capabilities,
+                        dependencies,
+                        declared_host_commands,
+                        settings_schema,
+                        setting_values,
+                        status_entries,
+                        has_control_extension,
+                    )
+                } else {
+                    (
+                        record.spec.manifest.as_ref().and_then(|m| m.id.clone()),
+                        PluginInput::FrameOnly,
+                        PluginCapabilities::default(),
+                        Vec::new(),
+                        record
+                            .spec
+                            .manifest
+                            .as_ref()
+                            .map(|m| m.host_commands.clone())
+                            .unwrap_or_default(),
+                        SettingsSchema::default(),
+                        HashMap::new(),
+                        Vec::new(),
+                        false,
+                    )
+                };
+                PluginUiDescriptor {
+                    index,
+                    name,
+                    id,
+                    description,
+                    domain,
+                    version,
+                    phase_label,
+                    status_label,
+                    load_error,
+                    enabled,
+                    input_kind,
+                    capabilities,
+                    dependencies,
+                    declared_host_commands,
+                    settings_schema,
+                    setting_values,
+                    status_entries,
+                    has_control_extension,
+                }
+            })
+            .collect()
+    }
+
+    /// Computes deterministic execution order for enabled plugins using Kahn
+    /// topological sorting over `Plugin::dependencies()` (manifest IDs),
+    /// ordered by `(phase_rank, record_index)`. Missing/disabled dependencies
+    /// and dependency cycles produce warnings.
+    pub fn resolve_execution_order(&self) -> (Vec<usize>, Vec<AnalysisWarning>) {
+        let len = self.records.len();
+        let mut warnings = Vec::new();
+        let mut enabled_indices = Vec::new();
+        let mut phase_rank = vec![0_u8; len];
+        let mut loaded_ids: HashMap<&str, usize> = HashMap::new();
+
+        for (index, record) in self.records.iter().enumerate() {
+            let Some(plugin) = record.plugin() else {
+                continue;
+            };
+            if let Some(id) = plugin.id() {
+                loaded_ids.insert(id, index);
+            }
+            if record.enabled() {
+                enabled_indices.push(index);
+                phase_rank[index] = match plugin.input_kind() {
+                    PluginInput::FrameOnly => 0,
+                    PluginInput::RawEvents => 1,
+                    PluginInput::DerivedData => 2,
+                };
+            }
+        }
+
+        let mut dependents = vec![Vec::<usize>::new(); len];
+        let mut in_degree = vec![0_usize; len];
+        for &record_idx in &enabled_indices {
+            let plugin = self.records[record_idx]
+                .plugin()
+                .expect("enabled record has plugin");
+            let mut seen_deps = HashSet::new();
+            for dep_id in plugin.dependencies() {
+                if !seen_deps.insert(dep_id.as_str()) {
+                    continue;
+                }
+                match loaded_ids.get(dep_id.as_str()).copied() {
+                    None => warnings.push(AnalysisWarning {
+                        source: "plugin-runtime".into(),
+                        severity: CoreSeverity::Warning,
+                        message: format!(
+                            "plugin '{}' depends on '{}', which is not loaded",
+                            plugin.name(),
+                            dep_id
+                        ),
+                    }),
+                    Some(dep_idx) if !self.records[dep_idx].enabled() => {
+                        warnings.push(AnalysisWarning {
+                            source: "plugin-runtime".into(),
+                            severity: CoreSeverity::Warning,
+                            message: format!(
+                                "plugin '{}' depends on '{}', which is disabled",
+                                plugin.name(),
+                                dep_id
+                            ),
+                        })
+                    }
+                    Some(dep_idx) if dep_idx == record_idx => {
+                        warnings.push(AnalysisWarning {
+                            source: "plugin-runtime".into(),
+                            severity: CoreSeverity::Warning,
+                            message: format!(
+                                "plugin '{}' declares a dependency cycle on itself ('{}')",
+                                plugin.name(),
+                                dep_id
+                            ),
+                        });
+                    }
+                    Some(dep_idx) => {
+                        dependents[dep_idx].push(record_idx);
+                        in_degree[record_idx] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ready = BinaryHeap::new();
+        for &record_idx in &enabled_indices {
+            if in_degree[record_idx] == 0 {
+                ready.push(Reverse((phase_rank[record_idx], record_idx)));
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(enabled_indices.len());
+        let mut visited = vec![false; len];
+        while let Some(Reverse((_, u))) = ready.pop() {
+            visited[u] = true;
+            ordered.push(u);
+            for &v in &dependents[u] {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    ready.push(Reverse((phase_rank[v], v)));
+                }
+            }
+        }
+
+        if ordered.len() < enabled_indices.len() {
+            let mut remaining: Vec<usize> = enabled_indices
+                .into_iter()
+                .filter(|&idx| !visited[idx])
+                .collect();
+            remaining.sort_by_key(|&idx| (phase_rank[idx], idx));
+            let cycle_names: Vec<&str> = remaining
+                .iter()
+                .map(|&idx| self.records[idx].name())
+                .collect();
+            warnings.push(AnalysisWarning {
+                source: "plugin-runtime".into(),
+                severity: CoreSeverity::Warning,
+                message: format!(
+                    "plugin dependency cycle detected involving {}; falling back to phase order",
+                    cycle_names.join(", ")
+                ),
+            });
+            ordered.extend(remaining);
+        }
+
+        (ordered, warnings)
+    }
+
+    pub fn execute_pass(
+        &mut self,
+        frame: &PreviewFrame,
+        raw_events: &[FfiCdEvent],
+        pass: &AnalysisPassContext<'_>,
+        output: &mut AnalysisOutput,
+        context_data: &mut HashMap<String, Vec<u8>>,
+        persistent_data: &mut HashMap<String, Vec<u8>>,
+    ) {
+        let (order, mut warnings) = self.resolve_execution_order();
+        output.warnings.append(&mut warnings);
+        for record_idx in order {
+            let Some(plugin) = self.records[record_idx].plugin_mut() else {
+                continue;
+            };
+            // Only RawEvents plugins receive the current frame's raw events —
+            // declaring an input kind decides visibility cleanly across live
+            // and offline execution.
+            let events = if plugin.input_kind() == PluginInput::RawEvents {
+                raw_events
+            } else {
+                &[]
+            };
+            plugin.process_frame(frame, events, pass, output, context_data, persistent_data);
+        }
+    }
+
+    pub fn open_plugins_dir(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.plugins_dir)
+            .map_err(|err| format!("creating plugin directory failed: {err}"))?;
+        open_directory(&self.plugins_dir)
+    }
+}
+
+/// Delivers a discontinuity to every loaded plugin. Host-managed enablement
+/// state stays untouched while plugins reset or update internal state.
+pub(crate) fn notify_plugins_of_discontinuity(
+    manager: &mut PluginManager,
+    reason: PluginDiscontinuity,
+) {
+    for record in manager.records_mut() {
+        let Some(plugin) = record.plugin_mut() else {
+            continue;
+        };
+        plugin.on_discontinuity(reason);
+    }
+}
