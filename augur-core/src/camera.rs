@@ -544,6 +544,11 @@ impl OpenedCamera {
 pub trait CameraDriver: Send + Sync {
     fn driver_id(&self) -> &'static str;
     fn display_name(&self) -> &'static str;
+    /// Virtual/simulated drivers are excluded from automatic `open_first()`
+    /// physical camera discovery and must be opened explicitly by `driver_id`.
+    fn is_virtual(&self) -> bool {
+        false
+    }
     fn default_capabilities(&self) -> CameraCapabilities;
     fn enumerate(&self) -> Result<Vec<CameraDescriptor>>;
     fn open(&self, device_id: Option<&str>) -> Result<OpenedCamera>;
@@ -578,7 +583,9 @@ impl CameraDriverRegistry {
 
     pub fn default_capabilities(&self) -> CameraCapabilities {
         self.drivers
-            .first()
+            .iter()
+            .find(|driver| !driver.is_virtual())
+            .or_else(|| self.drivers.first())
             .map(|driver| driver.default_capabilities())
             .unwrap_or_default()
     }
@@ -604,11 +611,21 @@ impl CameraDriverRegistry {
             return Err(CameraError::Config("no camera drivers registered".into()));
         }
         let mut errors = Vec::new();
+        let mut saw_physical_driver = false;
         for driver in &self.drivers {
+            if driver.is_virtual() {
+                continue;
+            }
+            saw_physical_driver = true;
             match driver.open(None) {
                 Ok(opened) => return Ok(opened),
                 Err(err) => errors.push(format!("{}: {err}", driver.driver_id())),
             }
+        }
+        if !saw_physical_driver {
+            return Err(CameraError::Config(
+                "no physical camera drivers registered".into(),
+            ));
         }
         Err(CameraError::Transport(format!(
             "no camera available across registered drivers ({})",

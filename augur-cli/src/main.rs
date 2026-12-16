@@ -237,6 +237,9 @@ fn update(check_only: bool, assume_yes: bool) -> Result<()> {
 fn default_camera_registry() -> CameraDriverRegistry {
     let mut registry = CameraDriverRegistry::new();
     registry.register(Box::new(augur_prophesee::PropheseeDriver));
+    registry.register(Box::new(
+        augur_core::simulated_camera::SimulatedCameraDriver,
+    ));
     registry
 }
 

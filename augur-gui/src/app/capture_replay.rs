@@ -549,7 +549,51 @@ impl CameraApp {
             if roi_was_full {
                 self.config.roi =
                     augur_core::config::RoiConfig::full_frame_for(next_width, next_height);
+            } else {
+                self.config.roi.x = self.config.roi.x.min(next_width.saturating_sub(1));
+                self.config.roi.y = self.config.roi.y.min(next_height.saturating_sub(1));
+                self.config.roi.width = self
+                    .config
+                    .roi
+                    .width
+                    .max(1)
+                    .min(next_width.saturating_sub(self.config.roi.x).max(1));
+                self.config.roi.height = self
+                    .config
+                    .roi
+                    .height
+                    .max(1)
+                    .min(next_height.saturating_sub(self.config.roi.y).max(1));
             }
+            if !self
+                .camera_capabilities
+                .parameters
+                .digital_filters
+                .supports_stc
+            {
+                self.config.digital_filter.stc_enabled = false;
+            }
+            if !self
+                .camera_capabilities
+                .parameters
+                .digital_filters
+                .supports_trail
+            {
+                self.config.digital_filter.trail_enabled = false;
+            }
+            if self.config.external_triggers.enabled
+                && !self
+                    .camera_capabilities
+                    .trigger_channels
+                    .iter()
+                    .any(|ch| ch.channel == self.config.external_triggers.channel)
+            {
+                self.config.external_triggers.enabled = false;
+            }
+            self.config
+                .pixel_mask
+                .masked_pixels
+                .retain(|&(x, y)| x < next_width && y < next_height);
             if !self.pixel_scale_calibrated {
                 if let Some(pitch_nm) = self.camera_capabilities.default_pixel_pitch_nm {
                     self.nm_per_pixel = pitch_nm;
@@ -560,7 +604,15 @@ impl CameraApp {
     }
 
     pub(super) fn probe_camera(&mut self) {
-        match self.camera_registry.open_first() {
+        self.probe_camera_driver(None);
+    }
+
+    pub(super) fn probe_camera_driver(&mut self, driver_id: Option<&str>) {
+        let result = match driver_id {
+            Some(id) => self.camera_registry.open(id, None),
+            None => self.camera_registry.open_first(),
+        };
+        match result {
             Ok(opened) => {
                 let info = opened.device_info().clone();
                 let capabilities = opened.capabilities().clone();
@@ -1008,7 +1060,18 @@ impl CameraApp {
             opts
         };
 
-        let opened = self.camera_registry.open_first().map_err(|e| {
+        let opened = match self.active_driver_id.as_deref() {
+            Some(id)
+                if self
+                    .camera_registry
+                    .driver(id)
+                    .is_some_and(|driver| driver.is_virtual()) =>
+            {
+                self.camera_registry.open(id, None)
+            }
+            _ => self.camera_registry.open_first(),
+        }
+        .map_err(|e| {
             let message = format!("open camera failed: {e}");
             crate::diagnostics::error(&message);
             message

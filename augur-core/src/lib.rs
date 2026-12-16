@@ -10,6 +10,7 @@ pub mod metadata;
 mod pacing;
 pub mod pipeline;
 pub mod replay;
+pub mod simulated_camera;
 
 pub use decoded_replay::{
     DecodedEventFileCamera, DecodedReplayEventSource, PackedEventPreviewDecoder,

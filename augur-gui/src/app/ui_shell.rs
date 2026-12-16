@@ -494,12 +494,30 @@ impl eframe::App for CameraApp {
                 });
 
                 // ── Camera ────────────────────────────────────────────────────
+                let using_virtual_driver = self.active_driver_id.as_deref().is_some_and(|id| {
+                    self.camera_registry
+                        .driver(id)
+                        .is_some_and(|driver| driver.is_virtual())
+                });
                 ui.menu_button("Camera", |ui| {
                     if ui
                         .add_enabled(mode == AppMode::Idle, egui::Button::new("Probe Camera"))
                         .clicked()
                     {
                         self.probe_camera();
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            mode == AppMode::Idle,
+                            egui::Button::new("Use Simulated Camera"),
+                        )
+                        .on_hover_text(
+                            "Select the built-in 640x480 simulated event camera for hardware-free preview.",
+                        )
+                        .clicked()
+                    {
+                        self.probe_camera_driver(Some("simulated"));
                         ui.close();
                     }
                     ui.separator();
@@ -519,6 +537,7 @@ impl eframe::App for CameraApp {
                         .add_enabled(
                             (mode == AppMode::Idle || mode == AppMode::Previewing)
                                 && self.camera_info.is_some()
+                                && !using_virtual_driver
                                 && !camera_configuration_workflow_active,
                             egui::Button::new("Record").shortcut_text("\u{2318}R"),
                         )
