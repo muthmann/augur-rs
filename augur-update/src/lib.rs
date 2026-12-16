@@ -29,10 +29,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod checksum;
 mod feed;
 mod install;
+mod plugins;
 mod target;
 mod version;
 
 pub use install::{install_kind, Applied};
+pub use plugins::{
+    apply_staged_plugin, check_plugin_update, current_plugin_target, discard_staged_plugin,
+    download_and_stage_plugin, PluginRelease, PluginReleaseAsset, PluginTarget, PluginUpdateSource,
+    PluginUpdateStatus, StagedPluginUpdate, DEFAULT_PLUGIN_TOKEN_ENV,
+};
 pub use target::{PayloadKind, Target};
 pub use version::{ParseVersionError, Version};
 
@@ -238,11 +244,11 @@ pub fn download(
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(&release.asset.name);
 
-    let mut response = agent()
+    let mut response = make_agent()
         .get(&release.asset.url)
         .header("Accept", "application/octet-stream")
         .call()
-        .map_err(http_error)?;
+        .map_err(http_err)?;
 
     let mut reader = response.body_mut().as_reader();
     let mut file = File::create(&path)?;
@@ -307,7 +313,7 @@ fn repo() -> String {
         .unwrap_or_else(|| DEFAULT_REPO.to_owned())
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn make_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS)))
         .user_agent(USER_AGENT)
@@ -316,17 +322,17 @@ fn agent() -> ureq::Agent {
 }
 
 fn get_text(url: &str) -> Result<String, UpdateError> {
-    agent()
+    make_agent()
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(http_error)?
+        .map_err(http_err)?
         .body_mut()
         .read_to_string()
-        .map_err(http_error)
+        .map_err(http_err)
 }
 
-fn http_error(error: ureq::Error) -> UpdateError {
+pub(crate) fn http_err(error: ureq::Error) -> UpdateError {
     UpdateError::Http(error.to_string())
 }
 

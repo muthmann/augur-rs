@@ -31,6 +31,9 @@ pub(crate) struct ApiRelease {
 pub(crate) struct ApiAsset {
     pub name: String,
     pub browser_download_url: String,
+    /// GitHub REST API asset URL, required for authenticated private releases.
+    #[serde(default)]
+    pub url: String,
     #[serde(default)]
     pub size: u64,
 }
