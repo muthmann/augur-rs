@@ -14,7 +14,7 @@ mod point_cloud;
 pub mod preview;
 mod preview_perf;
 mod preview_renderer;
-pub mod profile_store;
+mod profile_store;
 mod python_ingress;
 mod render_backend;
 mod settings;
