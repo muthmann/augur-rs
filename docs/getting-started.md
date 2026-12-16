@@ -68,14 +68,29 @@ selection, and plugin analysis.
 cargo run -p augur-gui --bin AugurRS
 ```
 
-1. Use `File -> Open Replay` to load a `.raw`, `.csv`, `.bin`, `.npy`, or `.h5` / `.hdf5` file.
+1. Use `File -> Open Replay` to load a `.raw`, `.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, or `.h5` / `.hdf5` file.
 2. Press `2` or use the toolbar to switch to split 2D+3D view.
 3. Use the timeline to scrub through the recording.
 4. Enable plugins from `Analysis` to run live analysis on the replayed data.
 5. Click markers in 2D, rows in tables, or points in 3D — selections are linked across all views.
 6. Press `L` to link the 2D ROI to the 3D view for spatial filtering.
 
-If you have a camera and want to do live capture, continue below.
+HDF5 replay requires a build with the `hdf5` feature as described above. AEDAT 4.0 replay supports uncompressed and LZ4-compressed files; Event Stream replay supports v2.0 DVS and ATIS streams.
+
+## Hardware-Free Live Preview
+
+The built-in **Simulated Event Camera** generates a `640x480` synthetic event stream, so you can exercise live preview and plugin analysis without connecting hardware.
+
+In the GUI, choose `Camera -> Use Simulated Camera`, then `Camera -> Preview`. On the CLI, enumerate the registered drivers and query the simulated device with:
+
+```bash
+cargo run --bin augur -- devices
+cargo run --bin augur -- status --driver simulated
+```
+
+The simulated device ID is `sim-0`; select it explicitly with `--device sim-0` when needed. Automatic camera opening skips virtual drivers, so use `--driver simulated` for this source.
+
+If you have a Prophesee EVK4 and want to do physical camera capture, continue below.
 
 ---
 
@@ -127,13 +142,13 @@ cargo run -p augur-gui --bin AugurRS
 
 Suggested first run:
 
-1. Click `Probe` to detect the EVK4 and populate device information.
-2. Click `Preview` to start live display.
+1. Choose `Camera -> Probe Camera` to detect the EVK4 and populate device information. For a hardware-free session, choose `Camera -> Use Simulated Camera` instead.
+2. Choose `Camera -> Preview` to start live display.
 3. Press `2` to switch to split 2D+3D view and see live events in both preview and 3D point cloud.
 4. Adjust pixel scale, acquisition time, or retained history budget from the top-bar `Settings` menu.
 5. Adjust ROI, pixel mask, or digital filters in the left settings panel.
 6. Click `Apply Settings` to push live camera changes while previewing.
-7. Click `Record` when you are ready to capture to disk.
+7. With a physical camera, choose `Camera -> Record` when you are ready to capture to disk. GUI recording is disabled for the simulated camera.
 
 ## Next Steps
 
