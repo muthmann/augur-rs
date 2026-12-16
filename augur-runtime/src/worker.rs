@@ -397,6 +397,12 @@ impl LiveAnalysisWorker {
             .send(LiveAnalysisCommand::ReloadPlugin { epoch, index });
     }
 
+    pub fn unload_plugin(&self, index: usize, epoch: u64) {
+        let _ = self
+            .inbox
+            .send(LiveAnalysisCommand::UnloadPlugin { epoch, index });
+    }
+
     pub fn reset_plugin(&self, index: usize, epoch: u64) {
         let _ = self
             .inbox
@@ -561,6 +567,10 @@ pub(crate) enum LiveAnalysisCommand {
         epoch: u64,
     },
     ReloadPlugin {
+        epoch: u64,
+        index: usize,
+    },
+    UnloadPlugin {
         epoch: u64,
         index: usize,
     },
@@ -909,6 +919,18 @@ impl WorkerState {
             LiveAnalysisCommand::ReloadPlugin { epoch, index } => {
                 self.active_epoch = self.active_epoch.max(epoch);
                 if let Err(err) = self.manager.reload_plugin(index) {
+                    self.pending_control_warnings.push(err);
+                }
+                self.host_snapshot_cache.clear();
+                self.event_store.clear();
+                self.control.reset_requests();
+                self.publish_control(control_results, notifications);
+                *last_control_tick = Instant::now();
+                handled
+            }
+            LiveAnalysisCommand::UnloadPlugin { epoch, index } => {
+                self.active_epoch = self.active_epoch.max(epoch);
+                if let Err(err) = self.manager.unload_plugin(index) {
                     self.pending_control_warnings.push(err);
                 }
                 self.host_snapshot_cache.clear();

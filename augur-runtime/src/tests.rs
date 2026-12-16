@@ -311,6 +311,67 @@ host_commands = ["start_recording", "stop_recording"]
 }
 
 #[test]
+fn manifest_defaults_to_no_update_config() {
+    let manifest: PluginManifest = toml::from_str(
+        r#"
+name = "Example Plugin"
+version = "1.0.0"
+"#,
+    )
+    .expect("manifest without update metadata is valid");
+
+    assert_eq!(manifest.update, None);
+}
+
+#[test]
+fn manifest_parses_minimal_update_config() {
+    let manifest: PluginManifest = toml::from_str(
+        r#"
+name = "Example Plugin"
+version = "1.0.0"
+
+[update]
+github_repo = "org/repo"
+"#,
+    )
+    .expect("minimal update metadata is valid");
+
+    assert_eq!(
+        manifest.update,
+        Some(PluginUpdateConfig {
+            github_repo: "org/repo".into(),
+            asset_prefix: None,
+            token_env: None,
+        })
+    );
+}
+
+#[test]
+fn manifest_parses_full_update_config() {
+    let manifest: PluginManifest = toml::from_str(
+        r#"
+name = "Example Plugin"
+version = "1.0.0"
+
+[update]
+github_repo = "org/repo"
+asset_prefix = "example-plugin"
+token_env = "GITHUB_TOKEN"
+"#,
+    )
+    .expect("full update metadata is valid");
+
+    assert_eq!(
+        manifest.update,
+        Some(PluginUpdateConfig {
+            github_repo: "org/repo".into(),
+            asset_prefix: Some("example-plugin".into()),
+            token_env: Some("GITHUB_TOKEN".into()),
+        })
+    );
+}
+
+#[test]
 fn manifest_rejects_a_newer_host_requirement_before_loading_the_library() {
     let plugins_dir = unique_temp_dir("manifest-newer-host");
     fs::create_dir_all(&plugins_dir).expect("test plugin directory is created");
@@ -1403,6 +1464,7 @@ pub(super) fn test_fixture_plugin(
         domain: None,
         library: None,
         host_commands: Vec::new(),
+        update: None,
     };
     ManagedPlugin {
         spec: PluginSpec {
@@ -1840,6 +1902,36 @@ fn host_managed_enable_toggle_delivers_disabled_discontinuity_once() {
         *discontinuities.lock().unwrap(),
         vec![PluginDiscontinuity::Disabled]
     );
+}
+
+#[test]
+fn unload_plugin_releases_the_plugin_and_marks_it_unloaded() {
+    let (record, discontinuities, _) = make_dag_record(
+        Some("test.unload"),
+        "Unload",
+        PluginInput::FrameOnly,
+        &[],
+        Arc::new(Mutex::new(Vec::new())),
+        true,
+    );
+    let mut manager = PluginManager::new(unique_temp_dir("unload-plugin"));
+    manager.records.push(record);
+
+    manager.unload_plugin(0).expect("loaded plugin unloads");
+
+    let record = &manager.records()[0];
+    assert!(record.plugin().is_none());
+    assert!(!record.enabled);
+    assert_eq!(record.status_label(), "unloaded");
+    assert_eq!(
+        *discontinuities.lock().unwrap(),
+        vec![PluginDiscontinuity::Disabled]
+    );
+
+    let error = manager
+        .unload_plugin(1)
+        .expect_err("out-of-range plugin index is rejected");
+    assert_eq!(error, "plugin index 1 is out of range");
 }
 
 #[test]

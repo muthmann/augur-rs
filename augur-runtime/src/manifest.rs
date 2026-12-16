@@ -9,6 +9,15 @@ use serde::Deserialize;
 
 use crate::{loader::DynPlugin, manager::ManagedPlugin};
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PluginUpdateConfig {
+    pub github_repo: String,
+    #[serde(default)]
+    pub asset_prefix: Option<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginManifest {
     /// Stable machine identity used for service routing and capability grants.
@@ -29,6 +38,8 @@ pub struct PluginManifest {
     /// the first gate; the GUI applies its own persisted user consent.
     #[serde(default)]
     pub host_commands: Vec<String>,
+    #[serde(default)]
+    pub update: Option<PluginUpdateConfig>,
 }
 
 #[derive(Debug, Clone)]

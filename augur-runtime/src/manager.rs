@@ -16,13 +16,18 @@ use serde_json::Value;
 use crate::{
     event_history::AnalysisPassContext,
     loader::DynPlugin,
-    manifest::{default_plugins_dir, load_record, open_directory, plugin_phase_label, PluginSpec},
+    manifest::{
+        default_plugins_dir, find_library_file, load_record, open_directory, plugin_phase_label,
+        PluginSpec, PluginUpdateConfig,
+    },
 };
 
 /// Host-published UI snapshot for one managed plugin owned by the worker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginUiDescriptor {
     pub index: usize,
+    pub entry_dir: PathBuf,
+    pub update: Option<PluginUpdateConfig>,
     pub name: String,
     pub id: Option<String>,
     pub description: String,
@@ -64,6 +69,27 @@ impl ManagedPlugin {
 
     pub fn enabled(&self) -> bool {
         self.enabled && self.plugin.is_some()
+    }
+
+    pub fn entry_dir(&self) -> &Path {
+        &self.spec.entry_dir
+    }
+
+    pub fn update_config(&self) -> Option<&PluginUpdateConfig> {
+        self.spec
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.update.as_ref())
+    }
+
+    pub fn library_file_name(&self) -> Option<String> {
+        let manifest = self.spec.manifest.as_ref()?;
+        find_library_file(&self.spec.entry_dir, manifest)
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
     }
 
     pub fn set_enabled(&mut self, enabled: bool) -> bool {
@@ -131,8 +157,10 @@ impl ManagedPlugin {
     pub fn status_label(&self) -> &'static str {
         if self.plugin.is_some() {
             "loaded"
-        } else {
+        } else if self.load_error.is_some() {
             "error"
+        } else {
+            "unloaded"
         }
     }
 
@@ -243,6 +271,19 @@ impl PluginManager {
         result
     }
 
+    pub fn unload_plugin(&mut self, index: usize) -> Result<(), String> {
+        let Some(record) = self.records.get_mut(index) else {
+            return Err(format!("plugin index {index} is out of range"));
+        };
+        if record.enabled() {
+            record.set_enabled(false);
+        }
+        record.plugin = None;
+        record.enabled = false;
+        record.load_error = None;
+        Ok(())
+    }
+
     pub fn set_plugin_enabled(&mut self, index: usize, enabled: bool) -> Result<bool, String> {
         let Some(record) = self.records.get_mut(index) else {
             return Err(format!("plugin index {index} is out of range"));
@@ -307,6 +348,8 @@ impl PluginManager {
             .enumerate()
             .map(|(index, record)| {
                 let enabled = record.enabled();
+                let entry_dir = record.spec.entry_dir.clone();
+                let update = record.update_config().cloned();
                 let name = record.name().to_owned();
                 let description = record.description().to_owned();
                 let domain = record.domain().to_owned();
@@ -374,6 +417,8 @@ impl PluginManager {
                 };
                 PluginUiDescriptor {
                     index,
+                    entry_dir,
+                    update,
                     name,
                     id,
                     description,

@@ -20,7 +20,9 @@ pub use event_history::{
 };
 pub use loader::{DynPlugin, PLUGIN_UI_CACHE_INTERVAL};
 pub use manager::{ManagedPlugin, PluginManager, PluginUiDescriptor};
-pub use manifest::{default_plugins_dir, open_directory, plugin_phase_label, PluginManifest};
+pub use manifest::{
+    default_plugins_dir, open_directory, plugin_phase_label, PluginManifest, PluginUpdateConfig,
+};
 pub use offline::{
     json_value_to_toml, probe_replay_file, run_offline_analysis, OfflineAnalysisConfig,
     OfflineAnalysisOptions, OfflineAnalysisSummary, OfflinePluginConfig, OfflineProgress,
