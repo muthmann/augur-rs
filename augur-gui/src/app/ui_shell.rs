@@ -1821,10 +1821,19 @@ impl eframe::App for CameraApp {
         let mut rescan_requested = false;
         let mut open_dir_requested = false;
         let mut manager_toggle: Option<(usize, bool)> = None;
+        let mut plugin_update_check_requested = false;
+        let mut plugin_download_requested: Option<(PathBuf, Option<String>)> = None;
         let manager_descriptors = self.plugin_ui_descriptors.clone();
         let plugins_dir_display = self.plugins_dir.display().to_string();
+        let plugin_updates_enabled = self.plugin_updates.is_enabled();
+        let plugin_updates_checking = self.plugin_updates.is_checking();
+        let plugin_update_busy = mode != AppMode::Idle
+            || self.update_blocker().is_some()
+            || camera_configuration_workflow_active;
+        let plugin_updates = &self.plugin_updates;
+        let mut plugins_window_open = self.plugins_window_open;
         egui::Window::new("Plugin Manager")
-            .open(&mut self.plugins_window_open)
+            .open(&mut plugins_window_open)
             .resizable(true)
             .default_width(760.0)
             .show(ctx, |ui| {
@@ -1838,6 +1847,26 @@ impl eframe::App for CameraApp {
                         .clicked()
                     {
                         rescan_requested = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            plugin_updates_enabled
+                                && !plugin_updates_checking
+                                && !camera_configuration_workflow_active,
+                            egui::Button::new(if plugin_updates_checking {
+                                "Checking Plugin Updates…"
+                            } else {
+                                "Check Plugin Updates"
+                            }),
+                        )
+                        .on_disabled_hover_text(if plugin_updates_enabled {
+                            "Wait for the current check or camera configuration workflow to finish."
+                        } else {
+                            "This build was compiled without plugin update support."
+                        })
+                        .clicked()
+                    {
+                        plugin_update_check_requested = true;
                     }
                     if ui.button("Open Plugins Folder").clicked() {
                         open_dir_requested = true;
@@ -1861,6 +1890,7 @@ impl eframe::App for CameraApp {
                         ui.strong("Status");
                         ui.strong("Enabled");
                         ui.strong("Action");
+                        ui.strong("Update");
                         ui.end_row();
 
                         for descriptor in &manager_descriptors {
@@ -1903,10 +1933,58 @@ impl eframe::App for CameraApp {
                             {
                                 reload_requested = Some(index);
                             }
+
+                            if descriptor.update.is_none() {
+                                ui.label("—");
+                            } else {
+                                match plugin_updates.status_for(&descriptor.entry_dir) {
+                                    crate::updates::PluginUpdateRowState::Disabled
+                                    | crate::updates::PluginUpdateRowState::Idle => {
+                                    ui.label("—");
+                                }
+                                crate::updates::PluginUpdateRowState::Checking => {
+                                    ui.label("Checking…");
+                                }
+                                crate::updates::PluginUpdateRowState::UpToDate => {
+                                    ui.colored_label(status_success_color(), "Up to date");
+                                }
+                                crate::updates::PluginUpdateRowState::Available(version) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("v{version}"));
+                                        if ui
+                                            .add_enabled(
+                                                !plugin_update_busy,
+                                                egui::Button::new("Update"),
+                                            )
+                                            .clicked()
+                                        {
+                                            plugin_download_requested = Some((
+                                                descriptor.entry_dir.clone(),
+                                                descriptor
+                                                    .update
+                                                    .as_ref()
+                                                    .and_then(|config| config.token_env.clone()),
+                                            ));
+                                        }
+                                    });
+                                }
+                                crate::updates::PluginUpdateRowState::Downloading => {
+                                    ui.label("Downloading…");
+                                }
+                                crate::updates::PluginUpdateRowState::Installing => {
+                                    ui.label("Installing…");
+                                }
+                                    crate::updates::PluginUpdateRowState::Error(error) => {
+                                        ui.colored_label(ui.visuals().error_fg_color, "Error")
+                                            .on_hover_text(error);
+                                    }
+                                }
+                            }
                             ui.end_row();
 
                             if let Some(error) = descriptor.load_error.as_deref() {
                                 ui.colored_label(ui.visuals().warn_fg_color, error);
+                                ui.label("");
                                 ui.label("");
                                 ui.label("");
                                 ui.label("");
@@ -1918,6 +1996,15 @@ impl eframe::App for CameraApp {
                         }
                     });
             });
+        self.plugins_window_open = plugins_window_open;
+
+        if plugin_update_check_requested {
+            self.plugin_updates.check_all(&self.plugin_ui_descriptors);
+        }
+        if let Some((entry_dir, token_env)) = plugin_download_requested {
+            self.plugin_updates
+                .start_available_download(entry_dir, token_env);
+        }
 
         if let Some((index, enabled)) = manager_toggle {
             self.set_plugin_enabled(index, enabled);
@@ -2703,6 +2790,7 @@ impl eframe::App for CameraApp {
             self.replay_pause_after_seek_frame,
         );
         let process_interval = self.active_preview_process_interval();
+        self.poll_plugin_updates(ctx);
         self.drive_updates(ctx);
         self.toast_queue.show(ctx);
 

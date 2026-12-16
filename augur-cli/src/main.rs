@@ -15,7 +15,10 @@ use augur_core::{
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::PipelineOptions,
 };
-use augur_runtime::{run_offline_analysis, OfflineAnalysisConfig, OfflineAnalysisOptions};
+use augur_runtime::{
+    default_plugins_dir, run_offline_analysis, OfflineAnalysisConfig, OfflineAnalysisOptions,
+    PluginManager,
+};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -77,6 +80,13 @@ enum Command {
         #[command(subcommand)]
         cmd: ConfigCommand,
     },
+    /// Inspect and update installed analysis plugins.
+    Plugins {
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        cmd: PluginsCommand,
+    },
     /// Check for a newer release, and install it.
     #[cfg(feature = "self-update")]
     Update {
@@ -114,6 +124,22 @@ enum ConfigCommand {
         y: u16,
         #[arg(long)]
         config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginsCommand {
+    /// List installed plugins.
+    List,
+    /// Check configured release feeds for newer plugin versions.
+    #[cfg(feature = "self-update")]
+    CheckUpdates,
+    /// Download and install all available plugin updates.
+    #[cfg(feature = "self-update")]
+    Update {
+        /// Install without the confirmation prompt.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -158,9 +184,257 @@ fn main() -> Result<()> {
             t_end_us,
         } => analyze(input, config, out, plugins_dir, t_start_us, t_end_us),
         Command::Config { cmd } => config_cmd(cmd),
+        Command::Plugins { plugins_dir, cmd } => plugins_cmd(plugins_dir, cmd),
         #[cfg(feature = "self-update")]
         Command::Update { check_only, yes } => update(check_only, yes),
     }
+}
+
+fn plugins_cmd(plugins_dir: Option<PathBuf>, cmd: PluginsCommand) -> Result<()> {
+    let plugins_dir = plugins_dir.unwrap_or_else(default_plugins_dir);
+    match cmd {
+        PluginsCommand::List => plugins_list(plugins_dir),
+        #[cfg(feature = "self-update")]
+        PluginsCommand::CheckUpdates => plugins_check_updates(plugins_dir),
+        #[cfg(feature = "self-update")]
+        PluginsCommand::Update { yes } => plugins_update(plugins_dir, yes),
+    }
+}
+
+fn scan_plugins(plugins_dir: PathBuf) -> Result<PluginManager> {
+    let mut manager = PluginManager::new(plugins_dir);
+    manager
+        .scan_and_load()
+        .map_err(anyhow::Error::msg)
+        .with_context(|| {
+            format!(
+                "failed scanning plugins in {}",
+                manager.plugins_dir().display()
+            )
+        })?;
+    Ok(manager)
+}
+
+fn plugin_id(record: &augur_runtime::ManagedPlugin) -> Option<String> {
+    if let Some(id) = record.plugin().and_then(|plugin| plugin.id()) {
+        return Some(id.to_owned());
+    }
+
+    // Keep inspection and updates useful when the manifest is valid but the
+    // library could not be loaded.
+    let manifest = std::fs::read_to_string(record.entry_dir().join("plugin.toml")).ok()?;
+    toml::from_str::<augur_runtime::PluginManifest>(&manifest)
+        .ok()?
+        .id
+}
+
+fn plugins_list(plugins_dir: PathBuf) -> Result<()> {
+    let manager = scan_plugins(plugins_dir)?;
+    if manager.records().is_empty() {
+        println!(
+            "no plugins installed in {}",
+            manager.plugins_dir().display()
+        );
+        return Ok(());
+    }
+
+    for record in manager.records() {
+        println!("{} {}", record.name(), record.version());
+        println!("  status: {}", record.status_label());
+        if let Some(id) = plugin_id(record) {
+            println!("  id: {id}");
+        }
+        if let Some(update) = record.update_config() {
+            println!("  update: {}", update.github_repo);
+        }
+        if let Some(error) = record.load_error() {
+            println!("  error: {error}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn plugin_update_source(
+    record: &augur_runtime::ManagedPlugin,
+) -> Option<augur_update::PluginUpdateSource> {
+    let update = record.update_config()?;
+    let fallback_id = record
+        .entry_dir()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| record.name().to_owned());
+    let plugin_id = plugin_id(record).unwrap_or(fallback_id);
+    Some(augur_update::PluginUpdateSource {
+        installed_version: record.version().to_owned(),
+        github_repo: update.github_repo.clone(),
+        asset_prefix: update
+            .asset_prefix
+            .clone()
+            .unwrap_or_else(|| plugin_id.clone()),
+        token_env: update.token_env.clone(),
+        plugin_id,
+    })
+}
+
+#[cfg(feature = "self-update")]
+fn plugins_check_updates(plugins_dir: PathBuf) -> Result<()> {
+    let manager = scan_plugins(plugins_dir)?;
+    let mut configured = 0;
+    let mut failed = false;
+
+    for record in manager.records() {
+        let Some(source) = plugin_update_source(record) else {
+            continue;
+        };
+        configured += 1;
+        match augur_update::check_plugin_update(&source) {
+            Ok(augur_update::PluginUpdateStatus::UpToDate(version)) => {
+                println!("{}: up to date ({version})", record.name());
+            }
+            Ok(augur_update::PluginUpdateStatus::Available(release)) => {
+                println!(
+                    "{}: update available {} ({})",
+                    record.name(),
+                    release.version,
+                    release.notes_url
+                );
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: update check failed: {error}", record.name());
+            }
+        }
+    }
+
+    if configured == 0 {
+        println!("no installed plugins have an update source configured");
+    }
+    if failed {
+        anyhow::bail!("one or more plugin update checks failed");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+struct PendingPluginUpdate {
+    name: String,
+    plugin_dir: PathBuf,
+    library_file_name: Option<String>,
+    token_env: Option<String>,
+    release: Box<augur_update::PluginRelease>,
+}
+
+#[cfg(feature = "self-update")]
+fn plugins_update(plugins_dir: PathBuf, assume_yes: bool) -> Result<()> {
+    let manager = scan_plugins(plugins_dir)?;
+    let mut configured = 0;
+    let mut failed = false;
+    let mut pending = Vec::new();
+
+    for record in manager.records() {
+        let Some(source) = plugin_update_source(record) else {
+            continue;
+        };
+        configured += 1;
+        match augur_update::check_plugin_update(&source) {
+            Ok(augur_update::PluginUpdateStatus::UpToDate(version)) => {
+                println!("{}: up to date ({version})", record.name());
+            }
+            Ok(augur_update::PluginUpdateStatus::Available(release)) => {
+                println!(
+                    "{}: update available {} -> {} ({})",
+                    record.name(),
+                    source.installed_version,
+                    release.version,
+                    release.notes_url
+                );
+                pending.push(PendingPluginUpdate {
+                    name: record.name().to_owned(),
+                    plugin_dir: record.entry_dir().to_path_buf(),
+                    library_file_name: record.library_file_name(),
+                    token_env: source.token_env,
+                    release,
+                });
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: update check failed: {error}", record.name());
+            }
+        }
+    }
+
+    if configured == 0 {
+        println!("no installed plugins have an update source configured");
+    }
+    if pending.is_empty() {
+        if failed {
+            anyhow::bail!("one or more plugin update checks failed");
+        }
+        return Ok(());
+    }
+
+    if !assume_yes && !confirm(&format!("install {} plugin update(s) now?", pending.len()))? {
+        println!("cancelled");
+        if failed {
+            anyhow::bail!("one or more plugin update checks failed");
+        }
+        return Ok(());
+    }
+
+    // Dynamic libraries must not remain mapped while their files are replaced.
+    // Every field needed below is owned by `pending`, not borrowed from manager.
+    drop(manager);
+
+    for update in pending {
+        println!(
+            "downloading {} {} ({})…",
+            update.name, update.release.version, update.release.library_asset.name
+        );
+        let staged = match augur_update::download_and_stage_plugin(
+            &update.release,
+            update.token_env.as_deref(),
+        ) {
+            Ok(staged) => staged,
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: download failed: {error}", update.name);
+                continue;
+            }
+        };
+
+        // Applying removes the staging directory on both success and failure.
+        match augur_update::apply_staged_plugin(
+            &staged,
+            &update.plugin_dir,
+            update.library_file_name.as_deref(),
+        ) {
+            Ok(()) => println!("{}: installed {}", update.name, staged.version),
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: installation failed: {error}", update.name);
+            }
+        }
+    }
+
+    if failed {
+        anyhow::bail!("one or more plugin updates failed");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn confirm(prompt: &str) -> Result<bool> {
+    use std::io::Write as _;
+
+    print!("{prompt} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 /// Check for a newer release and, unless `check_only`, install it.
@@ -198,15 +472,9 @@ fn update(check_only: bool, assume_yes: bool) -> Result<()> {
         );
     }
 
-    if !assume_yes {
-        print!("install {} now? [y/N] ", release.version);
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            println!("cancelled");
-            return Ok(());
-        }
+    if !assume_yes && !confirm(&format!("install {} now?", release.version))? {
+        println!("cancelled");
+        return Ok(());
     }
 
     println!("downloading {}…", release.asset.name);

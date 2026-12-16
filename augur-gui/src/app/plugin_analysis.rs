@@ -116,6 +116,42 @@ pub(super) fn python_ingress_dataset_label(info: &PythonIngressDatasetInfo) -> S
         .unwrap_or_else(|| "NumPy event stream".into())
 }
 
+#[cfg(feature = "self-update")]
+fn existing_plugin_library_file_name(entry_dir: &Path) -> Result<Option<String>, String> {
+    let mut libraries = Vec::new();
+    for entry in fs::read_dir(entry_dir).map_err(|error| {
+        format!(
+            "reading plugin directory {} failed: {error}",
+            entry_dir.display()
+        )
+    })? {
+        let entry = entry.map_err(|error| format!("reading plugin file failed: {error}"))?;
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let path = entry.path();
+        if matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("dylib" | "so" | "dll")
+        ) {
+            libraries.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    libraries.sort();
+    match libraries.len() {
+        0 => Ok(None),
+        1 => Ok(libraries.pop()),
+        _ => Err(format!(
+            "multiple plugin libraries found in {}; specify exactly one before updating",
+            entry_dir.display()
+        )),
+    }
+}
+
 pub(super) fn python_ingress_replay_info(
     info: &PythonIngressDatasetInfo,
     events: &[CdEvent],
@@ -475,6 +511,97 @@ impl CameraApp {
         let epoch = self.bump_analysis_epoch();
         self.live_analysis_worker.reload_plugin(index, epoch);
         self.after_live_epoch_bump();
+    }
+
+    #[cfg(feature = "self-update")]
+    pub(super) fn unload_plugin(&mut self, index: usize) {
+        let epoch = self.bump_analysis_epoch();
+        self.live_analysis_worker.unload_plugin(index, epoch);
+        self.after_live_epoch_bump();
+    }
+
+    pub(super) fn poll_plugin_updates(&mut self, ctx: &egui::Context) {
+        self.plugin_updates.poll(ctx);
+        self.plugin_updates
+            .clear_stale_for_unconfigured(&self.plugin_ui_descriptors);
+
+        #[cfg(feature = "self-update")]
+        self.advance_plugin_update_installation();
+    }
+
+    /// Move one staged update through unload, atomic replacement, and reload.
+    /// Worker-published descriptors are the confirmation that the dynamic
+    /// library is no longer loaded; the GUI never assumes that sending the
+    /// unload command has already released it.
+    #[cfg(feature = "self-update")]
+    fn advance_plugin_update_installation(&mut self) {
+        if self.mode != AppMode::Idle
+            || self.analysis_runs.any_running()
+            || self.camera_configuration_workflow_active()
+        {
+            return;
+        }
+
+        if let Some(entry_dir) = self.plugin_updates.next_ready_to_unload() {
+            let Some(descriptor) = self
+                .plugin_ui_descriptors
+                .iter()
+                .find(|descriptor| descriptor.entry_dir == entry_dir)
+            else {
+                self.plugin_updates.discard(&entry_dir);
+                return;
+            };
+            let index = descriptor.index;
+            self.plugin_updates.mark_waiting_unload(&entry_dir);
+            self.unload_plugin(index);
+            return;
+        }
+
+        for descriptor in self.plugin_ui_descriptors.clone() {
+            if descriptor.status_label != "unloaded" {
+                continue;
+            }
+            let Some(staged) = self
+                .plugin_updates
+                .take_waiting_unload_if(&descriptor.entry_dir, |_| true)
+            else {
+                continue;
+            };
+
+            let version = staged.version.to_string();
+            let result = existing_plugin_library_file_name(&descriptor.entry_dir).and_then(
+                |existing_library| {
+                    augur_update::apply_staged_plugin(
+                        &staged,
+                        &descriptor.entry_dir,
+                        existing_library.as_deref(),
+                    )
+                    .map_err(|error| error.to_string())
+                },
+            );
+            // `apply_staged_plugin` already discards on both success and error;
+            // this also covers a failure to inspect the installed directory.
+            augur_update::discard_staged_plugin(&staged);
+            self.reload_plugin(descriptor.index);
+
+            match result {
+                Ok(()) => {
+                    self.plugin_updates.finish_apply(&descriptor.entry_dir);
+                    self.toast_queue.push(
+                        format!("{} updated to v{version}.", descriptor.name),
+                        crate::toast::ToastTone::Success,
+                    );
+                }
+                Err(error) => {
+                    let message = format!("Plugin update for {} failed: {error}", descriptor.name);
+                    self.last_error = Some(message.clone());
+                    self.plugin_updates.fail_apply(&descriptor.entry_dir, error);
+                    self.toast_queue
+                        .push(message, crate::toast::ToastTone::Error);
+                }
+            }
+            return;
+        }
     }
 
     pub(super) fn reset_plugin(&mut self, index: usize) {

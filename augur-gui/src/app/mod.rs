@@ -496,6 +496,7 @@ pub struct CameraApp {
     pub(super) apply_settings_confirm_open: bool,
     pub(super) toast_queue: crate::toast::ToastQueue,
     pub(super) updates: crate::updates::Updates,
+    pub(super) plugin_updates: crate::updates::PluginUpdates,
 }
 
 #[derive(Debug, Clone)]
@@ -713,6 +714,7 @@ impl CameraApp {
             apply_settings_confirm_open: false,
             toast_queue: crate::toast::ToastQueue::default(),
             updates: crate::updates::Updates::new(),
+            plugin_updates: crate::updates::PluginUpdates::new(),
         };
         // Runs on a background thread, at most once a day, and only if the user
         // has not turned it off. Never blocks startup.
