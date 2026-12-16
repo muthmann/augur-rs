@@ -16,36 +16,33 @@ use sha2::{Digest, Sha256};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use augur_core::{
-    analysis::{AnalysisOutput, AnalysisSeverity, AnalysisWarning, Overlay},
+    analysis::{AnalysisOutput, AnalysisWarning, Overlay},
     camera::{CameraCapabilities, CameraDriverRegistry, DeviceInfo},
     config::{CameraConfig, GlobalSettingsConfig},
     decoded_replay::DecodedEventData,
     io::{replay_pipeline_config, EventFormatRegistry, OpenedReplaySession, ReplaySourceHandle},
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::{
-        sensor_telemetry_path, CdEvent, LiveEventSource, PipelineController, PipelineOptions,
-        PipelineStatsSnapshot, PreviewFrame, SensorTelemetryOptions,
+        sensor_telemetry_path, CdEvent, PipelineController, PipelineOptions, PipelineStatsSnapshot,
+        PreviewFrame, SensorTelemetryOptions,
     },
     replay::{ReplayControls, ReplayFileInfo},
     PACKED_EVENT_RECORD_BYTES,
 };
-use augur_event_types::{BackpressureBehavior, CursorId, CursorPolicy, ExternalTriggerEvent};
+use augur_event_types::ExternalTriggerEvent;
 use augur_plugin_api::{
-    CameraBiasOffsetsV1, CameraConfigurationProvenanceV1, CameraConfigurationSnapshotV1,
-    CameraConfigurationSourceV1, CameraDigitalFilterV1, CameraExternalTriggerV1,
-    CameraGlobalSettingsV1, EventFiltersV1, ExecutionContext, ExecutionMode, FfiCdEvent,
-    GlobalSettings, HostActionRequest, HostActionRequestQueue, HostActionScope,
-    HostActionScopePayload, HostCommand, HostCommandOutcome, HostCommandReply, HostDatasetKind,
-    HostViewKind, Image2dV1, PluginDiscontinuity, PluginInput, SensorBiasCodesV1,
-    SensorBiasReadbackV1, SensorMonitoringV1, Series1dV1, SettingsSchema, TableColumnValues,
-    TableDatasetV1, CTX_GLOBAL_SETTINGS, CTX_INVESTIGATION_ACTION_REQUESTS,
-    HOST_ACTION_CLUSTER_ROWS_PARAM,
+    ActionScopePayload, BiasCodeReadbackV1, CameraConfigurationProvenanceV1,
+    CameraConfigurationSnapshotV1, CameraConfigurationSourceV1, CameraDigitalFilterV1,
+    CameraExternalTriggerV1, CameraGlobalSettingsV1, ExecutionContext, ExecutionMode,
+    HostActionScope, HostCommand, HostCommandOutcome, HostCommandReply, HostDatasetKind,
+    HostViewKind, Image2dV1, MarkerShape as HostMarkerShape, PluginActionRequest,
+    PluginDiscontinuity, PluginInput, SensorBiasReadbackV1, SensorMonitoringV1, Series1dV1,
+    SettingsSchema, StreamMetadata, TableColumnValues, TableDatasetV1,
 };
 use augur_runtime::{
-    json_value_to_toml, open_directory, AnalysisPassContext, EventHistoryMaterializationCache,
-    LiveAnalysisJob, LiveAnalysisReceiver, LiveAnalysisWorker, LiveHostDatasetSnapshot,
-    LivePluginControlStatus, LivePluginHostSnapshot, LivePluginState, LivePluginStateSnapshot,
-    OfflineAnalysisConfig, OfflinePluginConfig, PluginEventHistory, PluginManager,
+    default_plugins_dir, json_value_to_toml, open_directory, LiveAnalysisJob, LiveAnalysisReceiver,
+    LiveAnalysisWorker, LiveHostDatasetSnapshot, LivePluginControlStatus, LivePluginHostSnapshot,
+    OfflineAnalysisConfig, OfflinePluginConfig, PluginUiDescriptor,
 };
 
 use crate::{
@@ -55,20 +52,16 @@ use crate::{
     },
     export::{export_tiff_stack, ExportEventSource, TiffStackExportParams},
     export_dialog::{ExportDialog, ExportDialogAction},
-    external_tools::{
-        ExternalTool, ExternalToolStatus, ExternalToolThroughput, ImageJBridge,
-        BUNDLED_IMAGEJ_PLUGIN_JAR, BUNDLED_IMAGEJ_PLUGIN_JAR_NAME, DEFAULT_IMAGEJ_BRIDGE_PORT,
-    },
     host_views::{
-        decode_dataset_snapshot, export_image_to_path, export_table_csv_to_path,
-        render_density2d_view, render_density_window_viewport, render_image2d_view,
-        render_image_window_viewport, render_line_series_view, render_linked_table_view,
-        render_scatter2d_view, render_scatter_window_viewport, render_series_window_viewport,
-        render_summary_card, render_table_window_viewport, reset_provider_for_dataset,
-        resolve_host_view_registry, DensityWindowViewportData, HostDatasetSnapshot,
-        HostRegistryContribution, HostViewImageFormat, HostViewProviderKey, HostViewRenderState,
-        HostViewUiActions, HostWindowFrameData, ImageWindowViewportData, LinkedTableViewOptions,
-        ResolvedHostAction, ResolvedHostView, ResolvedHostViewRegistry, Scatter2dViewOptions,
+        export_image_to_path, export_table_csv_to_path, render_density2d_view,
+        render_density_window_viewport, render_image2d_view, render_image_window_viewport,
+        render_line_series_view, render_linked_table_view, render_scatter2d_view,
+        render_scatter_window_viewport, render_series_window_viewport, render_summary_card,
+        render_table_window_viewport, reset_provider_for_dataset, resolve_host_view_registry,
+        DensityWindowViewportData, HostDatasetSnapshot, HostRegistryContribution,
+        HostViewImageFormat, HostViewProviderKey, HostViewRenderState, HostViewUiActions,
+        HostWindowFrameData, ImageWindowViewportData, LinkedTableViewOptions, ResolvedHostAction,
+        ResolvedHostView, ResolvedHostViewRegistry, Scatter2dViewOptions,
         ScatterWindowViewportData, SeriesWindowViewportData, SummaryCardOptions,
         TableCellFormatOptions, TableWindowViewportData,
     },
@@ -84,7 +77,7 @@ use crate::{
         Investigation2dPoint, InvestigationLayerStyle, InvestigationLayout, InvestigationState,
         StableRowKey,
     },
-    plugin_settings_ui::render_plugin_settings,
+    plugin_settings_ui::{render_plugin_settings, PluginSettingAction},
     preview::{
         cached_frame_histogram, compute_auto_contrast_max, compute_frame_histogram,
         reset_preview_render_cache, PreviewDisplaySettings, PreviewMode,
@@ -384,17 +377,23 @@ fn raw_event_focus_volume(
     }
 }
 
-/// Maps the core camera bias codes onto the plugin-facing companion type. The
-/// two are deliberately separate: `augur-core` is the camera SDK, and plugins
-/// compile against `augur-plugin-api` alone.
-fn bias_codes_v1(codes: &augur_core::camera::BiasCodes) -> SensorBiasCodesV1 {
-    SensorBiasCodesV1 {
-        diff_on: codes.diff_on,
-        diff_off: codes.diff_off,
-        fo: codes.fo,
-        hpf: codes.hpf,
-        refr: codes.refr,
+const STANDARD_BIAS_KEYS: [&str; 5] = ["diff_on", "diff_off", "fo", "hpf", "refr"];
+
+/// Maps core sensor bias readback onto the vendor-neutral plugin-facing type.
+fn sensor_bias_readback_v1(readback: &augur_core::camera::BiasReadback) -> SensorBiasReadbackV1 {
+    let mut biases = BTreeMap::new();
+    for key in STANDARD_BIAS_KEYS {
+        if let Some((current, factory_default)) = readback.code_by_key(key) {
+            biases.insert(
+                key.to_owned(),
+                BiasCodeReadbackV1 {
+                    current,
+                    factory_default,
+                },
+            );
+        }
     }
+    SensorBiasReadbackV1 { biases }
 }
 
 fn derived_replay_preview_interval_ms(acq_time_ms: u64, speed: f32) -> u64 {
@@ -825,40 +824,13 @@ fn sync_popup_investigation_payload(
     data.frame = latest_frame;
 }
 
-#[derive(Debug, Clone)]
-struct ImageJDialogState {
-    open: bool,
-    host: String,
-    port: u16,
-    error: Option<String>,
-    info: Option<String>,
-}
-
-impl Default for ImageJDialogState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            host: "127.0.0.1".into(),
-            port: DEFAULT_IMAGEJ_BRIDGE_PORT,
-            error: None,
-            info: None,
-        }
-    }
-}
-
 /// Which producer's plugin host-view snapshots the workspace currently shows:
-/// the live worker's approximate preview, a finished analysis run's exact
-/// results, or this GUI's own synchronous pass. `None` means no plugin output
-/// at all.
+/// the live worker's approximate preview or a finished analysis run's exact
+/// results. `None` means no plugin output at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimeSnapshotSource {
     Worker,
     Run(u64),
-    /// The synchronous GUI pass computed the displayed frame (paused replay,
-    /// scrubbing). It reads host views straight from the GUI-side plugin
-    /// mirror, so the worker's concurrent 20 Hz snapshots must not overwrite
-    /// them.
-    Mirror,
 }
 
 #[derive(Debug)]
@@ -953,16 +925,14 @@ fn expected_bias_code(factory_default: u8, offset: i32) -> u8 {
     (factory_default as i32 + offset).clamp(0, 255) as u8
 }
 
-fn camera_configuration_snapshot(config: &CameraConfig) -> CameraConfigurationSnapshotV1 {
+fn camera_configuration_snapshot(
+    config: &CameraConfig,
+    driver_id: Option<&str>,
+) -> CameraConfigurationSnapshotV1 {
     CameraConfigurationSnapshotV1 {
         schema_version: PROFILE_SCHEMA_VERSION,
-        biases: CameraBiasOffsetsV1 {
-            diff_on: config.biases.diff_on,
-            diff_off: config.biases.diff_off,
-            fo: config.biases.fo,
-            hpf: config.biases.hpf,
-            refr: config.biases.refr,
-        },
+        driver_id: driver_id.map(str::to_owned),
+        biases: config.biases.entries(),
         roi: augur_plugin_api::RoiV1 {
             x: config.roi.x,
             y: config.roi.y,
@@ -1041,15 +1011,12 @@ fn camera_config_from_snapshot(
             )
         }
     }
+    let mut biases = augur_core::config::BiasConfig::default();
+    for (key, &value) in &snapshot.biases {
+        biases.set(key, value);
+    }
     let config = CameraConfig {
-        biases: augur_core::config::BiasConfig {
-            diff_on: snapshot.biases.diff_on,
-            diff_off: snapshot.biases.diff_off,
-            fo: snapshot.biases.fo,
-            hpf: snapshot.biases.hpf,
-            refr: snapshot.biases.refr,
-            ..Default::default()
-        },
+        biases,
         roi: augur_core::config::RoiConfig {
             x: snapshot.roi.x,
             y: snapshot.roi.y,
@@ -1120,7 +1087,9 @@ fn validate_camera_configuration_recording_start(
     if owner_plugin_id != Some(session.owner_plugin_id.as_str()) {
         return Err("recording cannot start while a plugin owns the camera configuration".into());
     }
-    if camera_configuration_snapshot(current) != session.applied {
+    if camera_configuration_snapshot(current, session.applied.driver_id.as_deref())
+        != session.applied
+    {
         return Err(
             "the active camera configuration no longer matches the confirmed plugin snapshot"
                 .into(),
@@ -1188,10 +1157,7 @@ fn configuration_readback_verdict(
         };
     }
     ConfigurationReadbackVerdict::Confirmed {
-        readback: SensorBiasReadbackV1 {
-            current: bias_codes_v1(&biases.current),
-            factory_default: bias_codes_v1(&biases.factory_default),
-        },
+        readback: sensor_bias_readback_v1(&biases),
         age_s,
     }
 }
@@ -1447,21 +1413,20 @@ pub struct CameraApp {
     replay_open_task: Option<ReplayOpenTask>,
     saved_live_state: Option<SavedLiveState>,
     hotpixel_detection: BuiltInHotpixelDetection,
-    plugin_manager: PluginManager,
+    plugins_dir: PathBuf,
+    plugin_ui_descriptors: Vec<PluginUiDescriptor>,
     plugin_context_data: HashMap<String, Vec<u8>>,
     persistent_context_data: HashMap<String, Vec<u8>>,
     /// Host-authored persistent-bus upserts/removals not yet shipped to the
     /// live worker. Drained into the next `LiveAnalysisJob`.
     pending_persistent_updates: HashMap<String, Option<Vec<u8>>>,
-    /// When true, the next live job carries a full persistent-bus snapshot
-    /// (startup, reset, and after the synchronous GUI executor may have
-    /// written plugin values while paused).
-    live_persistent_reseed: bool,
-    /// Bumped whenever new analysis data may have arrived (worker result,
-    /// synchronous recompute, offline summary). Drives refetching of host
-    /// datasets whose providers do not maintain generation counters.
+    /// Bumped whenever new analysis data may have arrived (worker result or
+    /// offline summary). Drives refetching of host datasets whose providers
+    /// do not maintain generation counters.
     host_dataset_refresh_seq: u64,
-    event_store: PluginEventHistory,
+    event_store_budget_bytes: usize,
+    event_store_usage_bytes: usize,
+    event_store_frame_count: usize,
     analysis_epoch: Arc<AtomicU64>,
     live_analysis_worker: LiveAnalysisWorker,
     live_analysis_rx: LiveAnalysisReceiver,
@@ -1476,8 +1441,8 @@ pub struct CameraApp {
     /// control result channel.
     live_host_snapshot_sequence: u64,
     runtime_snapshot_source: Option<RuntimeSnapshotSource>,
-    cached_global_settings: Option<GlobalSettings>,
-    cached_global_settings_json: Vec<u8>,
+    cached_stream_metadata: Option<StreamMetadata>,
+    cached_stream_metadata_json: Vec<u8>,
     nm_per_pixel: f64,
     /// See [`GlobalSettingsConfig::pixel_scale_calibrated`]: whether anyone has
     /// confirmed `nm_per_pixel` for this optical setup.
@@ -1515,11 +1480,9 @@ pub struct CameraApp {
     camera_info: Option<DeviceInfo>,
     camera_status: String,
     popup_shared: Arc<Mutex<PopupSharedData>>,
-    imagej_dialog: ImageJDialogState,
     export_dialog: ExportDialog,
     export_task: Option<TiffStackExportTask>,
     analysis_runs: AnalysisRunsState,
-    external_tool: Option<Box<dyn ExternalTool>>,
     python_ingress: Option<PythonIngressServer>,
     python_stream_name: Option<String>,
     host_view_registry: ResolvedHostViewRegistry,
@@ -1562,11 +1525,7 @@ pub struct CameraApp {
     /// Owl brand mark texture (loaded once at startup); `None` if the asset
     /// could not be read.
     brand_logo: Option<egui::TextureHandle>,
-    pending_action_requests: Vec<HostActionRequest>,
     next_action_request_id: u64,
-    /// Set when `pending_action_requests` changed since the last publish, so
-    /// the queue is only re-serialized onto the bus when it actually moved.
-    action_queue_dirty: bool,
     action_modal: Option<ActionModalState>,
     apply_settings_confirm_open: bool,
     toast_queue: crate::toast::ToastQueue,
@@ -1575,21 +1534,22 @@ pub struct CameraApp {
 
 #[derive(Debug, Clone)]
 struct ActionModalState {
+    plugin_index: usize,
     action_id: String,
     title: String,
-    scope_payload: HostActionScopePayload,
+    scope: ActionScopePayload,
     schema: Option<SettingsSchema>,
     params: serde_json::Value,
 }
 
 impl CameraApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_with_plugins(cc, PluginManager::new_default(), true)
+        Self::new_with_plugins_dir(cc, default_plugins_dir(), true)
     }
 
-    fn new_with_plugins(
+    fn new_with_plugins_dir(
         cc: &eframe::CreationContext<'_>,
-        mut plugin_manager: PluginManager,
+        plugins_dir: PathBuf,
         automatic_update_check: bool,
     ) -> Self {
         let mut fonts = egui::FontDefinitions::default();
@@ -1645,16 +1605,14 @@ impl CameraApp {
             .map(|s| s == "true")
             .unwrap_or(false);
 
-        let plugin_scan_error = plugin_manager.scan_and_load().err();
         let camera_registry = default_camera_registry();
         let camera_capabilities = camera_registry.default_capabilities();
         let default_config = CameraConfig::for_capabilities(&camera_capabilities);
         let global_defaults = default_config.global.clone();
         let record_sensor_telemetry = global_defaults.record_sensor_telemetry;
-        let (live_analysis_worker, live_analysis_rx) = LiveAnalysisWorker::spawn(
-            plugin_manager.plugins_dir().to_path_buf(),
-            mib_to_bytes(global_defaults.event_store_budget_mib),
-        );
+        let event_store_budget_bytes = mib_to_bytes(global_defaults.event_store_budget_mib);
+        let (live_analysis_worker, live_analysis_rx) =
+            LiveAnalysisWorker::spawn(plugins_dir.clone(), event_store_budget_bytes);
         let repaint = cc.egui_ctx.clone();
         live_analysis_worker.set_repaint_callback(Arc::new(move || repaint.request_repaint()));
         let renderer_info = ActiveRendererInfo::from_creation_context(cc);
@@ -1706,13 +1664,15 @@ impl CameraApp {
             replay_open_task: None,
             saved_live_state: None,
             hotpixel_detection: BuiltInHotpixelDetection::default(),
-            plugin_manager,
+            plugins_dir,
+            plugin_ui_descriptors: Vec::new(),
             plugin_context_data: HashMap::new(),
             persistent_context_data: HashMap::new(),
             pending_persistent_updates: HashMap::new(),
-            live_persistent_reseed: true,
             host_dataset_refresh_seq: 1,
-            event_store: PluginEventHistory::default(),
+            event_store_budget_bytes,
+            event_store_usage_bytes: 0,
+            event_store_frame_count: 0,
             analysis_epoch: Arc::new(AtomicU64::new(1)),
             live_analysis_worker,
             live_analysis_rx,
@@ -1725,8 +1685,8 @@ impl CameraApp {
             live_host_snapshots: Vec::new(),
             live_host_snapshot_sequence: 0,
             runtime_snapshot_source: None,
-            cached_global_settings: None,
-            cached_global_settings_json: Vec::new(),
+            cached_stream_metadata: None,
+            cached_stream_metadata_json: Vec::new(),
             nm_per_pixel: global_defaults.nm_per_pixel,
             pixel_scale_calibrated: global_defaults.pixel_scale_calibrated,
             sensor_width: global_defaults.sensor_width,
@@ -1752,18 +1712,16 @@ impl CameraApp {
             mask_x: 0,
             mask_y: 0,
             mask_file: String::new(),
-            last_error: plugin_scan_error,
+            last_error: None,
             camera_registry,
             camera_capabilities,
             active_driver_id: None,
             camera_info: None,
             camera_status: "Camera not probed yet.".into(),
             popup_shared: Arc::new(Mutex::new(PopupSharedData::default())),
-            imagej_dialog: ImageJDialogState::default(),
             export_dialog: ExportDialog::default(),
             export_task: None,
             analysis_runs: AnalysisRunsState::default(),
-            external_tool: None,
             python_ingress: None,
             python_stream_name: None,
             host_view_registry: ResolvedHostViewRegistry::default(),
@@ -1784,9 +1742,7 @@ impl CameraApp {
             dock_height_before_maximize: None,
             dock_defaults_seeded,
             brand_logo: logo_texture,
-            pending_action_requests: Vec::new(),
             next_action_request_id: 1,
-            action_queue_dirty: false,
             action_modal: None,
             apply_settings_confirm_open: false,
             toast_queue: crate::toast::ToastQueue::default(),
@@ -1797,20 +1753,17 @@ impl CameraApp {
         if automatic_update_check {
             app.updates.start_automatic_check();
         }
-        app.event_store
-            .set_memory_budget(mib_to_bytes(global_defaults.event_store_budget_mib));
         if !app.investigation_renderer.is_wgpu() {
             app.viewer.investigation.layout = InvestigationLayout::Preview2dOnly;
         }
         app.sync_config_global_from_runtime();
-        app.sync_live_plugin_configuration(PluginDiscontinuity::SettingsChanged);
         app.sync_live_control_execution();
         app.refresh_host_view_registry();
         app
     }
 
     fn event_store_budget_mib(&self) -> u64 {
-        (self.event_store.memory_budget_bytes() / EVENT_STORE_MEBIBYTE).max(1) as u64
+        (self.event_store_budget_bytes / EVENT_STORE_MEBIBYTE).max(1) as u64
     }
 
     fn apply_theme_to_ctx(&self, ctx: &egui::Context) {
@@ -1852,13 +1805,21 @@ impl CameraApp {
         }
     }
 
-    fn current_global_settings(&self) -> GlobalSettings {
-        GlobalSettings {
-            nm_per_pixel: self.nm_per_pixel,
+    fn current_stream_metadata(&self) -> StreamMetadata {
+        let mut active_filters = Vec::new();
+        if self.config.digital_filter.stc_enabled {
+            active_filters.push("stc".to_owned());
+        }
+        if self.config.digital_filter.trail_enabled {
+            active_filters.push("trail".to_owned());
+        }
+        StreamMetadata {
             sensor_width: self.sensor_width,
             sensor_height: self.sensor_height,
+            pixel_pitch_nm: self.nm_per_pixel,
+            pixel_scale_calibrated: self.pixel_scale_calibrated,
             acq_time_ms: self.published_acq_time_ms(),
-            event_store_budget_bytes: self.event_store.memory_budget_bytes(),
+            event_store_budget_bytes: self.event_store_budget_bytes,
             record_sensor_telemetry: self.record_sensor_telemetry,
             roi: augur_plugin_api::RoiV1 {
                 x: self.config.roi.x,
@@ -1867,37 +1828,27 @@ impl CameraApp {
                 height: self.config.roi.height,
             },
             masked_pixels: self.config.pixel_mask.masked_pixels.clone(),
-            event_filters: EventFiltersV1 {
-                stc_enabled: self.config.digital_filter.stc_enabled,
-                trail_enabled: self.config.digital_filter.trail_enabled,
-                // This host has no event-rate controller to enable. Reported
-                // anyway so a measurement that must record "ERC was off" is
-                // recording a fact rather than an omission.
-                erc_enabled: false,
-            },
+            active_filters,
         }
     }
 
-    fn cached_global_settings_json(&mut self) -> Option<Vec<u8>> {
-        let global_settings = self.current_global_settings();
-        if self.cached_global_settings.as_ref() != Some(&global_settings) {
-            self.cached_global_settings_json = serde_json::to_vec(&global_settings).ok()?;
-            self.cached_global_settings = Some(global_settings);
+    fn cached_stream_metadata_json(&mut self) -> Option<Vec<u8>> {
+        let metadata = self.current_stream_metadata();
+        if self.cached_stream_metadata.as_ref() != Some(&metadata) {
+            self.cached_stream_metadata_json = serde_json::to_vec(&metadata).ok()?;
+            self.cached_stream_metadata = Some(metadata);
         }
-        Some(self.cached_global_settings_json.clone())
+        Some(self.cached_stream_metadata_json.clone())
     }
 
     /// Serializes the latest sensor readback for the plugin context bus.
     ///
-    /// Not cached like the global settings: every reading is a distinct
+    /// Not cached like stream metadata: every reading is a distinct
     /// measurement, and a plugin logging illumination or die temperature needs
     /// the changes, not a deduplicated value.
     fn sensor_monitoring_json(&self) -> Option<Vec<u8>> {
         let snapshot = self.controller.as_ref()?.sensor_monitoring()?;
-        let biases = snapshot.values.biases.map(|readback| SensorBiasReadbackV1 {
-            current: bias_codes_v1(&readback.current),
-            factory_default: bias_codes_v1(&readback.factory_default),
-        });
+        let biases = snapshot.values.biases.as_ref().map(sensor_bias_readback_v1);
         serde_json::to_vec(&SensorMonitoringV1 {
             pixel_dead_time_us: snapshot.values.pixel_dead_time_us,
             illumination_lux: snapshot.values.illumination_lux,
@@ -1927,8 +1878,9 @@ impl CameraApp {
         self.point_cloud_interval_ms = global.point_cloud_interval_ms;
         self.disk_writer_buffer_mib = global.disk_writer_buffer_mib;
         self.record_sensor_telemetry = global.record_sensor_telemetry;
-        self.event_store
-            .set_memory_budget(mib_to_bytes(global.event_store_budget_mib));
+        self.event_store_budget_bytes = mib_to_bytes(global.event_store_budget_mib);
+        self.live_analysis_worker
+            .set_memory_budget(self.event_store_budget_bytes);
         self.sync_config_global_from_runtime();
     }
 
@@ -2044,10 +1996,9 @@ impl CameraApp {
             return;
         }
         crate::theme::collapse(ui, "ws_actions", "Actions", false, None, |ui| {
-            ui.small(
-                "Row- and cluster-scoped actions published by plugins. Apply to queue; the plugin consumes on the next frame.",
-            );
+            ui.small("Plugin-, dataset-, row-, and group-scoped actions published by plugins.");
             for action in actions {
+                let HostViewProviderKey::Runtime(plugin_index) = action.provider;
                 let id = &action.descriptor.id;
                 let title = &action.descriptor.title;
                 let scope = &action.descriptor.scope;
@@ -2055,13 +2006,16 @@ impl CameraApp {
                 let payload = self.resolve_action_scope_payload(scope);
                 let enabled = payload.is_some();
                 let hover = match scope {
+                    HostActionScope::Plugin => {
+                        format!("Plugin action on {}.", action.provider_name)
+                    }
                     HostActionScope::Dataset { dataset_id } => {
                         format!("Dataset-wide action on {dataset_id}.")
                     }
                     HostActionScope::Row { dataset_id } => {
-                        format!("Select exactly one row on {dataset_id} to enable.",)
+                        format!("Select exactly one row on {dataset_id} to enable.")
                     }
-                    HostActionScope::Cluster {
+                    HostActionScope::Group {
                         dataset_id,
                         group_column,
                     } => format!(
@@ -2073,10 +2027,22 @@ impl CameraApp {
                     let response = response.on_hover_text(&hover);
                     if response.clicked() {
                         if let Some(payload) = payload {
-                            let schema = param_schema.as_ref().and_then(|v| {
-                                serde_json::from_value::<SettingsSchema>(v.clone()).ok()
-                            });
-                            self.open_action_modal(id, title, payload, schema);
+                            if let Some(schema) = param_schema.clone() {
+                                self.open_action_modal(
+                                    plugin_index,
+                                    id,
+                                    title,
+                                    payload,
+                                    Some(schema),
+                                );
+                            } else {
+                                self.invoke_plugin_action(
+                                    plugin_index,
+                                    id.clone(),
+                                    payload,
+                                    serde_json::Value::Null,
+                                );
+                            }
                         }
                     }
                 });
@@ -2215,11 +2181,6 @@ impl CameraApp {
     /// approximate live output, a run's exact results, or a synchronous
     /// current-frame recompute.
     fn render_workspace_data_source(&mut self, ui: &mut egui::Ui) {
-        let runtime_plugins_enabled = self
-            .plugin_manager
-            .records()
-            .iter()
-            .any(|record| record.plugin().is_some_and(|plugin| plugin.enabled()));
         let (chip_text, tone, hover) = match self.runtime_snapshot_source {
             Some(RuntimeSnapshotSource::Run(id)) => {
                 let run = self.analysis_runs.run(id);
@@ -2241,16 +2202,6 @@ impl CameraApp {
                 "Approximate live plugin output — result cadence can lag under load. \
                  Run an analysis for exact results."
                     .to_owned(),
-            ),
-            Some(RuntimeSnapshotSource::Mirror) => (
-                "Current frame".to_owned(),
-                crate::theme::Tone::Neutral,
-                "Plugin output computed synchronously for the displayed frame.".to_owned(),
-            ),
-            None if runtime_plugins_enabled => (
-                "Current frame".to_owned(),
-                crate::theme::Tone::Neutral,
-                "Plugin output computed synchronously for the displayed frame.".to_owned(),
             ),
             None => (
                 "No plugin data".to_owned(),
@@ -2575,12 +2526,14 @@ impl CameraApp {
                                 .selected_text(host_marker_shape_label(style.marker_shape))
                                 .show_ui(ui, |ui| {
                                     for shape in [
-                                        augur_plugin_api::HostMarkerShape::Point,
-                                        augur_plugin_api::HostMarkerShape::Cross,
-                                        augur_plugin_api::HostMarkerShape::Box,
-                                        augur_plugin_api::HostMarkerShape::Ellipse,
-                                        augur_plugin_api::HostMarkerShape::Diamond,
-                                        augur_plugin_api::HostMarkerShape::FilledCircle,
+                                        HostMarkerShape::Circle,
+                                        HostMarkerShape::FilledCircle,
+                                        HostMarkerShape::Square,
+                                        HostMarkerShape::Box,
+                                        HostMarkerShape::Diamond,
+                                        HostMarkerShape::Cross,
+                                        HostMarkerShape::Point,
+                                        HostMarkerShape::Ellipse,
                                     ] {
                                         ui.selectable_value(
                                             &mut style.marker_shape,
@@ -2742,9 +2695,7 @@ impl CameraApp {
             }
         });
 
-        if !self.external_tool_status().is_streaming()
-            && self.active_investigation_layout().shows_2d()
-        {
+        if self.active_investigation_layout().shows_2d() {
             if let Err(err) = self.render_preview_texture_from_frame(ctx, &snapshot.frame) {
                 let msg = format!("preview render failed: {err}");
                 self.last_error = Some(msg.clone());
@@ -2793,13 +2744,6 @@ impl CameraApp {
         let index = usize::from(y) * width + usize::from(x);
         self.preview_renderer
             .query_time_surface_value(frame, time_surface_tau_us, index)
-    }
-
-    fn current_external_streaming_label(&self) -> String {
-        format!(
-            "Streaming to ImageJ ({}:{})",
-            self.imagej_dialog.host, self.imagej_dialog.port
-        )
     }
 
     fn sync_popup_shared(
@@ -2892,9 +2836,6 @@ impl CameraApp {
             }
         }
 
-        if output.return_from_external {
-            self.disconnect_external_tool();
-        }
         if output.mask_hotpixels_clicked {
             self.copy_detected_hotpixels_to_mask();
         }
@@ -2946,26 +2887,6 @@ impl CameraApp {
 
         if needs_preview_refresh {
             self.refresh_preview_if_needed(ctx, true);
-        }
-    }
-
-    fn external_tool_status(&self) -> ExternalToolStatus {
-        self.external_tool
-            .as_ref()
-            .map(|tool| tool.status())
-            .unwrap_or(ExternalToolStatus::Disconnected)
-    }
-
-    fn external_tool_throughput(&self) -> ExternalToolThroughput {
-        self.external_tool
-            .as_ref()
-            .map(|tool| tool.throughput())
-            .unwrap_or_default()
-    }
-
-    fn disconnect_external_tool(&mut self) {
-        if let Some(mut tool) = self.external_tool.take() {
-            tool.disconnect();
         }
     }
 
@@ -3089,7 +3010,6 @@ impl CameraApp {
         }
 
         if let Some(controller) = self.controller.take() {
-            self.event_store.detach_upstream();
             self.reset_plugin_analysis_after_discontinuity(PluginDiscontinuity::SourceChanged);
             if let Err(err) = controller.shutdown() {
                 self.last_error = Some(format!("pipeline shutdown failed: {err}"));
@@ -3102,7 +3022,7 @@ impl CameraApp {
         let source = ReplaySourceHandle::from_decoded_events(events_data, replay_info.clone());
 
         let mut options = PipelineOptions::preview_only(replay_info.width, replay_info.height);
-        options.plugin_event_history = self.plugins_need_retained_event_history();
+        options.plugin_event_history = false;
         let config = python_ingress_pipeline_config(&info, self.acq_time_ms, self.nm_per_pixel);
         let (controller, controls) = source
             .open_batch_pipeline(self.acq_time_ms, options)
@@ -3170,250 +3090,11 @@ impl CameraApp {
         Ok(())
     }
 
-    fn show_imagej_dialog(&mut self, ctx: &egui::Context) {
-        if !self.imagej_dialog.open {
-            return;
-        }
-
-        let mut open = self.imagej_dialog.open;
-        let mut connect_requested = false;
-        let mut disconnect_requested = false;
-        let mut export_plugin_requested = false;
-        let external_status = self.external_tool_status();
-        let throughput = self.external_tool_throughput();
-        egui::Window::new("Stream to ImageJ")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(380.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                // Scale font sizes based on the available width so the dialog
-                // becomes more readable when the user drags the resize handle.
-                let base_width = 380.0_f32;
-                let scale = (ui.available_width() / base_width).clamp(1.0, 2.0);
-                let body_size = 14.0 * scale;
-                let small_size = 12.0 * scale;
-
-                let (status_label, status_color) = match &external_status {
-                    ExternalToolStatus::Disconnected => (
-                        "Disconnected",
-                        ui.visuals().widgets.inactive.fg_stroke.color,
-                    ),
-                    ExternalToolStatus::Connecting => ("Connecting...", analysis_info_color()),
-                    ExternalToolStatus::Streaming => ("Connected", status_success_color()),
-                    ExternalToolStatus::Error(_) => ("Error", ui.visuals().error_fg_color),
-                };
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Status:").size(body_size));
-                    ui.label(
-                        egui::RichText::new(status_label)
-                            .size(body_size)
-                            .color(status_color),
-                    );
-                });
-
-                // "Streaming" alone would let an incomplete series look
-                // gap-free. The bridge drops under back-pressure by design, so
-                // the count of what ImageJ actually received belongs next to
-                // the connection state.
-                if throughput.frames_offered > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("Frames:").size(body_size));
-                        let color = if throughput.has_gaps() {
-                            ui.visuals().warn_fg_color
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        ui.label(
-                            egui::RichText::new(throughput.label())
-                                .size(body_size)
-                                .color(color),
-                        );
-                    });
-                    if throughput.has_gaps() {
-                        ui.label(
-                            egui::RichText::new(
-                                "ImageJ could not keep up, so this preview series has gaps. \
-                                 Export a TIFF stack or run an analysis for a complete series.",
-                            )
-                            .size(small_size)
-                            .color(ui.visuals().warn_fg_color),
-                        );
-                    }
-                }
-                ui.add_space(4.0 * scale);
-
-                ui.separator();
-
-                // --- Setup instructions ---
-                ui.add_space(2.0 * scale);
-                ui.label(egui::RichText::new("Plugin Setup").size(body_size).strong());
-                ui.add_space(2.0 * scale);
-
-                let steps = [
-                    "Export the plugin with the button below.",
-                    "Install it in ImageJ/Fiji via Plugins > Install...",
-                    "Or drag it onto ImageJ/Fiji or copy it into the main plugins/ folder.",
-                    "Do not place it in plugins/Tools (reserved for toolbar tools).",
-                    "Restart ImageJ/Fiji (or Help > Refresh Menus).",
-                    "Start the bridge: Plugins > Augur > Start Bridge.",
-                ];
-                for (i, step) in steps.iter().enumerate() {
-                    ui.label(egui::RichText::new(format!("{}. {step}", i + 1)).size(small_size));
-                }
-
-                ui.add_space(6.0 * scale);
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new(format!("Save {BUNDLED_IMAGEJ_PLUGIN_JAR_NAME}..."))
-                            .size(body_size),
-                    ))
-                    .clicked()
-                {
-                    export_plugin_requested = true;
-                }
-                ui.add_space(2.0 * scale);
-
-                ui.separator();
-
-                // --- Connection settings ---
-                ui.add_space(2.0 * scale);
-                ui.label(egui::RichText::new("Connection").size(body_size).strong());
-                ui.add_space(2.0 * scale);
-
-                egui::Grid::new("imagej_conn_grid")
-                    .num_columns(2)
-                    .spacing([8.0 * scale, 4.0 * scale])
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Host").size(small_size));
-                        ui.add_sized(
-                            [ui.available_width(), 0.0],
-                            egui::TextEdit::singleline(&mut self.imagej_dialog.host)
-                                .font(egui::TextStyle::Body),
-                        );
-                        ui.end_row();
-
-                        ui.label(egui::RichText::new("Port").size(small_size));
-                        ui.add(
-                            egui::DragValue::new(&mut self.imagej_dialog.port).range(1..=u16::MAX),
-                        );
-                        ui.end_row();
-                    });
-
-                ui.add_space(4.0 * scale);
-
-                // --- Feedback messages ---
-                if let Some(error) =
-                    self.imagej_dialog
-                        .error
-                        .as_deref()
-                        .or(match &external_status {
-                            ExternalToolStatus::Error(error) => Some(error.as_str()),
-                            _ => None,
-                        })
-                {
-                    ui.label(
-                        egui::RichText::new(error)
-                            .size(small_size)
-                            .color(ui.visuals().error_fg_color),
-                    );
-                }
-                if let Some(info) = self.imagej_dialog.info.as_deref() {
-                    ui.label(
-                        egui::RichText::new(info)
-                            .size(small_size)
-                            .color(analysis_info_color()),
-                    );
-                }
-
-                // --- Action buttons ---
-                ui.add_space(4.0 * scale);
-                ui.horizontal(|ui| {
-                    let connect_enabled = self.external_tool.is_none();
-                    if ui
-                        .add_enabled(
-                            connect_enabled,
-                            egui::Button::new(egui::RichText::new("Connect").size(body_size)),
-                        )
-                        .clicked()
-                    {
-                        connect_requested = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            self.external_tool.is_some(),
-                            egui::Button::new(egui::RichText::new("Disconnect").size(body_size)),
-                        )
-                        .clicked()
-                    {
-                        disconnect_requested = true;
-                    }
-                });
-            });
-
-        if disconnect_requested {
-            self.disconnect_external_tool();
-            self.imagej_dialog.error = None;
-            self.imagej_dialog.info = None;
-        }
-
-        if export_plugin_requested {
-            self.imagej_dialog.error = None;
-            self.imagej_dialog.info = None;
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(BUNDLED_IMAGEJ_PLUGIN_JAR_NAME)
-                .save_file()
-            {
-                match fs::write(&path, BUNDLED_IMAGEJ_PLUGIN_JAR) {
-                    Ok(()) => {
-                        self.imagej_dialog.info = Some(format!(
-                            "Saved {} to {}",
-                            BUNDLED_IMAGEJ_PLUGIN_JAR_NAME,
-                            path.display()
-                        ));
-                    }
-                    Err(err) => {
-                        self.imagej_dialog.error = Some(format!(
-                            "failed to save {}: {err}",
-                            BUNDLED_IMAGEJ_PLUGIN_JAR_NAME
-                        ));
-                    }
-                }
-            }
-        }
-
-        if connect_requested {
-            self.imagej_dialog.error = None;
-            self.imagej_dialog.info = None;
-            if self.external_tool.is_some() {
-                self.disconnect_external_tool();
-            }
-
-            let mut bridge =
-                ImageJBridge::new(self.imagej_dialog.host.clone(), self.imagej_dialog.port);
-            match bridge.connect() {
-                Ok(()) => {
-                    self.external_tool = Some(Box::new(bridge));
-                }
-                Err(err) => {
-                    self.imagej_dialog.error = Some(err);
-                }
-            }
-        }
-
-        self.imagej_dialog.open = open;
-    }
-
     fn reset_analysis(&mut self) {
         self.hotpixel_detection.reset();
-        self.reset_runtime_plugins();
         self.plugin_context_data.clear();
         self.persistent_context_data.clear();
         self.pending_persistent_updates.clear();
-        self.pending_action_requests.clear();
-        self.action_queue_dirty = false;
-        self.live_persistent_reseed = true;
         // The worker's persistent map must be wiped too, and in-flight
         // results computed against the old bus must be dropped — otherwise
         // the next result resurrects pre-reset (possibly cross-source) data.
@@ -3425,7 +3106,6 @@ impl CameraApp {
         self.live_analysis_worker
             .discontinuity(epoch, PluginDiscontinuity::SourceChanged);
         self.clear_runtime_snapshots();
-        self.event_store.clear();
         self.analysis_output = AnalysisOutput::default();
         self.analysis_notice = None;
         self.clear_host_view_dataset_cache();
@@ -3462,11 +3142,8 @@ impl CameraApp {
             != Some(RuntimeSnapshotSource::Worker)
             || !live_snapshot_registries_equal(&self.live_host_snapshots, &snapshots);
         // The worker publishes every 50 ms whether or not anything changed.
-        // Bumping the refresh sequence unconditionally invalidated the GUI's
-        // dataset cache 20x/s, re-serializing and re-parsing every dataset on a
-        // fully idle app. Dataset generations are now content-derived in the
-        // worker, so an unchanged dataset keeps its generation and this
-        // comparison is exact.
+        // Dataset generations are content-derived in the worker, so an
+        // unchanged dataset keeps its generation and this comparison is exact.
         let datasets_changed = registries_changed
             || !live_snapshot_generations_equal(&self.live_host_snapshots, &snapshots);
         self.live_host_snapshot_sequence = sequence;
@@ -3481,49 +3158,68 @@ impl CameraApp {
         self.refresh_host_view_registry_if_dirty();
     }
 
-    fn collect_live_plugin_state_snapshot(&self) -> LivePluginStateSnapshot {
-        let plugins = self
-            .plugin_manager
-            .records()
-            .iter()
-            .filter_map(|record| {
-                let plugin = record.plugin()?;
-                let settings = plugin
-                    .settings_schema()
-                    .sections
-                    .iter()
-                    .flat_map(|section| section.items.iter())
-                    .filter_map(|item| {
-                        plugin
-                            .get_setting_value(&item.key)
-                            .ok()
-                            .flatten()
-                            .map(|value| (item.key.clone(), value))
-                    })
-                    .collect();
-                Some(LivePluginState {
-                    name: plugin.name().to_owned(),
-                    enabled: plugin.enabled(),
-                    settings,
-                })
-            })
-            .collect();
-        LivePluginStateSnapshot { plugins }
-    }
-
-    fn sync_live_plugin_configuration(&mut self, reason: PluginDiscontinuity) {
+    fn set_plugin_enabled(&mut self, index: usize, enabled: bool) {
         let epoch = self.bump_analysis_epoch();
-        let snapshot = self.collect_live_plugin_state_snapshot();
-        self.live_analysis_worker.configure(epoch, snapshot, reason);
-        self.after_live_epoch_bump();
-    }
-
-    fn reload_live_plugin_configuration(&mut self, reason: PluginDiscontinuity) {
-        let epoch = self.bump_analysis_epoch();
-        let snapshot = self.collect_live_plugin_state_snapshot();
+        if let Some(descriptor) = self.plugin_ui_descriptors.get_mut(index) {
+            descriptor.enabled = enabled;
+        }
         self.live_analysis_worker
-            .reload_plugins(epoch, snapshot, reason);
+            .set_plugin_enabled(index, enabled, epoch);
         self.after_live_epoch_bump();
+    }
+
+    fn set_plugin_setting(&mut self, index: usize, key: String, value: serde_json::Value) {
+        let epoch = self.bump_analysis_epoch();
+        if let Some(descriptor) = self.plugin_ui_descriptors.get_mut(index) {
+            descriptor.setting_values.insert(key.clone(), value.clone());
+        }
+        self.live_analysis_worker
+            .set_plugin_setting(index, key, value, epoch);
+        self.after_live_epoch_bump();
+    }
+
+    fn invoke_plugin_action(
+        &mut self,
+        plugin_index: usize,
+        action_id: String,
+        scope: ActionScopePayload,
+        params: serde_json::Value,
+    ) {
+        let request_id = self.next_action_request_id;
+        self.next_action_request_id = self.next_action_request_id.saturating_add(1);
+        let request = PluginActionRequest {
+            request_id,
+            action_id,
+            scope,
+            params,
+        };
+        let execution = self.plugin_execution_context(true);
+        self.live_analysis_worker
+            .invoke_plugin_action(plugin_index, request, execution);
+    }
+
+    fn scan_plugins(&mut self) {
+        let epoch = self.bump_analysis_epoch();
+        self.live_analysis_worker.scan_plugins(epoch);
+        self.after_live_epoch_bump();
+    }
+
+    fn reload_plugin(&mut self, index: usize) {
+        let epoch = self.bump_analysis_epoch();
+        self.live_analysis_worker.reload_plugin(index, epoch);
+        self.after_live_epoch_bump();
+    }
+
+    fn reset_plugin(&mut self, index: usize) {
+        let epoch = self.bump_analysis_epoch();
+        self.live_analysis_worker.reset_plugin(index, epoch);
+        self.after_live_epoch_bump();
+    }
+
+    fn open_plugins_dir(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.plugins_dir)
+            .map_err(|err| format!("creating plugin directory failed: {err}"))?;
+        open_directory(&self.plugins_dir)
     }
 
     fn notify_live_discontinuity(&mut self, reason: PluginDiscontinuity) {
@@ -3536,10 +3232,6 @@ impl CameraApp {
         self.clear_runtime_snapshots();
         self.host_view_registry_dirty = true;
         self.clear_host_view_dataset_cache();
-        // In-flight jobs may be dropped as stale together with their
-        // persistent-bus updates; the next job re-seeds the full bus so
-        // host-authored keys (e.g. the action queue) are re-delivered.
-        self.live_persistent_reseed = true;
     }
 
     fn poll_live_analysis_results(&mut self) {
@@ -3577,7 +3269,6 @@ impl CameraApp {
                 }
             }
         }
-        self.retire_action_requests_up_to(result.action_request_watermark);
         self.apply_live_worker_host_snapshots(result.host_snapshot_sequence, result.host_snapshots);
     }
 
@@ -3605,6 +3296,18 @@ impl CameraApp {
             for routed in result.host_requests {
                 self.execute_plugin_host_command(routed.source_plugin_id, routed.request);
             }
+            for outcome in result.action_outcomes {
+                if let Err(err) = outcome.result {
+                    let message = format!(
+                        "{}: {} failed: {err}",
+                        outcome.plugin_name, outcome.action_id
+                    );
+                    eprintln!("plugin action failed: {message}");
+                    self.last_error = Some(message.clone());
+                    self.toast_queue
+                        .push(message, crate::toast::ToastTone::Error);
+                }
+            }
             for warning in result.warnings {
                 eprintln!("plugin control warning: {warning}");
             }
@@ -3613,12 +3316,14 @@ impl CameraApp {
             if result.epoch < self.current_analysis_epoch() {
                 continue;
             }
-            // A deliberately selected finished analysis run, or a paused
-            // replay frame computed by the synchronous mirror pass, owns the
-            // workspace until the next live transition clears it.
+            self.plugin_ui_descriptors = result.ui_descriptors;
+            self.event_store_usage_bytes = result.event_store_usage_bytes;
+            self.event_store_frame_count = result.event_store_frame_count;
+            // A deliberately selected finished analysis run owns the workspace
+            // until cleared.
             if !matches!(
                 self.runtime_snapshot_source,
-                Some(RuntimeSnapshotSource::Run(_) | RuntimeSnapshotSource::Mirror)
+                Some(RuntimeSnapshotSource::Run(_))
             ) {
                 self.apply_live_worker_host_snapshots(
                     result.host_snapshot_sequence,
@@ -3949,7 +3654,7 @@ impl CameraApp {
                 return;
             }
         };
-        let snapshot = camera_configuration_snapshot(&desired);
+        let snapshot = camera_configuration_snapshot(&desired, self.active_driver_id.as_deref());
         let sha256 = match snapshot_sha256(&snapshot) {
             Ok(value) => value,
             Err(error) => {
@@ -4074,8 +3779,6 @@ impl CameraApp {
     /// host request must survive, otherwise the plugin that requested the
     /// restart could never receive its readback reply.
     fn stop_preview_for_plugin_configuration(&mut self) -> Result<(), String> {
-        self.event_store.detach_upstream();
-        self.event_store.clear();
         let Some(controller) = self.controller.take() else {
             return Ok(());
         };
@@ -4347,26 +4050,8 @@ impl CameraApp {
         self.submit_plugin_host_reply(result.source_plugin_id, result.reply);
     }
 
-    fn reset_runtime_plugins(&mut self) {
-        for record in self.plugin_manager.records_mut() {
-            if let Some(plugin) = record.plugin_mut() {
-                plugin.reset();
-            }
-        }
-    }
-
     fn reset_plugin_analysis_after_discontinuity(&mut self, reason: PluginDiscontinuity) {
-        self.event_store.clear();
         self.notify_live_discontinuity(reason);
-        for record in self.plugin_manager.records_mut() {
-            let Some(plugin) = record.plugin_mut() else {
-                continue;
-            };
-            // Deliver to every plugin: the trait's default implementation
-            // resets only accumulating plugins, while stateless plugins that
-            // override `on_discontinuity` still observe the boundary.
-            plugin.on_discontinuity(reason);
-        }
         self.plugin_context_data.clear();
         self.analysis_output = AnalysisOutput::default();
         self.host_view_registry_dirty = true;
@@ -4396,39 +4081,16 @@ impl CameraApp {
         let mut contributions = Vec::new();
         let mut warnings = Vec::new();
 
-        if self.live_worker_outputs_active() {
-            for snapshot in &self.live_host_snapshots {
-                if let Some(registry) = snapshot.registry.clone() {
-                    contributions.push(HostRegistryContribution {
-                        provider: HostViewProviderKey::Runtime(snapshot.index),
-                        provider_name: snapshot.name.clone(),
-                        registry,
-                    });
-                }
-                if let Some(warning) = &snapshot.warning {
-                    warnings.push(warning.clone());
-                }
+        for snapshot in &self.live_host_snapshots {
+            if let Some(registry) = snapshot.registry.clone() {
+                contributions.push(HostRegistryContribution {
+                    provider: HostViewProviderKey::Runtime(snapshot.index),
+                    provider_name: snapshot.name.clone(),
+                    registry,
+                });
             }
-        } else {
-            for (index, record) in self.plugin_manager.records().iter().enumerate() {
-                let Some(plugin) = record.plugin() else {
-                    continue;
-                };
-                if !plugin.enabled() {
-                    continue;
-                }
-
-                match plugin.host_views() {
-                    Ok(registry) => contributions.push(HostRegistryContribution {
-                        provider: HostViewProviderKey::Runtime(index),
-                        provider_name: plugin.name().to_owned(),
-                        registry,
-                    }),
-                    Err(err) => warnings.push(format!(
-                        "Failed to read host views from {}: {err}",
-                        plugin.name()
-                    )),
-                }
+            if let Some(warning) = &snapshot.warning {
+                warnings.push(warning.clone());
             }
         }
 
@@ -4489,40 +4151,21 @@ impl CameraApp {
             return Err(format!("unknown host dataset {dataset_id}"));
         };
 
-        let bytes = match dataset.provider {
+        match dataset.provider {
             HostViewProviderKey::Runtime(index) => {
-                if self.live_worker_outputs_active() {
-                    let Some(snapshot) = self.live_host_dataset_snapshot(index, dataset_id) else {
-                        return Err(format!(
-                            "live runtime provider index {index} has no dataset {dataset_id}"
-                        ));
-                    };
-                    // Live datasets arrive pre-decoded on the worker thread;
-                    // consuming them here is an Arc clone, not a JSON parse.
-                    return match &snapshot.payload {
-                        Some(Ok(payload)) => Ok(Some(payload.clone())),
-                        Some(Err(err)) => Err(err.clone()),
-                        None => Ok(None),
-                    };
+                let Some(snapshot) = self.live_host_dataset_snapshot(index, dataset_id) else {
+                    return Err(format!(
+                        "runtime provider index {index} has no dataset {dataset_id}"
+                    ));
+                };
+                // Live datasets arrive pre-decoded on the worker thread;
+                // consuming them here is an Arc clone, not a parse round-trip.
+                match &snapshot.payload {
+                    Some(Ok(payload)) => Ok(Some(payload.clone())),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Ok(None),
                 }
-                let Some(record) = self.plugin_manager.records().get(index) else {
-                    return Err(format!(
-                        "runtime provider index {index} is out of range for dataset {dataset_id}"
-                    ));
-                };
-                let Some(plugin) = record.plugin() else {
-                    return Err(format!(
-                        "runtime provider {} is unavailable for dataset {dataset_id}",
-                        record.name()
-                    ));
-                };
-                plugin.host_view_dataset(dataset_id)?
             }
-        };
-
-        match bytes {
-            Some(bytes) => decode_dataset_snapshot(&dataset.descriptor, &bytes).map(Some),
-            None => Ok(None),
         }
     }
 
@@ -4547,32 +4190,14 @@ impl CameraApp {
             return Err(format!("unknown host dataset {dataset_id}"));
         };
 
-        Ok(match dataset.provider {
-            HostViewProviderKey::Runtime(index) => {
-                if self.live_worker_outputs_active() {
-                    return self
-                        .live_host_dataset_snapshot(index, dataset_id)
-                        .map(|snapshot| snapshot.generation)
-                        .ok_or_else(|| {
-                            format!(
-                                "live runtime provider index {index} has no dataset {dataset_id}"
-                            )
-                        });
-                }
-                let Some(record) = self.plugin_manager.records().get(index) else {
-                    return Err(format!(
-                        "runtime provider index {index} is out of range for dataset {dataset_id}"
-                    ));
-                };
-                let Some(plugin) = record.plugin() else {
-                    return Err(format!(
-                        "runtime provider {} is unavailable for dataset {dataset_id}",
-                        record.name()
-                    ));
-                };
-                plugin.host_view_dataset_generation(dataset_id)
-            }
-        })
+        match dataset.provider {
+            HostViewProviderKey::Runtime(index) => self
+                .live_host_dataset_snapshot(index, dataset_id)
+                .map(|snapshot| snapshot.generation)
+                .ok_or_else(|| {
+                    format!("runtime provider index {index} has no dataset {dataset_id}")
+                }),
+        }
     }
 
     fn host_view_dataset_frozen(&self, dataset_id: &str) -> bool {
@@ -4647,7 +4272,7 @@ impl CameraApp {
                     title: "Raw Events ON".into(),
                     visible: true,
                     color: RAW_EVENTS_ON_COLOR,
-                    marker_shape: augur_plugin_api::HostMarkerShape::Point,
+                    marker_shape: HostMarkerShape::Point,
                     size: 2.0,
                 },
             );
@@ -4657,7 +4282,7 @@ impl CameraApp {
                     title: "Raw Events OFF".into(),
                     visible: true,
                     color: RAW_EVENTS_OFF_COLOR,
-                    marker_shape: augur_plugin_api::HostMarkerShape::Point,
+                    marker_shape: HostMarkerShape::Point,
                     size: 2.0,
                 },
             );
@@ -5168,32 +4793,20 @@ impl CameraApp {
         };
 
         reset_provider_for_dataset(&dataset, |index| {
-            if let Some(plugin) = self
-                .plugin_manager
-                .records_mut()
-                .get_mut(index)
-                .and_then(|record| record.plugin_mut())
-            {
-                plugin.reset();
-            }
+            self.reset_plugin(index);
         });
-
-        self.clear_host_view_dataset_cache();
-        self.refresh_host_view_registry();
     }
 
-    /// Resolve the concrete [`HostActionScopePayload`] for a declared scope
+    /// Resolve the concrete [`ActionScopePayload`] for a declared scope
     /// against the currently selected rows. Returns `None` if the selection
-    /// does not satisfy the scope (button should be hidden / disabled).
-    fn resolve_action_scope_payload(
-        &self,
-        scope: &HostActionScope,
-    ) -> Option<HostActionScopePayload> {
+    /// does not satisfy the scope (button should be disabled).
+    fn resolve_action_scope_payload(&self, scope: &HostActionScope) -> Option<ActionScopePayload> {
         let selected: Vec<StableRowKey> = self.with_active_viewer(|viewer| {
             viewer.investigation.selected_rows.iter().cloned().collect()
         });
         match scope {
-            HostActionScope::Dataset { dataset_id } => Some(HostActionScopePayload::Dataset {
+            HostActionScope::Plugin => Some(ActionScopePayload::Plugin),
+            HostActionScope::Dataset { dataset_id } => Some(ActionScopePayload::Dataset {
                 dataset_id: dataset_id.clone(),
             }),
             HostActionScope::Row { dataset_id } => {
@@ -5202,7 +4815,7 @@ impl CameraApp {
                     .filter(|key| key.dataset_id == *dataset_id)
                     .collect();
                 if matches.len() == 1 {
-                    Some(HostActionScopePayload::Row {
+                    Some(ActionScopePayload::Row {
                         dataset_id: dataset_id.clone(),
                         row_id: matches[0].row_id.clone(),
                     })
@@ -5210,7 +4823,7 @@ impl CameraApp {
                     None
                 }
             }
-            HostActionScope::Cluster {
+            HostActionScope::Group {
                 dataset_id,
                 group_column,
             } => {
@@ -5229,6 +4842,7 @@ impl CameraApp {
                 let id_col = table.column(row_id_column)?;
                 let group_col = table.column(group_column)?;
                 let mut group_value: Option<String> = None;
+                let mut row_ids = Vec::with_capacity(matches.len());
                 for key in &matches {
                     let mut found_row: Option<usize> = None;
                     for row in 0..table.row_count() {
@@ -5252,107 +4866,24 @@ impl CameraApp {
                         Some(_) => {}
                         None => group_value = Some(value),
                     }
+                    row_ids.push(key.row_id.clone());
                 }
-                group_value.map(|value| HostActionScopePayload::Cluster {
+                group_value.map(|value| ActionScopePayload::Group {
                     dataset_id: dataset_id.clone(),
                     group_column: group_column.clone(),
                     group_value: value,
+                    row_ids,
                 })
             }
         }
     }
 
-    fn table_value_key(values: &TableColumnValues, row: usize) -> Option<String> {
-        match values {
-            TableColumnValues::U64(v) => v.get(row).map(ToString::to_string),
-            TableColumnValues::I64(v) => v.get(row).map(ToString::to_string),
-            TableColumnValues::F64(v) => v.get(row).map(ToString::to_string),
-            TableColumnValues::String(v) => v.get(row).cloned(),
-            TableColumnValues::Bool(v) => v.get(row).map(ToString::to_string),
-        }
-    }
-
-    fn table_row_snapshot_json(
-        schema: &augur_plugin_api::TableSchema,
-        table: &TableDatasetV1,
-        row: usize,
-    ) -> serde_json::Value {
-        let mut object = serde_json::Map::with_capacity(schema.columns.len());
-        for column in &schema.columns {
-            let Some(column_data) = table.column(&column.id) else {
-                continue;
-            };
-            let value = match &column_data.values {
-                TableColumnValues::U64(v) => v.get(row).copied().map(serde_json::Value::from),
-                TableColumnValues::I64(v) => v.get(row).copied().map(serde_json::Value::from),
-                TableColumnValues::F64(v) => v
-                    .get(row)
-                    .and_then(|value| serde_json::Number::from_f64(*value))
-                    .map(serde_json::Value::Number),
-                TableColumnValues::String(v) => v.get(row).cloned().map(serde_json::Value::String),
-                TableColumnValues::Bool(v) => v.get(row).copied().map(serde_json::Value::from),
-            };
-            if let Some(value) = value {
-                object.insert(column.id.clone(), value);
-            }
-        }
-        serde_json::Value::Object(object)
-    }
-
-    fn cluster_scope_row_snapshots(
-        &mut self,
-        dataset_id: &str,
-        group_column: &str,
-        group_value: &str,
-    ) -> Option<Vec<serde_json::Value>> {
-        self.ensure_host_view_dataset_cached(dataset_id);
-        let resolved = self.host_view_registry.dataset(dataset_id)?;
-        let schema = resolved.descriptor.kind.table_schema()?;
-        let entry = self.host_view_dataset_cache.get(dataset_id)?;
-        let table = cached_table(Some(entry)).ok()??;
-        let group_values = &table.column(group_column)?.values;
-        let mut rows = Vec::new();
-        for row in 0..table.row_count() {
-            if Self::table_value_key(group_values, row).as_deref() == Some(group_value) {
-                rows.push(Self::table_row_snapshot_json(schema, table, row));
-            }
-        }
-        (!rows.is_empty()).then_some(rows)
-    }
-
-    fn augment_action_request_params(
-        &mut self,
-        scope_payload: &HostActionScopePayload,
-        params: &mut serde_json::Value,
-    ) {
-        let HostActionScopePayload::Cluster {
-            dataset_id,
-            group_column,
-            group_value,
-        } = scope_payload
-        else {
-            return;
-        };
-        let Some(rows) = self.cluster_scope_row_snapshots(dataset_id, group_column, group_value)
-        else {
-            return;
-        };
-        if !params.is_object() {
-            *params = serde_json::Value::Object(serde_json::Map::new());
-        }
-        if let Some(object) = params.as_object_mut() {
-            object.insert(
-                HOST_ACTION_CLUSTER_ROWS_PARAM.into(),
-                serde_json::Value::Array(rows),
-            );
-        }
-    }
-
     fn open_action_modal(
         &mut self,
+        plugin_index: usize,
         action_id: &str,
         title: &str,
-        scope_payload: HostActionScopePayload,
+        scope: ActionScopePayload,
         schema: Option<SettingsSchema>,
     ) {
         let params = schema
@@ -5360,9 +4891,10 @@ impl CameraApp {
             .map(seed_default_params)
             .unwrap_or(serde_json::Value::Null);
         self.action_modal = Some(ActionModalState {
+            plugin_index,
             action_id: action_id.to_owned(),
             title: title.to_owned(),
-            scope_payload,
+            scope,
             schema,
             params,
         });
@@ -5381,7 +4913,7 @@ impl CameraApp {
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label("Configure this action, then Apply to queue it.");
+                ui.label("Configure this action, then Apply to run it.");
                 ui.separator();
                 if let Some(schema) = &modal.schema {
                     render_action_modal_schema(ui, schema, &mut updated_params);
@@ -5403,7 +4935,12 @@ impl CameraApp {
         }
         if apply {
             if let Some(modal) = self.action_modal.take() {
-                self.enqueue_action_request(modal.action_id, modal.scope_payload, modal.params);
+                self.invoke_plugin_action(
+                    modal.plugin_index,
+                    modal.action_id,
+                    modal.scope,
+                    modal.params,
+                );
             }
         } else if cancel || !open {
             self.action_modal = None;
@@ -6095,20 +5632,16 @@ impl CameraApp {
 
     fn provider_plugin_tag(&self, provider: HostViewProviderKey) -> Option<String> {
         match provider {
-            HostViewProviderKey::Runtime(idx) => {
-                if self.live_worker_outputs_active() {
-                    return self
-                        .live_host_snapshots
-                        .iter()
-                        .find(|snapshot| snapshot.index == idx)
-                        .map(|snapshot| snapshot.name.clone());
-                }
-                self.plugin_manager
-                    .records()
-                    .get(idx)
-                    .and_then(|r| r.plugin())
-                    .map(|p| p.name().to_owned())
-            }
+            HostViewProviderKey::Runtime(idx) => self
+                .live_host_snapshots
+                .iter()
+                .find(|snapshot| snapshot.index == idx)
+                .map(|snapshot| snapshot.name.clone())
+                .or_else(|| {
+                    self.plugin_ui_descriptors
+                        .get(idx)
+                        .map(|descriptor| descriptor.name.clone())
+                }),
         }
     }
 
@@ -6985,26 +6518,21 @@ impl CameraApp {
     }
 
     fn plugins_need_raw_events(&self) -> bool {
-        self.plugin_manager.records().iter().any(|record| {
-            record.plugin().is_some_and(|plugin| {
-                plugin.enabled() && plugin.input_kind() == PluginInput::RawEvents
-            })
-        })
+        self.plugin_ui_descriptors
+            .iter()
+            .any(|descriptor| descriptor.enabled && descriptor.input_kind == PluginInput::RawEvents)
     }
 
     fn plugins_need_retained_event_history(&self) -> bool {
-        self.plugin_manager.records().iter().any(|record| {
-            record.plugin().is_some_and(|plugin| {
-                plugin.enabled() && plugin.capabilities().retained_event_history
-            })
-        })
+        self.plugin_ui_descriptors
+            .iter()
+            .any(|descriptor| descriptor.enabled && descriptor.capabilities.retained_event_history)
     }
 
     fn runtime_plugins_enabled(&self) -> bool {
-        self.plugin_manager
-            .records()
+        self.plugin_ui_descriptors
             .iter()
-            .any(|record| record.plugin().is_some_and(|plugin| plugin.enabled()))
+            .any(|descriptor| descriptor.enabled)
     }
 
     fn should_dispatch_live_analysis(&self) -> bool {
@@ -7050,54 +6578,6 @@ impl CameraApp {
         }
     }
 
-    /// Keeps the controller-owned lossless `plugin-runtime` cursor in
-    /// lockstep with plugin needs and drains it into the GUI event store.
-    ///
-    /// This must run for every drained frame batch — including while the
-    /// live worker executes plugins — because a registered lossless cursor
-    /// that never advances blocks ring eviction and silently stalls
-    /// raw-event archival once the ring wraps.
-    fn sync_retained_event_history_from_controller(&mut self) -> bool {
-        let needed = self.plugins_need_retained_event_history();
-        let Some(controller) = self.controller.as_mut() else {
-            if !needed {
-                self.event_store.detach_upstream();
-                self.event_store.clear();
-            }
-            return false;
-        };
-
-        if !needed {
-            self.event_store.detach_upstream();
-            self.event_store.clear();
-            // Release the controller cursor: an idle lossless cursor would
-            // pin ring eviction, and a stale unregistered id must not be
-            // reused on the next attach.
-            if let Some(cursor) = controller.plugin_event_cursor.take() {
-                controller.event_source.unregister_cursor(cursor);
-            }
-            return false;
-        }
-
-        // Register on demand so enabling a retained-history plugin
-        // mid-session gets lossless coverage from this point forward.
-        let cursor = *controller.plugin_event_cursor.get_or_insert_with(|| {
-            controller.event_source.register_cursor(
-                "plugin-runtime",
-                CursorPolicy::Lossless {
-                    backpressure: BackpressureBehavior::FailLoud,
-                },
-            )
-        });
-        let source = controller.event_source.clone();
-        sync_retained_event_history_from_upstream(
-            &mut self.event_store,
-            source,
-            Some(cursor),
-            &mut self.analysis_output.warnings,
-        )
-    }
-
     /// Plugins the runtime could not load, phrased for the health summary.
     ///
     /// These belong in `Status & warnings`, not only in the Plugin Manager: a
@@ -7113,24 +6593,22 @@ impl CameraApp {
     }
 
     fn plugin_load_failures(&self) -> Vec<String> {
-        self.plugin_manager
-            .records()
+        self.plugin_ui_descriptors
             .iter()
-            .filter_map(|record| {
-                record
-                    .load_error()
-                    .map(|error| format!("{} \u{00B7} not loaded: {error}", record.name()))
+            .filter_map(|descriptor| {
+                descriptor
+                    .load_error
+                    .as_deref()
+                    .map(|error| format!("{} \u{00B7} not loaded: {error}", descriptor.name))
             })
             .collect()
     }
 
     fn enabled_plugin_names(&self) -> Vec<String> {
-        self.plugin_manager
-            .records()
+        self.plugin_ui_descriptors
             .iter()
-            .filter_map(|record| record.plugin())
-            .filter(|plugin| plugin.enabled())
-            .map(|plugin| plugin.name().to_owned())
+            .filter(|descriptor| descriptor.enabled)
+            .map(|descriptor| descriptor.name.clone())
             .collect()
     }
 
@@ -7168,9 +6646,7 @@ impl CameraApp {
     /// so the card steps down to secondary styling and the screen keeps a
     /// single ink-filled primary.
     fn canvas_cta_visible(&self, mode: AppMode) -> bool {
-        mode == AppMode::Idle
-            && !self.external_tool_status().is_streaming()
-            && !(self.texture.is_some() && self.latest_frame.is_some())
+        mode == AppMode::Idle && !(self.texture.is_some() && self.latest_frame.is_some())
     }
 
     fn draw_capture_controls(&mut self, ui: &mut egui::Ui, mode: AppMode) {
@@ -7491,14 +6967,13 @@ impl CameraApp {
         };
 
         let replay_acq_time_ms = self.acq_time_ms;
-        let plugin_event_history = self.plugins_need_retained_event_history();
         let (tx, rx) = mpsc::channel();
         let path_for_thread = path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         thread::spawn(move || {
             let mut options = PipelineOptions::preview_only(1, 1);
-            options.plugin_event_history = plugin_event_history;
+            options.plugin_event_history = false;
             let result = EventFormatRegistry::default_registry()
                 .open_replay_session(
                     &path_for_thread,
@@ -7712,16 +7187,13 @@ impl CameraApp {
     /// there is one) and the current plugin enablement.
     fn open_analysis_dialog(&mut self) {
         let plugins: Vec<PluginChoice> = self
-            .plugin_manager
-            .records()
+            .plugin_ui_descriptors
             .iter()
-            .filter_map(|record| {
-                let plugin = record.plugin()?;
-                Some(PluginChoice {
-                    name: plugin.name().to_owned(),
-                    phase: record.phase_label(),
-                    selected: plugin.enabled(),
-                })
+            .filter(|descriptor| descriptor.load_error.is_none())
+            .map(|descriptor| PluginChoice {
+                name: descriptor.name.clone(),
+                phase: descriptor.phase_label,
+                selected: descriptor.enabled,
             })
             .collect();
         let (input, timeline) = if self.mode == AppMode::Replaying {
@@ -7743,20 +7215,20 @@ impl CameraApp {
     /// the background run.
     fn start_analysis_run(&mut self, request: AnalysisStartRequest) {
         let mut plugins = BTreeMap::new();
-        for record in self.plugin_manager.records() {
-            let Some(plugin) = record.plugin() else {
+        for descriptor in &self.plugin_ui_descriptors {
+            if descriptor.load_error.is_some() {
                 continue;
-            };
+            }
             let selected = request
                 .selected_plugins
                 .iter()
-                .any(|name| name == plugin.name());
+                .any(|name| name == &descriptor.name);
             let mut settings = BTreeMap::new();
             if selected {
-                for section in &plugin.settings_schema().sections {
+                for section in &descriptor.settings_schema.sections {
                     for item in &section.items {
-                        if let Ok(Some(value)) = plugin.get_setting_value(&item.key) {
-                            if let Some(value) = json_value_to_toml(&value) {
+                        if let Some(value) = descriptor.setting_values.get(&item.key) {
+                            if let Some(value) = json_value_to_toml(value) {
                                 settings.insert(item.key.clone(), value);
                             }
                         }
@@ -7764,7 +7236,7 @@ impl CameraApp {
                 }
             }
             plugins.insert(
-                plugin.name().to_owned(),
+                descriptor.name.clone(),
                 OfflinePluginConfig {
                     enabled: Some(selected),
                     settings,
@@ -8010,7 +7482,7 @@ impl CameraApp {
         self.camera_capabilities = capabilities;
         self.active_driver_id = Some(driver_id);
         let mut options = options;
-        options.plugin_event_history = self.plugins_need_retained_event_history();
+        options.plugin_event_history = false;
         if !preview_only {
             let mut metadata = RecordingMetadata::from_context(&camera_info, &self.config)
                 .with_annotations(RecordingAnnotations::default());
@@ -8227,7 +7699,7 @@ impl CameraApp {
             return;
         };
         self.update_preview_histogram_from_frame(&frame);
-        if self.mode != AppMode::Idle && !self.external_tool_status().is_streaming() {
+        if self.mode != AppMode::Idle {
             self.refresh_preview_texture_from_latest_frame(ctx);
         }
     }
@@ -8364,7 +7836,6 @@ impl CameraApp {
         self.clear_replay_frame_history();
 
         if let Some(controller) = self.controller.take() {
-            self.event_store.detach_upstream();
             self.reset_plugin_analysis_after_discontinuity(PluginDiscontinuity::Seek);
             if let Err(err) = controller.shutdown() {
                 self.last_error = Some(format!("pipeline shutdown failed: {err}"));
@@ -8389,7 +7860,7 @@ impl CameraApp {
         let decode_time_us = target_time_us.saturating_sub(lookback_us);
         let decode_fraction = replay_fraction_from_time(decode_time_us, info.total_duration_us);
         let mut options = PipelineOptions::preview_only(info.width, info.height);
-        options.plugin_event_history = self.plugins_need_retained_event_history();
+        options.plugin_event_history = false;
         let reopen_result = source
             .reopen_at_fraction(decode_fraction, self.acq_time_ms, options)
             .map_err(|err| format!("seek pipeline start failed: {err}"));
@@ -8505,9 +7976,7 @@ impl CameraApp {
             .as_ref()
             .and_then(|controller| controller.stats_snapshot().recording_duration_us)
             .unwrap_or_default();
-        self.disconnect_external_tool();
         if let Some(controller) = self.controller.take() {
-            self.event_store.detach_upstream();
             if let Err(e) = controller.shutdown() {
                 let msg = format!("pipeline shutdown failed: {e}");
                 crate::diagnostics::error(&msg);
@@ -8591,7 +8060,6 @@ impl CameraApp {
 
     fn finish_replay(&mut self) {
         if let Some(controller) = self.controller.take() {
-            self.event_store.detach_upstream();
             if let Err(err) = controller.shutdown() {
                 let msg = format!("pipeline shutdown failed: {err}");
                 self.last_error = Some(msg.clone());
@@ -8811,68 +8279,11 @@ impl CameraApp {
         Ok(configuration_generation)
     }
 
-    fn publish_pending_action_requests(&mut self) {
-        if !self.action_queue_dirty {
-            return;
-        }
-        self.action_queue_dirty = false;
-        if self.pending_action_requests.is_empty() {
-            self.persistent_context_data
-                .remove(CTX_INVESTIGATION_ACTION_REQUESTS);
-            self.pending_persistent_updates
-                .insert(CTX_INVESTIGATION_ACTION_REQUESTS.to_owned(), None);
-            return;
-        }
-        let queue = HostActionRequestQueue {
-            requests: self.pending_action_requests.clone(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&queue) {
-            self.persistent_context_data
-                .insert(CTX_INVESTIGATION_ACTION_REQUESTS.to_owned(), bytes.clone());
-            self.pending_persistent_updates
-                .insert(CTX_INVESTIGATION_ACTION_REQUESTS.to_owned(), Some(bytes));
-        }
-    }
-
-    /// Drops requests the active executor has consumed. Requests are
-    /// delivered at-least-once to the executor active at apply time; they do
-    /// not replay onto rebuilt plugin instances or across executor switches.
-    fn retire_action_requests_up_to(&mut self, watermark: u64) {
-        if watermark == 0 {
-            return;
-        }
-        let before = self.pending_action_requests.len();
-        self.pending_action_requests
-            .retain(|request| request.request_id > watermark);
-        if self.pending_action_requests.len() != before {
-            self.action_queue_dirty = true;
-        }
-    }
-
-    fn enqueue_action_request(
-        &mut self,
-        action_id: String,
-        scope_payload: HostActionScopePayload,
-        mut params: serde_json::Value,
-    ) {
-        self.augment_action_request_params(&scope_payload, &mut params);
-        let request_id = self.next_action_request_id;
-        self.next_action_request_id = self.next_action_request_id.saturating_add(1);
-        self.pending_action_requests.push(HostActionRequest {
-            request_id,
-            action_id,
-            scope_payload,
-            params,
-        });
-        self.action_queue_dirty = true;
-        self.publish_pending_action_requests();
-    }
-
     /// Execution context for plugin passes started by this GUI instance.
     ///
-    /// `request_effects` is honored only for the live-capture worker path:
-    /// synchronous GUI passes and every replay/offline pass stay effects-free,
-    /// so a replayed recording can never re-arm laboratory hardware.
+    /// `request_effects` is honored only for live-capture execution;
+    /// replay and offline passes stay effects-free so a replayed recording
+    /// can never re-arm laboratory hardware.
     fn plugin_execution_context(&self, request_effects: bool) -> ExecutionContext {
         let mode = if self.mode == AppMode::Replaying {
             ExecutionMode::Replay
@@ -8886,103 +8297,29 @@ impl CameraApp {
         }
     }
 
-    fn run_analysis(&mut self, frame: &PreviewFrame, append_current_frame_to_event_store: bool) {
-        self.clear_runtime_snapshots();
+    fn run_analysis(&mut self, frame: &PreviewFrame) {
         self.analysis_output = AnalysisOutput::default();
-        self.plugin_context_data.clear();
         if self.hotpixel_detection.enabled() {
             self.hotpixel_detection
                 .process_frame(frame, &mut self.analysis_output);
         }
-        if let Some(json) = self.cached_global_settings_json() {
-            self.plugin_context_data
-                .insert(CTX_GLOBAL_SETTINGS.to_owned(), json);
+        if self.runtime_plugins_enabled() {
+            let epoch = self.current_analysis_epoch();
+            let stream_metadata_json = self.cached_stream_metadata_json();
+            let sensor_monitoring_json = self.sensor_monitoring_json();
+            self.live_analysis_worker.analyze(LiveAnalysisJob {
+                epoch,
+                frame: frame.clone(),
+                execution: self.plugin_execution_context(false),
+                stream_metadata_json,
+                sensor_monitoring_json,
+                persistent_seed: None,
+                persistent_updates: std::mem::take(&mut self.pending_persistent_updates),
+            });
         }
-        self.publish_pending_action_requests();
-        let retained_history_needed = self.plugins_need_retained_event_history();
-        let current_frame_raw_events_needed = self.plugins_need_raw_events();
-        let runtime_plugins_enabled = self
-            .plugin_manager
-            .records()
-            .iter()
-            .any(|record| record.plugin().is_some_and(|plugin| plugin.enabled()));
-        let synced_upstream = self.sync_retained_event_history_from_controller();
-        let ffi_events: Vec<FfiCdEvent> = if runtime_plugins_enabled {
-            if retained_history_needed && !synced_upstream && append_current_frame_to_event_store {
-                self.event_store.push_frame(frame);
-            }
-            if current_frame_raw_events_needed {
-                frame.compact_events_snapshot().unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        let history_cache = EventHistoryMaterializationCache::default();
-        let execution = self.plugin_execution_context(false);
-        let pass = AnalysisPassContext {
-            event_store: &self.event_store,
-            history_cache: &history_cache,
-            execution: &execution,
-        };
-        for phase in [
-            PluginInput::FrameOnly,
-            PluginInput::RawEvents,
-            PluginInput::DerivedData,
-        ] {
-            for record in self.plugin_manager.records_mut() {
-                let Some(plugin) = record.plugin_mut() else {
-                    continue;
-                };
-                if plugin.enabled() && plugin.input_kind() == phase {
-                    // Match the offline pipeline: only RawEvents-phase
-                    // plugins see the current frame's raw events, so live
-                    // and whole-file results agree.
-                    plugin.process_frame(
-                        frame,
-                        if phase == PluginInput::RawEvents {
-                            &ffi_events
-                        } else {
-                            &[]
-                        },
-                        &pass,
-                        &mut self.analysis_output,
-                        &mut self.plugin_context_data,
-                        &mut self.persistent_context_data,
-                    );
-                }
-            }
-        }
-
-        if runtime_plugins_enabled {
-            // The synchronous executor consumed the published queue and may
-            // have written persistent values: retire delivered requests and
-            // reseed the worker bus on the next live dispatch.
-            let watermark = self
-                .pending_action_requests
-                .last()
-                .map(|request| request.request_id)
-                .unwrap_or(0);
-            self.retire_action_requests_up_to(watermark);
-            self.live_persistent_reseed = true;
-            // Claim the workspace for the mirror. Without this the next worker
-            // control tick (20 Hz) re-asserts `Worker` with its own, unrelated
-            // snapshots and blanks the host views just computed for this frame.
-            self.clear_runtime_snapshots();
-            self.runtime_snapshot_source = Some(RuntimeSnapshotSource::Mirror);
-        }
-        self.host_dataset_refresh_seq = self.host_dataset_refresh_seq.wrapping_add(1);
     }
 
     fn dispatch_live_analysis(&mut self, frame: &PreviewFrame) {
-        self.publish_pending_action_requests();
-        // Live dispatch resumed, so release the mirror's claim on the
-        // workspace and let the worker's next snapshot take over.
-        if self.runtime_snapshot_source == Some(RuntimeSnapshotSource::Mirror) {
-            self.clear_runtime_snapshots();
-        }
         self.live_analysis_windows_dispatched =
             self.live_analysis_windows_dispatched.saturating_add(1);
         self.analysis_notice = Some(format!(
@@ -8994,32 +8331,16 @@ impl CameraApp {
             )
         ));
         let epoch = self.current_analysis_epoch();
-        let global_settings_json = self.cached_global_settings_json();
+        let stream_metadata_json = self.cached_stream_metadata_json();
         let sensor_monitoring_json = self.sensor_monitoring_json();
-        // The worker's persistent map stays authoritative between jobs so
-        // plugin-published values are never rolled back by a stale echo.
-        // A full snapshot is sent only when the GUI owned the bus.
-        let (persistent_seed, persistent_updates) = if self.live_persistent_reseed {
-            self.live_persistent_reseed = false;
-            self.pending_persistent_updates.clear();
-            (Some(self.persistent_context_data.clone()), HashMap::new())
-        } else {
-            (None, std::mem::take(&mut self.pending_persistent_updates))
-        };
-        let action_request_watermark = self
-            .pending_action_requests
-            .last()
-            .map(|request| request.request_id)
-            .unwrap_or(0);
         self.live_analysis_worker.analyze(LiveAnalysisJob {
             epoch,
             frame: frame.clone(),
             execution: self.plugin_execution_context(true),
-            global_settings_json,
+            stream_metadata_json,
             sensor_monitoring_json,
-            persistent_seed,
-            persistent_updates,
-            action_request_watermark,
+            persistent_seed: None,
+            persistent_updates: std::mem::take(&mut self.pending_persistent_updates),
         });
     }
 
@@ -9031,9 +8352,7 @@ impl CameraApp {
             return false;
         };
 
-        self.host_view_registry_dirty = true;
-        self.refresh_host_view_registry_if_dirty();
-        self.run_analysis(&frame, false);
+        self.run_analysis(&frame);
         self.analysis_notice = Some(format!(
             "Recomputed the current replay frame after {reason}."
         ));
@@ -9171,11 +8490,6 @@ impl CameraApp {
         let dispatch_live_analysis = self.should_dispatch_live_analysis();
         if drained_frame {
             self.preview_perf.record_dequeue(dequeue_started.elapsed());
-            // Drain unconditionally: even while the worker executes plugins
-            // (it owns its own cursor), the controller cursor must keep
-            // advancing or it blocks ring eviction after ~ring-capacity
-            // events and raw-event archival silently stops.
-            self.sync_retained_event_history_from_controller();
         }
 
         // Frames arriving while replay is already paused are seek-sprint
@@ -9190,8 +8504,7 @@ impl CameraApp {
             return;
         }
 
-        let external_streaming = self.external_tool_status().is_streaming();
-        let needs_texture = !external_streaming && self.active_investigation_layout().shows_2d();
+        let needs_texture = self.active_investigation_layout().shows_2d();
         let force_process = (needs_texture
             && (self.texture.is_none() || self.latest_frame.is_none()))
             || self.replay_pause_after_seek_frame;
@@ -9269,11 +8582,7 @@ impl CameraApp {
         if dispatch_live_analysis {
             self.dispatch_live_analysis(&frame);
         } else {
-            // Only the synchronous executor mutates GUI-side plugin state
-            // here; worker results mark the registry dirty on arrival when
-            // their registries actually changed.
-            self.run_analysis(&frame, true);
-            self.host_view_registry_dirty = true;
+            self.run_analysis(&frame);
         }
         // Dataset and render caches invalidate via provider generations (or
         // the refresh sequence for generation-less providers) — no blanket
@@ -9294,23 +8603,6 @@ impl CameraApp {
         });
         if let Some(duration) = line_profile_elapsed {
             self.preview_perf.record_line_profile(duration);
-        }
-
-        let external_tool_error = if let Some(tool) = &mut self.external_tool {
-            let bridge_started = Instant::now();
-            let result = tool.send_frame(&frame, self.nm_per_pixel);
-            self.preview_perf
-                .record_external_bridge(bridge_started.elapsed());
-            result
-                .err()
-                .map(|err| format!("{} bridge failed: {err}", tool.name()))
-        } else {
-            None
-        };
-        if let Some(err) = external_tool_error {
-            self.last_error = Some(err.clone());
-            self.toast_queue.push(err, crate::toast::ToastTone::Error);
-            self.disconnect_external_tool();
         }
 
         if needs_texture {
@@ -9538,7 +8830,6 @@ impl eframe::App for CameraApp {
         let mut analysis_parameter_changed = false;
         let mut plugin_scan_requested = false;
         let mut open_plugins_dir_requested = false;
-        let mut disconnect_external_tool_requested = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 // ── Brand ─────────────────────────────────────────────────────
@@ -9885,10 +9176,9 @@ impl eframe::App for CameraApp {
                 // user — one menu, two labelled groups, so the menu bar never
                 // shows the same word twice.
                 let has_runtime_plugins = self
-                    .plugin_manager
-                    .records()
+                    .plugin_ui_descriptors
                     .iter()
-                    .any(|record| record.plugin().is_some());
+                    .any(|descriptor| descriptor.load_error.is_none());
                 ui.menu_button("Analysis", |ui| {
                     if ui
                         .add_enabled(
@@ -9930,21 +9220,30 @@ impl eframe::App for CameraApp {
                             self.hotpixel_detection.set_enabled(hotpixel_enabled);
                             analysis_toggle_changed = true;
                         }
-                        for record in self.plugin_manager.records_mut() {
-                            let Some(plugin) = record.plugin_mut() else {
-                                continue;
-                            };
-                            let mut enabled = plugin.enabled();
+                        let plugin_toggles: Vec<(usize, String, bool)> = self
+                            .plugin_ui_descriptors
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, descriptor)| descriptor.load_error.is_none())
+                            .map(|(index, descriptor)| {
+                                (index, descriptor.name.clone(), descriptor.enabled)
+                            })
+                            .collect();
+                        let mut toggled_plugin = None;
+                        for (index, name, mut enabled) in plugin_toggles {
                             if ui
                                 .add_enabled(
                                     !camera_configuration_workflow_active,
-                                    egui::Checkbox::new(&mut enabled, plugin.name()),
+                                    egui::Checkbox::new(&mut enabled, name),
                                 )
                                 .changed()
                             {
-                                plugin.set_enabled(enabled);
-                                analysis_toggle_changed = true;
+                                toggled_plugin = Some((index, enabled));
                             }
+                        }
+                        if let Some((index, enabled)) = toggled_plugin {
+                            self.set_plugin_enabled(index, enabled);
+                            analysis_toggle_changed = true;
                         }
                     }
                 });
@@ -10062,7 +9361,6 @@ impl eframe::App for CameraApp {
                     const LINE_PROFILE_TOOLTIP: &str = "Time spent recomputing the ON/OFF line profile for the active measurement line.";
                     const CPU_FALLBACK_RENDER_TOOLTIP: &str = "CPU time to convert prepared preview payloads into an egui ColorImage. This is specific to the glow path and CPU fallback path, so treat it as a supporting diagnostic rather than the cross-backend headline number.";
                     const UPLOAD_SUBMIT_TOOLTIP: &str = "CPU-side time to stage preview image or payload data and submit render work to the active backend. This does not wait for GPU completion, so it is useful for pipeline breakdowns but not as the main renderer A/B metric.";
-                    const EXTERNAL_BRIDGE_TOOLTIP: &str = "Time spent forwarding the current frame to an external bridge such as ImageJ.";
                     const RESET_PREVIEW_TIMINGS_TOOLTIP: &str = "Clear the rolling preview timing history so the next samples reflect the current replay, mode, zoom, and window size.";
                     let mut global_settings_changed = false;
 
@@ -10196,15 +9494,14 @@ impl eframe::App for CameraApp {
                             .on_hover_text(EVENT_HISTORY_TOOLTIP);
                         if event_store_response.changed() {
                             let budget_bytes = mib_to_bytes(event_store_budget_mb);
-                            self.event_store.set_memory_budget(budget_bytes);
+                            self.event_store_budget_bytes = budget_bytes;
                             self.live_analysis_worker.set_memory_budget(budget_bytes);
                             global_settings_changed = true;
                         }
                         ui.small(format!(
                             "Retained {:.1} MiB across {} frame(s).",
-                            self.event_store.memory_usage_bytes() as f32
-                                / EVENT_STORE_MEBIBYTE as f32,
-                            self.event_store.frame_count()
+                            self.event_store_usage_bytes as f32 / EVENT_STORE_MEBIBYTE as f32,
+                            self.event_store_frame_count
                         ));
                     });
 
@@ -10376,18 +9673,12 @@ impl eframe::App for CameraApp {
                                     UPLOAD_SUBMIT_TOOLTIP,
                                     perf.upload_submit,
                                 );
-                                draw_preview_perf_row(
-                                    ui,
-                                    "External bridge",
-                                    EXTERNAL_BRIDGE_TOOLTIP,
-                                    perf.external_bridge,
-                                );
                             });
                     });
 
                     if global_settings_changed {
                         self.sync_config_global_from_runtime();
-                        self.sync_live_plugin_configuration(PluginDiscontinuity::SettingsChanged);
+                        self.notify_live_discontinuity(PluginDiscontinuity::SettingsChanged);
                     }
                 });
 
@@ -10506,21 +9797,6 @@ impl eframe::App for CameraApp {
                             }
                         }
                     }
-                    ui.separator();
-                    match self.external_tool_status() {
-                        ExternalToolStatus::Streaming | ExternalToolStatus::Connecting => {
-                            if ui.button("Disconnect ImageJ bridge").clicked() {
-                                disconnect_external_tool_requested = true;
-                                ui.close();
-                            }
-                        }
-                        _ => {
-                            if ui.button("Connect to ImageJ / Fiji…").clicked() {
-                                self.imagej_dialog.open = true;
-                                ui.close();
-                            }
-                        }
-                    }
                 });
 
                 // ── Plugins ───────────────────────────────────────────────────
@@ -10612,31 +9888,6 @@ impl eframe::App for CameraApp {
                         chip_response.on_hover_text(tooltip);
                     }
                     ui.separator();
-                    let external_status = self.external_tool_status();
-                    if !matches!(external_status, ExternalToolStatus::Disconnected) {
-                        let throughput = self.external_tool_throughput();
-                        // A dropped frame downgrades the chip: "Streaming" on
-                        // its own would present an incomplete series as whole.
-                        let bridge_tone = match external_status {
-                            ExternalToolStatus::Streaming if throughput.has_gaps() => {
-                                crate::theme::Tone::Warn
-                            }
-                            ExternalToolStatus::Streaming => crate::theme::Tone::Success,
-                            _ => crate::theme::Tone::Info,
-                        };
-                        let bridge_label = if throughput.has_gaps() {
-                            format!(
-                                "ImageJ: {} \u{00B7} {} dropped",
-                                external_status.label(),
-                                throughput.frames_dropped
-                            )
-                        } else {
-                            format!("ImageJ: {}", external_status.label())
-                        };
-                        crate::theme::chip(ui, &bridge_label, bridge_tone)
-                            .on_hover_text(throughput.label());
-                        ui.separator();
-                    }
                     if let Some(status) = self.python_ingress_status() {
                         crate::theme::chip(
                             ui,
@@ -10680,34 +9931,19 @@ impl eframe::App for CameraApp {
         });
 
         if plugin_scan_requested && !self.block_plugin_lifecycle_change_if_needed() {
-            match self.plugin_manager.scan_and_load() {
-                Ok(()) => {
-                    self.last_error = None;
-                    self.reset_analysis();
-                    self.reload_live_plugin_configuration(PluginDiscontinuity::SettingsChanged);
-                    analysis_toggle_changed = true;
-                    let count = self.plugin_manager.records().len();
-                    self.toast_queue.push(
-                        format!("Scanned {count} plugin(s)"),
-                        crate::toast::ToastTone::Success,
-                    );
-                }
-                Err(err) => {
-                    self.last_error = Some(err.clone());
-                    self.toast_queue.push(err, crate::toast::ToastTone::Error);
-                }
-            }
+            self.last_error = None;
+            self.reset_analysis();
+            self.scan_plugins();
+            analysis_toggle_changed = true;
+            self.toast_queue
+                .push("Scanning plugins directory", crate::toast::ToastTone::Info);
         }
 
         if open_plugins_dir_requested {
-            if let Err(err) = self.plugin_manager.open_plugins_dir() {
+            if let Err(err) = self.open_plugins_dir() {
                 self.last_error = Some(err.clone());
                 self.toast_queue.push(err, crate::toast::ToastTone::Error);
             }
-        }
-
-        if disconnect_external_tool_requested {
-            self.disconnect_external_tool();
         }
 
         if analysis_toggle_changed {
@@ -11028,8 +10264,23 @@ impl eframe::App for CameraApp {
                                         }
                                     }
 
-                                    let runtime_count = self.plugin_manager.records().len();
-                                    for index in 0..runtime_count {
+                                    let descriptors = self.plugin_ui_descriptors.clone();
+                                    let enabled_ids: Vec<String> = descriptors
+                                        .iter()
+                                        .filter(|d| d.enabled)
+                                        .flat_map(|d| {
+                                            d.id.iter().cloned().chain(std::iter::once(d.name.clone()))
+                                        })
+                                        .collect();
+                                    let mut pending_toggle: Option<(usize, bool)> = None;
+                                    let mut pending_actions: Vec<(usize, PluginSettingAction)> =
+                                        Vec::new();
+
+                                    for descriptor in &descriptors {
+                                        if descriptor.load_error.is_some() {
+                                            continue;
+                                        }
+                                        let index = descriptor.index;
                                         let provider = HostViewProviderKey::Runtime(index);
                                         let dataset_count = self
                                             .host_view_registry
@@ -11040,45 +10291,23 @@ impl eframe::App for CameraApp {
                                             .host_view_registry
                                             .panel_views_for_provider(provider)
                                             .count();
-                                        let phase_label =
-                                            self.plugin_manager.records()[index].phase_label();
-                                        let Some(plugin_name) = self.plugin_manager.records()[index]
-                                            .plugin()
-                                            .map(|plugin| plugin.name().to_owned())
-                                        else {
-                                            continue;
-                                        };
-                                        let authoritative_status = self.plugin_manager.records()
-                                            [index]
-                                            .plugin()
-                                            .and_then(|plugin| plugin.id())
+                                        let phase_label = descriptor.phase_label;
+                                        let plugin_name = descriptor.name.as_str();
+                                        let authoritative_status = descriptor
+                                            .id
+                                            .as_deref()
                                             .and_then(|id| self.live_control_status.get(id))
                                             .map(|status| status.status_entries.clone());
-                                        let plugin_enabled = self.plugin_manager.records()[index]
-                                            .plugin()
-                                            .map(|plugin| plugin.enabled())
-                                            .unwrap_or(false);
 
-                                        if !plugin_enabled {
-                                            // Render a dimmed compact card so users can see
-                                            // disabled plugins exist (and toggle them from
-                                            // the Analysis menu). Opacity ~0.72 mirrors the
-                                            // design's `.is-off` card style.
+                                        if !descriptor.enabled {
                                             ui.push_id(
-                                                ("plugin_card_off", index, &plugin_name),
+                                                ("plugin_card_off", index, plugin_name),
                                                 |ui| {
                                                     ui.scope(|ui| {
                                                         ui.set_opacity(0.72);
                                                         crate::theme::card_frame(ui).show(
                                                             ui,
                                                             |ui| {
-                                                                let Some(plugin) = self
-                                                                    .plugin_manager
-                                                                    .records_mut()[index]
-                                                                    .plugin_mut()
-                                                                else {
-                                                                    return;
-                                                                };
                                                                 let row_w = ui.available_width();
                                                                 ui.allocate_ui_with_layout(
                                                                     egui::vec2(row_w, 22.0),
@@ -11102,7 +10331,7 @@ impl eframe::App for CameraApp {
                                                                             .inner
                                                                             .clicked()
                                                                         {
-                                                                            plugin.set_enabled(true);
+                                                                            pending_toggle = Some((index, true));
                                                                             analysis_toggle_changed = true;
                                                                         }
                                                                         ui.add_space(crate::theme::sp::SP_1);
@@ -11119,7 +10348,7 @@ impl eframe::App for CameraApp {
                                                                                 ui.add(
                                                                                     egui::Label::new(
                                                                                         egui::RichText::new(
-                                                                                            &plugin_name,
+                                                                                            plugin_name,
                                                                                         )
                                                                                         .strong()
                                                                                         .size(13.0)
@@ -11142,167 +10371,152 @@ impl eframe::App for CameraApp {
                                             continue;
                                         }
 
-                                        let mut stage_changed = false;
-                                        ui.push_id(("plugin_card", index, &plugin_name), |ui| {
+                                        let missing_dependencies: Vec<&str> = descriptor
+                                            .dependencies
+                                            .iter()
+                                            .filter(|dependency| {
+                                                !enabled_ids
+                                                    .iter()
+                                                    .any(|id| id == *dependency)
+                                            })
+                                            .map(String::as_str)
+                                            .collect();
+
+                                        ui.push_id(("plugin_card", index, plugin_name), |ui| {
                                             crate::theme::card_frame(ui).show(ui, |ui| {
-                                                {
-                                                    let Some(plugin) = self
-                                                        .plugin_manager
-                                                        .records_mut()[index]
-                                                        .plugin_mut()
-                                                    else {
-                                                        return;
-                                                    };
-                                                    let missing_dependencies: Vec<String> = plugin
-                                                        .dependencies()
-                                                        .iter()
-                                                        .filter(|dependency| {
-                                                            !enabled_plugin_names
-                                                                .iter()
-                                                                .any(|name| name == *dependency)
-                                                        })
-                                                        .cloned()
-                                                        .collect();
-                                                    let row_w = ui.available_width();
-                                                    let plugin_dirty = plugin.is_dirty();
-                                                    ui.allocate_ui_with_layout(
-                                                        egui::vec2(row_w, 22.0),
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let p = crate::theme::palette_for_visuals(
-                                                                ui.visuals(),
-                                                            );
-                                                            // A fixed-height row must not wrap. With
-                                                            // wrapping inherited from the panel, the
-                                                            // nested right-aligned chip block measures
-                                                            // its width from content and overflows the
-                                                            // allocated row, which grows the stored
-                                                            // SidePanel width (see `layer_row`).
-                                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                                                            if ui
-                                                                .add_enabled_ui(
-                                                                    !camera_configuration_workflow_active,
-                                                                    |ui| crate::theme::icon_button(
+                                                let row_w = ui.available_width();
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(row_w, 22.0),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let p = crate::theme::palette_for_visuals(
+                                                            ui.visuals(),
+                                                        );
+                                                        ui.style_mut().wrap_mode =
+                                                            Some(egui::TextWrapMode::Extend);
+                                                        if ui
+                                                            .add_enabled_ui(
+                                                                !camera_configuration_workflow_active,
+                                                                |ui| {
+                                                                    crate::theme::icon_button(
                                                                         ui,
                                                                         egui_phosphor::regular::EYE,
                                                                         "Disable plugin",
-                                                                    ),
-                                                                )
-                                                                .inner
-                                                                .clicked()
-                                                            {
-                                                                plugin.set_enabled(false);
-                                                                analysis_toggle_changed = true;
-                                                            }
-                                                            ui.add_space(crate::theme::sp::SP_1);
-                                                            // Chips anchor right and keep their
-                                                            // natural width; the name is added last so
-                                                            // it takes only the width that is left and
-                                                            // is elided instead of widening the panel.
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    crate::theme::chip(
-                                                                        ui,
-                                                                        "\u{25CF} active",
-                                                                        crate::theme::Tone::Success,
-                                                                    );
-                                                                    if plugin_dirty {
-                                                                        stage_dirty_badge(ui, true);
-                                                                    }
-                                                                    crate::theme::chip(
-                                                                        ui,
-                                                                        phase_label,
-                                                                        crate::theme::Tone::Info,
-                                                                    );
-                                                                    // `truncate` already reveals the
-                                                                    // full name on hover when it is
-                                                                    // elided.
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(
-                                                                                &plugin_name,
-                                                                            )
-                                                                            .strong()
-                                                                            .size(13.0)
-                                                                            .color(p.ink),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
+                                                                    )
                                                                 },
-                                                            );
-                                                        },
-                                                    );
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        crate::theme::chip(
-                                                            ui,
-                                                            &format!("{dataset_count} datasets"),
-                                                            crate::theme::Tone::Neutral,
-                                                        );
-                                                        crate::theme::chip(
-                                                            ui,
-                                                            &format!("{panel_view_count} views"),
-                                                            crate::theme::Tone::Neutral,
-                                                        );
-                                                        crate::theme::chip(
-                                                            ui,
-                                                            &format!(
-                                                                "{} deps",
-                                                                plugin.dependencies().len()
+                                                            )
+                                                            .inner
+                                                            .clicked()
+                                                        {
+                                                            pending_toggle = Some((index, false));
+                                                            analysis_toggle_changed = true;
+                                                        }
+                                                        ui.add_space(crate::theme::sp::SP_1);
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
                                                             ),
-                                                            crate::theme::Tone::Neutral,
+                                                            |ui| {
+                                                                crate::theme::chip(
+                                                                    ui,
+                                                                    "\u{25CF} active",
+                                                                    crate::theme::Tone::Success,
+                                                                );
+                                                                crate::theme::chip(
+                                                                    ui,
+                                                                    phase_label,
+                                                                    crate::theme::Tone::Info,
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            plugin_name,
+                                                                        )
+                                                                        .strong()
+                                                                        .size(13.0)
+                                                                        .color(p.ink),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            },
                                                         );
-                                                    });
-                                                    if !plugin.description().is_empty() {
-                                                        ui.weak(plugin.description());
-                                                    }
-                                                    if !plugin.dependencies().is_empty() {
-                                                        ui.small(format!(
-                                                            "Dependencies: {}",
-                                                            plugin.dependencies().join(", ")
-                                                        ));
-                                                    }
-                                                    if !missing_dependencies.is_empty() {
-                                                        ui.colored_label(
-                                                            ui.visuals().warn_fg_color,
-                                                            format!(
-                                                                "Missing dependency: {}",
-                                                                missing_dependencies.join(", ")
-                                                            ),
-                                                        );
-                                                    }
-                                                    ui.separator();
-                                                    match render_plugin_settings(
+                                                    },
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    crate::theme::chip(
                                                         ui,
-                                                        plugin,
-                                                        authoritative_status.as_deref(),
-                                                        false,
-                                                        plugin_name.clone(),
-                                                    ) {
-                                                        Ok(changed) => {
-                                                            stage_changed = changed;
-                                                        }
-                                                        Err(err) => {
-                                                            ui.colored_label(
-                                                                ui.visuals().error_fg_color,
-                                                                format!(
-                                                                    "Dynamic plugin UI failed: {err}"
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
+                                                        &format!("{dataset_count} datasets"),
+                                                        crate::theme::Tone::Neutral,
+                                                    );
+                                                    crate::theme::chip(
+                                                        ui,
+                                                        &format!("{panel_view_count} views"),
+                                                        crate::theme::Tone::Neutral,
+                                                    );
+                                                    crate::theme::chip(
+                                                        ui,
+                                                        &format!(
+                                                            "{} deps",
+                                                            descriptor.dependencies.len()
+                                                        ),
+                                                        crate::theme::Tone::Neutral,
+                                                    );
+                                                });
+                                                if !descriptor.description.is_empty() {
+                                                    ui.weak(&descriptor.description);
+                                                }
+                                                if !descriptor.dependencies.is_empty() {
+                                                    ui.small(format!(
+                                                        "Dependencies: {}",
+                                                        descriptor.dependencies.join(", ")
+                                                    ));
+                                                }
+                                                if !missing_dependencies.is_empty() {
+                                                    ui.colored_label(
+                                                        ui.visuals().warn_fg_color,
+                                                        format!(
+                                                            "Missing dependency: {}",
+                                                            missing_dependencies.join(", ")
+                                                        ),
+                                                    );
+                                                }
+                                                ui.separator();
+                                                for action in render_plugin_settings(
+                                                    ui,
+                                                    descriptor,
+                                                    authoritative_status.as_deref(),
+                                                    false,
+                                                    plugin_name,
+                                                ) {
+                                                    pending_actions.push((index, action));
                                                 }
 
                                                 self.render_provider_view_chips(ui, provider);
                                                 self.render_provider_host_views(ctx, ui, provider);
                                             });
                                         });
-                                        analysis_parameter_changed |= stage_changed;
                                         ui.separator();
+                                    }
+                                    if let Some((index, enabled)) = pending_toggle {
+                                        self.set_plugin_enabled(index, enabled);
+                                    }
+                                    for (index, action) in pending_actions {
+                                        match action {
+                                            PluginSettingAction::SetValue { key, value } => {
+                                                self.set_plugin_setting(index, key, value);
+                                                analysis_parameter_changed = true;
+                                            }
+                                            PluginSettingAction::TriggerButton { key } => {
+                                                self.invoke_plugin_action(
+                                                    index,
+                                                    key,
+                                                    ActionScopePayload::Plugin,
+                                                    serde_json::Value::Null,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -11342,16 +10556,16 @@ impl eframe::App for CameraApp {
         let mut reload_requested = None;
         let mut rescan_requested = false;
         let mut open_dir_requested = false;
+        let mut manager_toggle: Option<(usize, bool)> = None;
+        let manager_descriptors = self.plugin_ui_descriptors.clone();
+        let plugins_dir_display = self.plugins_dir.display().to_string();
         egui::Window::new("Plugin Manager")
             .open(&mut self.plugins_window_open)
             .resizable(true)
             .default_width(760.0)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "Directory: {}",
-                        self.plugin_manager.plugins_dir().display()
-                    ));
+                    ui.label(format!("Directory: {plugins_dir_display}"));
                     if ui
                         .add_enabled(
                             !camera_configuration_workflow_active,
@@ -11367,7 +10581,7 @@ impl eframe::App for CameraApp {
                 });
                 ui.separator();
 
-                if self.plugin_manager.records().is_empty() {
+                if manager_descriptors.is_empty() {
                     ui.label("No plugins found. Build a plugin cdylib and copy it together with plugin.toml into the plugins directory.");
                     return;
                 }
@@ -11385,24 +10599,24 @@ impl eframe::App for CameraApp {
                         ui.strong("Action");
                         ui.end_row();
 
-                        for (index, record) in self.plugin_manager.records_mut().iter_mut().enumerate()
-                        {
-                            let response = ui.label(record.name());
-                            if !record.description().is_empty() {
-                                response.on_hover_text(record.description());
+                        for descriptor in &manager_descriptors {
+                            let index = descriptor.index;
+                            let response = ui.label(&descriptor.name);
+                            if !descriptor.description.is_empty() {
+                                response.on_hover_text(&descriptor.description);
                             }
-                            ui.label(record.version());
-                            ui.label(record.domain());
-                            ui.label(record.phase_label());
-                            let status_color = if record.load_error().is_some() {
+                            ui.label(&descriptor.version);
+                            ui.label(&descriptor.domain);
+                            ui.label(descriptor.phase_label);
+                            let status_color = if descriptor.load_error.is_some() {
                                 ui.visuals().warn_fg_color
                             } else {
                                 status_success_color()
                             };
-                            ui.colored_label(status_color, record.status_label());
+                            ui.colored_label(status_color, descriptor.status_label);
 
-                            if let Some(plugin) = record.plugin_mut() {
-                                let mut enabled = plugin.enabled();
+                            if descriptor.load_error.is_none() {
+                                let mut enabled = descriptor.enabled;
                                 if ui
                                     .add_enabled(
                                         !camera_configuration_workflow_active,
@@ -11410,8 +10624,7 @@ impl eframe::App for CameraApp {
                                     )
                                     .changed()
                                 {
-                                    plugin.set_enabled(enabled);
-                                    analysis_toggle_changed = true;
+                                    manager_toggle = Some((index, enabled));
                                 }
                             } else {
                                 ui.label("-");
@@ -11428,7 +10641,7 @@ impl eframe::App for CameraApp {
                             }
                             ui.end_row();
 
-                            if let Some(error) = record.load_error() {
+                            if let Some(error) = descriptor.load_error.as_deref() {
                                 ui.colored_label(ui.visuals().warn_fg_color, error);
                                 ui.label("");
                                 ui.label("");
@@ -11442,51 +10655,43 @@ impl eframe::App for CameraApp {
                     });
             });
 
+        if let Some((index, enabled)) = manager_toggle {
+            self.set_plugin_enabled(index, enabled);
+            analysis_toggle_changed = true;
+        }
+
         if let Some(index) = reload_requested {
             if !self.block_plugin_lifecycle_change_if_needed() {
-                match self.plugin_manager.reload_plugin(index) {
-                    Ok(()) => {
-                        self.last_error = None;
-                        self.reset_analysis();
-                        self.reload_live_plugin_configuration(PluginDiscontinuity::SettingsChanged);
-                        analysis_toggle_changed = true;
-                    }
-                    Err(err) => self.last_error = Some(err),
-                }
+                self.last_error = None;
+                self.reset_analysis();
+                self.reload_plugin(index);
+                analysis_toggle_changed = true;
             }
         }
 
         if rescan_requested && !self.block_plugin_lifecycle_change_if_needed() {
-            match self.plugin_manager.scan_and_load() {
-                Ok(()) => {
-                    self.last_error = None;
-                    self.reset_analysis();
-                    self.reload_live_plugin_configuration(PluginDiscontinuity::SettingsChanged);
-                    analysis_toggle_changed = true;
-                }
-                Err(err) => self.last_error = Some(err),
-            }
+            self.last_error = None;
+            self.reset_analysis();
+            self.scan_plugins();
+            analysis_toggle_changed = true;
         }
 
         if open_dir_requested {
-            if let Err(err) = self.plugin_manager.open_plugins_dir() {
+            if let Err(err) = self.open_plugins_dir() {
                 self.last_error = Some(err);
             }
         }
 
         if analysis_toggle_changed {
-            self.sync_live_plugin_configuration(PluginDiscontinuity::SettingsChanged);
             self.analysis_output = AnalysisOutput::default();
             self.note_analysis_change(ctx, "analysis stage enablement");
         }
         if analysis_parameter_changed {
-            self.sync_live_plugin_configuration(PluginDiscontinuity::SettingsChanged);
             self.note_analysis_change(ctx, "analysis parameters");
         }
 
-        let external_status = self.external_tool_status();
-        let external_streaming = external_status.is_streaming();
-        let external_streaming_label = self.current_external_streaming_label();
+        let external_streaming = false;
+        let external_streaming_label = "";
         let pipeline_stats = self
             .controller
             .as_ref()
@@ -11555,7 +10760,7 @@ impl eframe::App for CameraApp {
             self.sync_popup_shared(
                 settings_locked,
                 external_streaming,
-                &external_streaming_label,
+                external_streaming_label,
                 &investigation_points_2d,
                 &investigation_scene_3d,
             );
@@ -11616,7 +10821,7 @@ impl eframe::App for CameraApp {
                     replay_notice: self.replay_notice.as_deref(),
                     last_error: self.last_error.as_deref(),
                     external_streaming,
-                    external_streaming_label: &external_streaming_label,
+                    external_streaming_label,
                     popup_active: false,
                     popup_button_tooltip: "Open in separate window",
                     viewer_id,
@@ -11777,7 +10982,6 @@ impl eframe::App for CameraApp {
             let aux = self.viewer.show_aux_windows(ctx, pixel_scale);
             self.apply_aux_window_changes(ctx, aux);
         }
-        self.show_imagej_dialog(ctx);
         self.handle_analysis_ui(ctx);
         if let Some(action) = self.export_dialog.show(ctx) {
             match action {
@@ -12284,15 +11488,16 @@ impl eframe::App for CameraApp {
     }
 }
 
-fn host_marker_shape_label(shape: augur_plugin_api::HostMarkerShape) -> &'static str {
+fn host_marker_shape_label(shape: HostMarkerShape) -> &'static str {
     match shape {
-        augur_plugin_api::HostMarkerShape::Circle
-        | augur_plugin_api::HostMarkerShape::FilledCircle => "Filled circle",
-        augur_plugin_api::HostMarkerShape::Square | augur_plugin_api::HostMarkerShape::Box => "Box",
-        augur_plugin_api::HostMarkerShape::Diamond => "Diamond",
-        augur_plugin_api::HostMarkerShape::Cross => "Cross",
-        augur_plugin_api::HostMarkerShape::Point => "Point",
-        augur_plugin_api::HostMarkerShape::Ellipse => "Ellipse",
+        HostMarkerShape::Circle => "Circle",
+        HostMarkerShape::FilledCircle => "Filled circle",
+        HostMarkerShape::Square => "Square",
+        HostMarkerShape::Box => "Box",
+        HostMarkerShape::Diamond => "Diamond",
+        HostMarkerShape::Cross => "Cross",
+        HostMarkerShape::Point => "Point",
+        HostMarkerShape::Ellipse => "Ellipse",
     }
 }
 
@@ -12618,10 +11823,6 @@ fn status_success_color() -> egui::Color32 {
     crate::theme::Palette::light().status_success
 }
 
-fn analysis_info_color() -> egui::Color32 {
-    crate::theme::Palette::light().status_info
-}
-
 fn python_ingress_pipeline_config(
     info: &PythonIngressDatasetInfo,
     acq_time_ms: u64,
@@ -12680,26 +11881,6 @@ fn live_snapshot_generations_equal(
 
 fn is_newer_host_snapshot_sequence(current: u64, incoming: u64) -> bool {
     incoming > current
-}
-
-fn sync_retained_event_history_from_upstream(
-    event_store: &mut PluginEventHistory,
-    source: LiveEventSource,
-    cursor: Option<CursorId>,
-    warnings: &mut Vec<AnalysisWarning>,
-) -> bool {
-    event_store.attach_upstream(source, cursor);
-    match event_store.sync_from_upstream() {
-        Ok(()) => cursor.is_some(),
-        Err(err) => {
-            warnings.push(AnalysisWarning {
-                source: "Plugin history".into(),
-                severity: AnalysisSeverity::Error,
-                message: err,
-            });
-            false
-        }
-    }
 }
 
 fn python_ingress_replay_info(
@@ -13025,17 +12206,15 @@ mod tests {
         roi_is_effectively_full_frame, sha256_file, short_host_view_chip_title,
         should_dispatch_live_analysis_for_state, should_resume_plugin_preview, store_hover_state,
         sync_acq_time_atomic, sync_popup_investigation_payload,
-        sync_retained_event_history_from_upstream, validate_camera_configuration_recording_start,
-        viewport_stream_active, CameraApp, CameraConfigurationSession,
-        ConfigurationReadbackVerdict, InvestigationSplitBounds, PluginRecordingSession,
-        PopupSharedData, RawEventSceneInput, DOCK_CONTROLS_WIDTH, DOCK_MIN_TAB_STRIP_WIDTH,
-        RAW_EVENTS_ON_LAYER_ID,
+        validate_camera_configuration_recording_start, viewport_stream_active, CameraApp,
+        CameraConfigurationSession, ConfigurationReadbackVerdict, InvestigationSplitBounds,
+        PluginRecordingSession, PopupSharedData, RawEventSceneInput, DOCK_CONTROLS_WIDTH,
+        DOCK_MIN_TAB_STRIP_WIDTH, RAW_EVENTS_ON_LAYER_ID,
     };
     use super::{
         clip_to_panel, dock_tab_strip_width, publish_window_frame, should_seed_default_dock_tabs,
     };
     use crate::host_views::{HostWindowFrameData, SeriesWindowViewportData};
-    use augur_event_types::{BackpressureBehavior, CursorPolicy};
     use augur_runtime::{LiveHostDatasetSnapshot, LivePluginHostSnapshot};
     use std::{
         collections::HashMap,
@@ -13050,11 +12229,14 @@ mod tests {
     };
 
     fn unique_recording_test_dir() -> PathBuf {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .expect("system clock is valid")
             .as_nanos();
-        std::env::temp_dir().join(format!("augur-recording-contract-{nanos}"))
+        let pid = std::process::id();
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("augur-recording-contract-{pid}-{nanos}-{seq}"))
     }
 
     #[test]
@@ -13262,17 +12444,20 @@ mod tests {
     fn a_camera_snapshot_roundtrip_includes_the_sensor_recording_switch() {
         let mut config = augur_core::config::CameraConfig::default();
         config.global.record_sensor_telemetry = true;
-        let snapshot = camera_configuration_snapshot(&config);
+        let snapshot = camera_configuration_snapshot(&config, Some("prophesee"));
         assert!(snapshot.global.record_sensor_telemetry);
         assert_eq!(snapshot.digital_filter.erc_enabled, Some(false));
         let decoded = camera_config_from_snapshot(&snapshot).expect("valid snapshot");
-        assert_eq!(camera_configuration_snapshot(&decoded), snapshot);
+        assert_eq!(
+            camera_configuration_snapshot(&decoded, Some("prophesee")),
+            snapshot
+        );
     }
 
     #[test]
     fn camera_snapshot_refuses_missing_or_enabled_erc_state() {
         let config = augur_core::config::CameraConfig::default();
-        let mut snapshot = camera_configuration_snapshot(&config);
+        let mut snapshot = camera_configuration_snapshot(&config, None);
         snapshot.digital_filter.erc_enabled = None;
         assert!(camera_config_from_snapshot(&snapshot)
             .expect_err("missing ERC state must fail closed")
@@ -13317,7 +12502,7 @@ mod tests {
         assert_eq!(resolved.global.point_cloud_interval_ms, 20);
         assert_eq!(resolved.global.disk_writer_buffer_mib, 1);
 
-        let snapshot = camera_configuration_snapshot(&resolved);
+        let snapshot = camera_configuration_snapshot(&resolved, None);
         assert_eq!(snapshot.masked_pixels, resolved.pixel_mask.masked_pixels);
         assert_eq!(snapshot.global.preview_interval_ms, 10);
         let _ = fs::remove_dir_all(root);
@@ -13326,7 +12511,7 @@ mod tests {
     #[test]
     fn recording_guard_enforces_pending_state_owner_and_confirmed_snapshot() {
         let config = augur_core::config::CameraConfig::default();
-        let snapshot = camera_configuration_snapshot(&config);
+        let snapshot = camera_configuration_snapshot(&config, None);
         let session = CameraConfigurationSession {
             owner_plugin_id: "workflow.plugin".into(),
             original: config.clone(),
@@ -13423,7 +12608,7 @@ mod tests {
         else {
             panic!("all five matching codes must confirm the configuration");
         };
-        assert_eq!(confirmed_readback.current.diff_on, 114);
+        assert_eq!(confirmed_readback.biases["diff_on"].current, 114);
 
         let mut wrong = readback(114, 32);
         wrong.current.fo = 54;
@@ -13500,8 +12685,7 @@ mod tests {
         replay::ReplayFileInfo,
         PACKED_EVENT_RECORD_BYTES,
     };
-    use augur_plugin_api::{FfiCdEvent, HostCommandOutcome, HostMarkerShape, HostViewKind};
-    use augur_runtime::PluginEventHistory;
+    use augur_plugin_api::{HostCommandOutcome, HostViewKind, MarkerShape as HostMarkerShape};
 
     fn raw_layer_style(title: &str, color: [u8; 4], size: f32) -> InvestigationLayerStyle {
         InvestigationLayerStyle {
@@ -14037,77 +13221,6 @@ mod tests {
     }
 
     #[test]
-    fn retained_history_sync_advances_plugin_cursor_before_preview_processing() {
-        let source = LiveEventSource::with_capacity(3);
-        let cursor = source.register_cursor(
-            "plugin-runtime",
-            CursorPolicy::Lossless {
-                backpressure: BackpressureBehavior::FailLoud,
-            },
-        );
-        source
-            .append_cd_frame(
-                &[
-                    CdEvent {
-                        x: 1,
-                        y: 0,
-                        timestamp: 10,
-                        polarity: true,
-                    },
-                    CdEvent {
-                        x: 2,
-                        y: 0,
-                        timestamp: 20,
-                        polarity: false,
-                    },
-                ],
-                10,
-                20,
-            )
-            .expect("first frame fits");
-
-        let mut store = PluginEventHistory::default();
-        let mut warnings = Vec::new();
-        assert!(sync_retained_event_history_from_upstream(
-            &mut store,
-            source.clone(),
-            Some(cursor),
-            &mut warnings,
-        ));
-
-        assert!(warnings.is_empty());
-        assert_eq!(
-            source.cursor_next_event_idx(cursor),
-            Some(2),
-            "dequeued-but-throttled frames must still advance the plugin cursor"
-        );
-        assert_eq!(
-            store.materialize_frame(0).as_deref(),
-            Some(&[FfiCdEvent::new(1, 0, 10, 1), FfiCdEvent::new(2, 0, 20, 0),][..])
-        );
-        source
-            .append_cd_frame(
-                &[
-                    CdEvent {
-                        x: 3,
-                        y: 0,
-                        timestamp: 30,
-                        polarity: true,
-                    },
-                    CdEvent {
-                        x: 4,
-                        y: 0,
-                        timestamp: 40,
-                        polarity: true,
-                    },
-                ],
-                30,
-                40,
-            )
-            .expect("advanced plugin cursor permits eviction");
-    }
-
-    #[test]
     fn raw_event_point_position_flips_sensor_y_and_scales_depth_to_history_window() {
         let point = raw_event_point_position(
             CdEvent {
@@ -14544,13 +13657,12 @@ mod tests {
         let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
         cc.wgpu_render_state = Some(state.clone());
         let directory = unique_recording_test_dir();
-        let mut app =
-            CameraApp::new_with_plugins(&cc, super::PluginManager::new(directory.clone()), false);
+        let mut app = CameraApp::new_with_plugins_dir(&cc, directory.clone(), false);
         app.settings_panel_open = false;
         app.analysis_panel_open = false;
         app.mode = AppMode::Replaying;
         app.replay_paused = true;
-        app.runtime_snapshot_source = Some(RuntimeSnapshotSource::Mirror);
+        app.runtime_snapshot_source = Some(RuntimeSnapshotSource::Worker);
         let mut native_frame = eframe::Frame::_new_kittest();
         let mut clock = 0.0;
         for count in [12_000, 100_000] {
@@ -14694,12 +13806,11 @@ mod tests {
         let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
         cc.wgpu_render_state = Some(state.clone());
         let directory = unique_recording_test_dir();
-        let mut app =
-            CameraApp::new_with_plugins(&cc, super::PluginManager::new(directory.clone()), false);
+        let mut app = CameraApp::new_with_plugins_dir(&cc, directory.clone(), false);
         app.settings_panel_open = false;
         app.analysis_panel_open = false;
         app.viewer.investigation.layout = super::InvestigationLayout::Preview2dOnly;
-        app.runtime_snapshot_source = Some(super::RuntimeSnapshotSource::Mirror);
+        app.runtime_snapshot_source = Some(super::RuntimeSnapshotSource::Worker);
         if paused {
             app.mode = AppMode::Replaying;
             app.replay_paused = true;
@@ -14820,11 +13931,10 @@ mod tests {
             epoch: app.current_analysis_epoch(),
             frame: accumulate_compact_frame(&[], &[], 1, 1, 0, 1, false),
             execution: super::ExecutionContext::fail_closed(),
-            global_settings_json: None,
+            stream_metadata_json: None,
             sensor_monitoring_json: None,
             persistent_seed: None,
             persistent_updates: HashMap::from([("idle.probe".into(), Some(vec![1]))]),
-            action_request_watermark: 0,
         });
         let update_deadline = Instant::now() + Duration::from_secs(2);
         while !app.persistent_context_data.contains_key("idle.probe") {

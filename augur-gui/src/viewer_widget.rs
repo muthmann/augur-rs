@@ -2029,17 +2029,16 @@ fn paint_investigation_points(
     }
 }
 
-fn marker_shape_from_host(shape: augur_plugin_api::HostMarkerShape) -> MarkerShape {
+fn marker_shape_from_host(shape: augur_plugin_api::MarkerShape) -> MarkerShape {
     match shape {
-        augur_plugin_api::HostMarkerShape::Circle
-        | augur_plugin_api::HostMarkerShape::FilledCircle => MarkerShape::FilledCircle,
-        augur_plugin_api::HostMarkerShape::Square | augur_plugin_api::HostMarkerShape::Box => {
-            MarkerShape::Box
-        }
-        augur_plugin_api::HostMarkerShape::Diamond => MarkerShape::Diamond,
-        augur_plugin_api::HostMarkerShape::Cross => MarkerShape::Cross,
-        augur_plugin_api::HostMarkerShape::Point => MarkerShape::Point,
-        augur_plugin_api::HostMarkerShape::Ellipse => MarkerShape::Ellipse,
+        augur_plugin_api::MarkerShape::Circle => MarkerShape::Circle,
+        augur_plugin_api::MarkerShape::FilledCircle => MarkerShape::FilledCircle,
+        augur_plugin_api::MarkerShape::Square => MarkerShape::Square,
+        augur_plugin_api::MarkerShape::Box => MarkerShape::Box,
+        augur_plugin_api::MarkerShape::Diamond => MarkerShape::Diamond,
+        augur_plugin_api::MarkerShape::Cross => MarkerShape::Cross,
+        augur_plugin_api::MarkerShape::Point => MarkerShape::Point,
+        augur_plugin_api::MarkerShape::Ellipse => MarkerShape::Ellipse,
     }
 }
 
@@ -2113,9 +2112,25 @@ fn paint_marker_shape(
             ];
             painter.add(egui::Shape::convex_polygon(points, fill, stroke));
         }
+        MarkerShape::Circle => {
+            painter.circle_stroke(
+                center,
+                size.max(2.0),
+                egui::Stroke::new(stroke.width.max(1.5), fill),
+            );
+        }
         MarkerShape::FilledCircle => {
             painter.circle_filled(center, size.max(2.0), fill);
             painter.circle_stroke(center, size.max(2.0), stroke);
+        }
+        MarkerShape::Square => {
+            let rect = egui::Rect::from_center_size(center, egui::vec2(size * 2.0, size * 2.0));
+            painter.rect_stroke(
+                rect,
+                1.0,
+                egui::Stroke::new(stroke.width.max(1.5), fill),
+                egui::StrokeKind::Middle,
+            );
         }
     }
 }

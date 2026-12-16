@@ -75,11 +75,12 @@ pub struct ResolvedHostAction {
 }
 
 impl ResolvedHostAction {
-    pub fn dataset_id(&self) -> &str {
+    pub fn dataset_id(&self) -> Option<&str> {
         match &self.descriptor.scope {
+            HostActionScope::Plugin => None,
             HostActionScope::Dataset { dataset_id }
             | HostActionScope::Row { dataset_id }
-            | HostActionScope::Cluster { dataset_id, .. } => dataset_id.as_str(),
+            | HostActionScope::Group { dataset_id, .. } => Some(dataset_id.as_str()),
         }
     }
 }
@@ -331,13 +332,14 @@ pub fn resolve_host_view_registry(
     let mut filtered_actions = Vec::with_capacity(resolved.actions.len());
     let mut filtered_action_indices = HashMap::new();
     for action in resolved.actions.drain(..) {
-        let dataset_id = action.dataset_id().to_string();
-        if !resolved.dataset_indices.contains_key(&dataset_id) {
-            resolved.warnings.push(format!(
-                "Ignoring action id {} from {} because dataset {} is not resolved.",
-                action.descriptor.id, action.provider_name, dataset_id
-            ));
-            continue;
+        if let Some(dataset_id) = action.dataset_id().map(str::to_owned) {
+            if !resolved.dataset_indices.contains_key(&dataset_id) {
+                resolved.warnings.push(format!(
+                    "Ignoring action id {} from {} because dataset {} is not resolved.",
+                    action.descriptor.id, action.provider_name, dataset_id
+                ));
+                continue;
+            }
         }
         filtered_action_indices.insert(action.descriptor.id.clone(), filtered_actions.len());
         filtered_actions.push(action);
@@ -348,7 +350,7 @@ pub fn resolve_host_view_registry(
     resolved
 }
 
-pub use augur_runtime::{decode_dataset_snapshot, HostDatasetSnapshot};
+pub use augur_runtime::HostDatasetSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostViewImageFormat {
@@ -2368,6 +2370,7 @@ mod tests {
         Series1dPoint, Series1dV1, TableColumn, TableColumnData, TableColumnValues, TableDatasetV1,
         TableSchema, TableValueType,
     };
+    use augur_runtime::decode_dataset_snapshot;
 
     fn table_schema() -> TableSchema {
         TableSchema {
@@ -2703,7 +2706,7 @@ mod tests {
                     HostActionDescriptor {
                         id: "refit_cluster".into(),
                         title: "Tune fit".into(),
-                        scope: HostActionScope::Cluster {
+                        scope: HostActionScope::Group {
                             dataset_id: "dataset.candidates".into(),
                             group_column: "cluster_id".into(),
                         },

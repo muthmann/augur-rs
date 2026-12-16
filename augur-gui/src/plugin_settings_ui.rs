@@ -1,32 +1,32 @@
 use augur_plugin_api::{SettingItem, SettingKind, StatusEntry};
+use augur_runtime::PluginUiDescriptor;
 use egui::Color32;
-use serde_json::json;
+use serde_json::{json, Value};
 
-use augur_runtime::DynPlugin;
+#[derive(Debug, Clone, PartialEq)]
+pub enum PluginSettingAction {
+    SetValue { key: String, value: Value },
+    TriggerButton { key: String },
+}
 
 pub fn render_plugin_settings(
     ui: &mut egui::Ui,
-    plugin: &mut DynPlugin,
+    descriptor: &PluginUiDescriptor,
     authoritative_status: Option<&[StatusEntry]>,
     show_header: bool,
     id_source: impl std::hash::Hash + std::fmt::Debug,
-) -> Result<bool, String> {
-    let mut changed = false;
-
-    // Schemas can depend on live plugin state (serial port lists, dynamic
-    // slider bounds); refresh at the UI cache cadence instead of trusting
-    // the load-time snapshot.
-    plugin.refresh_settings_schema_if_stale()?;
+) -> Vec<PluginSettingAction> {
+    let mut actions = Vec::new();
 
     if show_header {
-        crate::theme::section_subhead(ui, plugin.name());
-        if !plugin.description().is_empty() {
-            ui.weak(plugin.description());
+        crate::theme::section_subhead(ui, &descriptor.name);
+        if !descriptor.description.is_empty() {
+            ui.weak(&descriptor.description);
         }
     }
 
-    for section in plugin.settings_schema().sections.clone() {
-        let result = crate::theme::collapse(
+    for section in &descriptor.settings_schema.sections {
+        crate::theme::collapse(
             ui,
             (&id_source, &section.label),
             &section.label,
@@ -36,60 +36,46 @@ pub fn render_plugin_settings(
                 if let Some(description) = &section.description {
                     ui.weak(description);
                 }
-                let mut section_changed = false;
                 for item in &section.items {
-                    match render_setting_item(ui, plugin, item, &id_source) {
-                        Ok(item_changed) => {
-                            if item_changed {
-                                section_changed = true;
-                            }
-                        }
-                        Err(err) => return Err(err),
+                    if let Some(action) = render_setting_item(ui, descriptor, item, &id_source) {
+                        actions.push(action);
                     }
                 }
-                Ok(section_changed)
             },
         );
-        match result {
-            Some(Err(err)) => return Err(err),
-            Some(Ok(true)) => changed = true,
-            _ => {}
-        }
     }
 
-    let status_entries = match authoritative_status {
-        Some(status) => status.to_vec(),
-        None => plugin.status_entries_cached()?,
-    };
+    let status_entries = authoritative_status.unwrap_or(&descriptor.status_entries);
     if !status_entries.is_empty() {
         ui.separator();
-        for entry in &status_entries {
+        for entry in status_entries {
             render_status_entry(ui, entry);
         }
     }
 
-    Ok(changed)
+    actions
 }
 
 fn render_setting_item(
     ui: &mut egui::Ui,
-    plugin: &mut DynPlugin,
+    descriptor: &PluginUiDescriptor,
     item: &SettingItem,
     id_source: &(impl std::hash::Hash + std::fmt::Debug),
-) -> Result<bool, String> {
+) -> Option<PluginSettingAction> {
     let widget_id = (id_source, item.key.as_str());
+    let stored_value = descriptor.setting_values.get(&item.key);
     match &item.kind {
         SettingKind::Bool { default } => {
-            let mut value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_bool())
-                .unwrap_or(*default);
+            let mut value = stored_value.and_then(Value::as_bool).unwrap_or(*default);
             let response = ui
                 .push_id(widget_id, |ui| ui.checkbox(&mut value, &item.label))
                 .inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if response.changed() {
-                return plugin.set_setting_value(&item.key, &json!(value));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(value),
+                });
             }
         }
         SettingKind::F64Slider {
@@ -98,10 +84,7 @@ fn render_setting_item(
             default,
             suffix,
         } => {
-            let mut value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_f64())
-                .unwrap_or(*default);
+            let mut value = stored_value.and_then(Value::as_f64).unwrap_or(*default);
             crate::theme::field_label(ui, &item.label, suffix.as_deref());
             let mut slider = egui::Slider::new(&mut value, *min..=*max);
             if let Some(sfx) = suffix {
@@ -110,7 +93,10 @@ fn render_setting_item(
             let response = ui.push_id(widget_id, |ui| ui.add(slider)).inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if response.changed() {
-                return plugin.set_setting_value(&item.key, &json!(value));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(value),
+                });
             }
         }
         SettingKind::I64Slider {
@@ -119,10 +105,7 @@ fn render_setting_item(
             default,
             suffix,
         } => {
-            let mut value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_i64())
-                .unwrap_or(*default);
+            let mut value = stored_value.and_then(Value::as_i64).unwrap_or(*default);
             crate::theme::field_label(ui, &item.label, suffix.as_deref());
             let mut slider = egui::Slider::new(&mut value, *min..=*max);
             if let Some(sfx) = suffix {
@@ -131,7 +114,10 @@ fn render_setting_item(
             let response = ui.push_id(widget_id, |ui| ui.add(slider)).inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if response.changed() {
-                return plugin.set_setting_value(&item.key, &json!(value));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(value),
+                });
             }
         }
         SettingKind::F64Drag {
@@ -140,10 +126,7 @@ fn render_setting_item(
             speed,
             default,
         } => {
-            let mut value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_f64())
-                .unwrap_or(*default);
+            let mut value = stored_value.and_then(Value::as_f64).unwrap_or(*default);
             let old_value = value;
             let response = ui
                 .push_id(widget_id, |ui| {
@@ -160,14 +143,14 @@ fn render_setting_item(
                 .inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if value != old_value {
-                return plugin.set_setting_value(&item.key, &json!(value));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(value),
+                });
             }
         }
         SettingKind::I64Drag { min, max, default } => {
-            let mut value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_i64())
-                .unwrap_or(*default);
+            let mut value = stored_value.and_then(Value::as_i64).unwrap_or(*default);
             let old_value = value;
             let response = ui
                 .push_id(widget_id, |ui| {
@@ -180,13 +163,15 @@ fn render_setting_item(
                 .inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if value != old_value {
-                return plugin.set_setting_value(&item.key, &json!(value));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(value),
+                });
             }
         }
         SettingKind::Enum { variants, default } => {
-            let mut value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_u64())
+            let mut value = stored_value
+                .and_then(Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok())
                 .unwrap_or(*default);
             let old_value = value;
@@ -204,30 +189,33 @@ fn render_setting_item(
                 .inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if value != old_value {
-                return plugin.set_setting_value(&item.key, &json!(value));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(value),
+                });
             }
         }
         SettingKind::Text { default } => {
-            let mut value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_str().map(str::to_owned))
+            let mut value = stored_value
+                .and_then(Value::as_str)
+                .map(str::to_owned)
                 .unwrap_or_else(|| default.clone());
             crate::theme::field_label(ui, &item.label, None);
             let response = ui
                 .push_id(widget_id, |ui| ui.text_edit_singleline(&mut value))
                 .inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
-            // Commit per keystroke: `set_setting_value` invalidates the UI
-            // cache, so the widget reads back exactly what was typed instead
-            // of an older cached value clobbering the edit.
             if response.changed() {
-                return plugin.set_setting_value(&item.key, &json!(value));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(value),
+                });
             }
         }
         SettingKind::Path { dialog, default } => {
-            let value = plugin
-                .get_setting_value_cached(&item.key)?
-                .and_then(|value| value.as_str().map(str::to_owned))
+            let value = stored_value
+                .and_then(Value::as_str)
+                .map(str::to_owned)
                 .unwrap_or_else(|| default.clone());
             crate::theme::field_label(ui, &item.label, None);
             let mut picked: Option<String> = None;
@@ -281,7 +269,10 @@ fn render_setting_item(
                 .inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if let Some(path) = picked {
-                return plugin.set_setting_value(&item.key, &json!(path));
+                return Some(PluginSettingAction::SetValue {
+                    key: item.key.clone(),
+                    value: json!(path),
+                });
             }
         }
         SettingKind::Button { enabled } => {
@@ -291,15 +282,15 @@ fn render_setting_item(
                 })
                 .inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
-            // Momentary trigger: one `set_setting(key, true)` per click, the
-            // frame-independent action channel (works with no camera).
             if response.clicked() {
-                return plugin.set_setting_value(&item.key, &json!(true));
+                return Some(PluginSettingAction::TriggerButton {
+                    key: item.key.clone(),
+                });
             }
         }
     }
 
-    Ok(false)
+    None
 }
 
 /// How many monospace characters fit in `width`, measured against the small

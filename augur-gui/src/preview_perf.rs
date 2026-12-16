@@ -26,7 +26,6 @@ pub struct PreviewPerfSnapshot {
     pub line_profile: PerfMetricSnapshot,
     pub cpu_fallback_render: PerfMetricSnapshot,
     pub upload_submit: PerfMetricSnapshot,
-    pub external_bridge: PerfMetricSnapshot,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,7 +88,6 @@ pub struct PreviewPerfStats {
     line_profile: PerfMetric,
     cpu_fallback_render: PerfMetric,
     upload_submit: PerfMetric,
-    external_bridge: PerfMetric,
 }
 
 impl PreviewPerfStats {
@@ -137,10 +135,6 @@ impl PreviewPerfStats {
         self.upload_submit.record(duration);
     }
 
-    pub fn record_external_bridge(&mut self, duration: Duration) {
-        self.external_bridge.record(duration);
-    }
-
     pub fn snapshot(&self) -> PreviewPerfSnapshot {
         PreviewPerfSnapshot {
             frame_total: self.frame_total.snapshot(),
@@ -154,7 +148,6 @@ impl PreviewPerfStats {
             line_profile: self.line_profile.snapshot(),
             cpu_fallback_render: self.cpu_fallback_render.snapshot(),
             upload_submit: self.upload_submit.snapshot(),
-            external_bridge: self.external_bridge.snapshot(),
         }
     }
 
