@@ -2,112 +2,95 @@
 
 ## Summary
 
-Dynamic plugin ABI v6 adds a worker-owned, frame-independent control plane.
-It lets workflow plugins orchestrate existing device-owner plugins without
-opening the same hardware themselves. It also provides narrowly scoped camera
-recording commands with definitive start and finalization receipts.
+Dynamic plugin **ABI v7** provides an optional, worker-owned, frame-independent control plane. Workflow plugins can orchestrate device-owner plugins without opening the same hardware themselves, and enabled control plugins can issue narrowly scoped recording and camera-configuration commands with definitive replies.
 
-## Contract
+The control plane is an extension, not a requirement for every plugin. Pure vision/analysis plugins implement `Plugin` and use `export_plugin!`; their `PluginVTable::control_vtable` pointer is null and they need no control methods. Control participants additionally implement `ControlPlugin` and use `export_control_plugin!`, which supplies a `PluginControlVTable` with:
 
-Control-plane plugins declare a stable `id` in `plugin.toml`. IDs use lowercase
-ASCII letters/digits plus `.`, `-`, and `_`, and must be unique. A plugin may
-also declare the exact operations it uses in `host_commands`. The closed set is
-`start_recording`, `stop_recording`, `apply_camera_configuration`, and
-`restore_camera_configuration`.
+- `process_control`;
+- `handle_service_request`; and
+- `control_snapshots`.
 
-The host assigns one of three runtime roles before applying settings:
+`DynPlugin::has_control_extension` reports whether that optional vtable is present. There is no `UiMirror`, `PluginRuntimeRole`, or `LivePluginStateSnapshot` in ABI v7.
 
-- `UiMirror`: settings UI only; never perform hardware effects.
-- `LiveWorker`: authoritative live instance and sole effectful owner.
-- `OfflineAnalysis`: deterministic analysis; never perform hardware effects.
+## Identity, Instances, And Execution
 
-`process_control` runs on the live worker every 50 ms with replies and the
-latest revisioned peer snapshots. It may emit semantic service requests or
-declared host commands. `handle_service_request` runs on the target's same
-worker instance. Requests are deduplicated by source plugin ID and request ID.
+Control-plane plugins declare a stable `id` in `plugin.toml`. IDs start with a lowercase ASCII letter or digit and otherwise contain only lowercase ASCII letters, digits, `.`, `-`, and `_`. Loaded duplicate IDs are rejected. Only enabled, ID-bearing plugins with a control vtable participate in control ticks.
 
-Request IDs belong to the plugin instance and restart at 1 when that instance
-is recreated, so every dedupe entry is cleared on plugin reload; a
-discontinuity retires only settled entries, keeping requests still awaiting a
-reply. The maps are bounded and evict oldest-answered-first, and reply inboxes
-addressed to disabled or unloaded plugins are pruned each tick.
+Each plugin has one worker-owned instance. `process_control` runs on that same instance every 50 ms, even when no camera frame is available. `handle_service_request` runs on the enabled target's worker-owned instance. The GUI receives status, snapshots, and `PluginUiDescriptor` values from the worker rather than creating a second UI-side device connection.
 
-The same periodic result carries the live worker's host-view registries and
-generation-cached datasets. Device-owned telemetry must remain visible when
-the camera produces no preview frames. Analysis and control results have one
-worker-local monotonic snapshot sequence, so two independent result channels cannot replace a newer
-dataset with an older one. A busy analysis queue also checks the 50 ms control
-deadline after processing commands instead of starving control publication.
+`ExecutionContext` is the final hardware-effects gate. A plugin with side effects must require `ExecutionContext::hardware_effects_allowed()`, which means `ExecutionMode::LiveCapture` plus explicit effects permission. Replay and offline analysis are effects-free. The host synchronously revokes live effects before mode transitions complete and during worker shutdown.
 
-## Recording commands
+## Peer Services
 
-`StartRecording` accepts a run ID, relative base path, metadata, and optional
-absolute `root_dir`. The path is confined below that root (or the host's configured
-output directory when omitted), uses create-new
-semantics, and returns the actual path and UTC start time. `StopRecording`
-finalizes through the normal pipeline and returns byte size, SHA-256, duration,
-and actual path. Hashing runs off the GUI thread. For a plugin-owned recording
-that started from Preview and was stopped **by that plugin**, the host restores
-Preview before delivering the final receipt, so the workflow may immediately
-start another run. Manual and pipeline-error stops also produce a terminal
-receipt on the start request ID — the only channel back to the plugin, since
-the inbox carries no unsolicited host events — but deliberately do **not**
-restore Preview, so the host never re-opens a device the operator just closed
-or that just failed. The reply cache is write-once, so that end-of-run
-notification cannot displace the cached `RecordingStarted`. Failures return a
-typed partial receipt with the actual path and all available file facts.
+A coordinating plugin calls `PluginControlContext::request_service` with a `PluginServiceRequest`. The host owns the source identity and routes the target-defined `service` string and JSON `payload` to `target_plugin_id`.
 
-## Camera-configuration commands
+The target implements `ControlPlugin::handle_service_request` and returns a `PluginServiceReply` containing either:
 
-`ApplyCameraConfiguration` selects the current host configuration, a named
-profile, or a complete inline snapshot. `RestoreCameraConfiguration` returns to
-the pre-session configuration. Both operations require their matching manifest
-verb. Confirmation is tied to the control-thread configuration generation, so
-a sensor sample taken before the requested update cannot confirm it.
+- `PluginServiceOutcome::Accepted` with an optional payload; or
+- `PluginServiceOutcome::Rejected` with a machine-readable `code` and human-readable `message`.
 
-The host resolves file-backed pixel masks and normalizes bounded global values
-before it hashes, applies, returns, or records a snapshot. While an apply,
-rollback, restore, or confirmed configuration session is active, operator
-camera edits, manual capture transitions, plugin enable/disable, reload, and
-rescan are locked. Only the owning plugin can start a recording against the
-confirmed snapshot or restore the session.
+The default handler rejects services as `unsupported_service`. An unavailable or disabled target produces `target_unavailable`; a target without the control extension cannot accept the operation. Device-specific command schemas remain in the external plugin projects.
 
-Host commands are routed regardless of the analysis epoch: both starting and
-stopping a recording bump the epoch, so a plugin-driven cycle reliably produces
-in-flight control results carrying the superseded epoch, and dropping those
-would leave the plugin waiting with no reply and no timeout.
+`ControlPlugin::control_snapshots` publishes small, revisioned `PluginControlSnapshot` values. The host fills in each snapshot's `plugin_id` and delivers current peer snapshots through `PluginControlInbox` on subsequent ticks. Bulk telemetry or sample arrays belong in host datasets or plugin-owned files, not this JSON control channel.
 
-## Safety and ownership
+Requests are deduplicated by `(source_plugin_id, request_id)`. Reusing an ID for different content produces `request_id_conflict`. Request IDs belong to the plugin instance, so reload/rescan clears request state; a discontinuity retires settled entries while retaining host requests still awaiting a reply. Dedupe maps are bounded, reply inboxes for disabled or removed plugins are pruned, and host replies are write-once.
 
-`ExecutionContext` is the final authorization gate. The host synchronously
-revokes live effects before mode transitions complete and during worker
-shutdown. The GUI renders worker-owned status entries, so an inert mirror does
-not open a serial device merely to report status.
+## Host Commands And Capabilities
 
-Each device-owner plugin owns its connection and validates its semantic
-commands. Coordinating plugins send requests and read revisioned snapshots
-through the public contract. Device-specific commands and payload schemas
-remain outside the generic host.
+`PluginControlContext::request_host` emits a `HostCommandRequest`. The closed `HostCommand` set and required manifest verbs are:
+
+| Command | `host_commands` entry | Result family |
+|---|---|---|
+| `HostCommand::StartRecording` | `start_recording` | `RecordingStarted`, then a terminal recording receipt |
+| `HostCommand::StopRecording` | `stop_recording` | `RecordingFinalized` or `RecordingPartial` |
+| `HostCommand::ApplyCameraConfiguration` | `apply_camera_configuration` | `CameraConfigurationApplied` |
+| `HostCommand::RestoreCameraConfiguration` | `restore_camera_configuration` | `CameraConfigurationRestored` |
+
+A command without its manifest declaration is rejected as `undeclared_host_command`. Declaration is only the first gate: the GUI remains the host-command arbiter and applies its own persisted user consent and current-state validation. Replies arrive in the requesting plugin's `PluginControlInbox::host_replies` as `HostCommandReply` values. Other failures use `HostCommandOutcome::Rejected` with a code and message.
+
+Host commands are routed independently of the analysis epoch. Starting and stopping a recording can bump that epoch, but their control replies must still reach the plugin. Snapshot/status results from superseded epochs are handled separately.
+
+## Recording Commands
+
+`HostCommand::StartRecording` accepts:
+
+- `run_id`;
+- a relative `base_path`;
+- optional absolute `root_dir`; and
+- string `metadata`.
+
+Without `root_dir`, the host uses its configured output directory. Absolute base paths, parent traversal, symlink escapes, and existing targets are rejected; recorder exclusive creation remains the final collision guard. A successful start returns the actual path and UTC start time in `HostCommandOutcome::RecordingStarted`. Plugins using an explicit root must verify that returned path before starting companion acquisition.
+
+`HostCommand::StopRecording` finalizes through the normal pipeline. `RecordingFinalized` reports the actual path, byte size, SHA-256, and duration. `RecordingPartial` reports the actual path and every available file fact plus a `reason`, so a failed finalization is not presented as a complete recording. Hashing runs off the GUI thread.
+
+For a plugin-owned recording started from Preview and stopped by that plugin, the host restores Preview before delivering the final receipt. Manual and pipeline-error stops also produce a terminal receipt under the original start request ID, but do not reopen a device the operator closed or that failed. The write-once reply cache prevents that terminal receipt from displacing a cached `RecordingStarted` response.
+
+## Camera-Configuration Commands
+
+`HostCommand::ApplyCameraConfiguration` accepts a `CameraConfigurationSourceV1`:
+
+- `Current` preserves and confirms the active host configuration;
+- `NamedProfile` resolves a named host profile at apply time; or
+- `Snapshot` applies an immutable `CameraConfigurationSnapshotV1`.
+
+`HostCommand::RestoreCameraConfiguration` returns to the configuration captured before the owning plugin's session. Only that owner may restore it, and only the owner may start a recording against the confirmed session configuration.
+
+The host normalizes bounded global values and resolves file-backed pixel masks before hashing, applying, returning, or recording a snapshot. Confirmation is tied to the control-thread configuration generation and a fresh sensor readback, so an older sample cannot confirm new settings. `CameraConfigurationApplied` includes the resolved snapshot, `CameraConfigurationProvenanceV1`, `SensorBiasReadbackV1`, and `readback_age_s`.
+
+During apply, rollback, restore, or a confirmed session, operator camera edits, manual capture transitions, plugin enable/disable, reload, and rescan are locked. Later applies by the same owner update the session without losing the original restore point. Restore failures keep ownership so the plugin can expose a retryable recovery state.
+
+## Control And Host-View Publication
+
+The same periodic control result carries worker-owned host-view registries and generation-cached datasets, allowing device telemetry to remain visible without camera frames. Analysis and control results share one worker-local monotonic `host_snapshot_sequence`; the GUI must not infer freshness from the arrival order of their separate channels. The worker also checks the 50 ms control deadline after commands and frame processing so analysis load does not starve control publication.
+
+Host callbacks and contexts are call-scoped. A plugin may own background resources internally, but it must not call `PluginControlContext` or frame callbacks from another thread after the invoking call returns.
 
 ## Verification
 
-Regression coverage includes ABI/message serialization, stable manifest ID
-validation, no-frame periodic control and host-view publication, cross-channel
-snapshot ordering, synchronously acknowledged effect revocation, and the
-existing core/runtime/GUI suites.
+Relevant regression coverage includes ABI v7 vtable export and message serialization, stable manifest-ID validation, optional control extension detection, no-frame control ticks and host-view publication, request deduplication, effect revocation, cross-channel snapshot ordering, recording receipts, and configuration-session ownership.
 
-## Explicit recording root (2026-09-07)
+Related documents:
 
-`StartRecording.root_dir` optionally supplies an absolute recording directory.
-The host resolves the relative `base_path` below that root, independently of the
-manual recorder output. Without this field, existing configured-output behavior
-is retained. Parent traversal, child symlink escapes, and existing targets are
-rejected; parents are canonicalized before recording. Recorder exclusive creation
-remains the final file collision guard. This is not a sandbox against concurrent
-malicious directory replacement.
-
-Plugins using this field require a matching host build containing this change;
-no released minimum version is assigned here. Older hosts can ignore unknown JSON
-fields. Plugins must therefore verify the returned recording path before starting
-companion acquisition and stop the recording on a mismatch. Rust constructors
-must supply `root_dir: None` or the explicit root. Workspace versions are unchanged.
+- [Plugin Authoring Guide](./plugin-authoring-guide.md)
+- [Dynamic Plugin Loading](./dynamic-plugins.md)
+- [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md)
