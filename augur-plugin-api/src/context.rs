@@ -1,159 +1,16 @@
-use std::collections::BTreeMap;
-
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
-/// A semantic, target-defined service request routed by the host between
-/// worker-owned plugin instances.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PluginServiceRequest {
-    pub request_id: u64,
-    #[serde(default)]
-    pub source_plugin_id: String,
-    pub target_plugin_id: String,
-    pub service: String,
-    #[serde(default)]
-    pub payload: serde_json::Value,
-}
+use crate::{dataset_codec, MarkerShape, SettingsSchema};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum PluginServiceOutcome {
-    Accepted {
-        #[serde(default)]
-        payload: serde_json::Value,
-    },
-    Rejected {
-        code: String,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PluginServiceReply {
-    pub request_id: u64,
-    pub source_plugin_id: String,
-    pub target_plugin_id: String,
-    pub service: String,
-    pub outcome: PluginServiceOutcome,
-}
-
-/// Small versioned state published by one plugin for peer monitoring.
-/// High-rate or bulk sample arrays belong in plugin-owned files/datasets,
-/// not in this JSON control plane.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PluginControlSnapshot {
-    #[serde(default)]
-    pub plugin_id: String,
-    pub topic: String,
-    pub revision: u64,
-    #[serde(default)]
-    pub payload: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum HostCommand {
-    StartRecording {
-        run_id: String,
-        base_path: String,
-        /// Absolute recording root; omitted requests use the host output directory.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        root_dir: Option<String>,
-        #[serde(default)]
-        metadata: BTreeMap<String, String>,
-    },
-    StopRecording,
-    /// Apply a complete host-camera configuration inside an exclusive session.
-    /// The first call preserves the active configuration for a later restore;
-    /// subsequent calls from the same plugin update the session without losing
-    /// that original state.
-    ApplyCameraConfiguration {
-        configuration: CameraConfigurationSourceV1,
-    },
-    /// Restore the host configuration that was active before this plugin's
-    /// configuration session began. Only the owning plugin may restore it.
-    RestoreCameraConfiguration,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct HostCommandRequest {
-    pub request_id: u64,
-    pub command: HostCommand,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum HostCommandOutcome {
-    RecordingStarted {
-        actual_raw_path: String,
-        started_at: String,
-    },
-    RecordingFinalized {
-        actual_raw_path: String,
-        size: u64,
-        sha256: String,
-        duration_us: u64,
-    },
-    /// The host stopped the pipeline, but at least one finalization step
-    /// failed. The actual path is always reported; size/hash are present when
-    /// the file remained readable so callers can retain or quarantine it.
-    RecordingPartial {
-        actual_raw_path: String,
-        size: Option<u64>,
-        sha256: Option<String>,
-        duration_us: u64,
-        reason: String,
-    },
-    CameraConfigurationApplied {
-        snapshot: CameraConfigurationSnapshotV1,
-        provenance: CameraConfigurationProvenanceV1,
-        readback: SensorBiasReadbackV1,
-        readback_age_s: f64,
-    },
-    CameraConfigurationRestored {
-        readback: SensorBiasReadbackV1,
-        readback_age_s: f64,
-    },
-    Rejected {
-        code: String,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct HostCommandReply {
-    pub request_id: u64,
-    pub outcome: HostCommandOutcome,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct PluginControlInbox {
-    #[serde(default)]
-    pub service_replies: Vec<PluginServiceReply>,
-    #[serde(default)]
-    pub host_replies: Vec<HostCommandReply>,
-    #[serde(default)]
-    pub snapshots: Vec<PluginControlSnapshot>,
-}
-
-pub const CTX_GLOBAL_SETTINGS: &str = "augur.global_settings";
+pub const CTX_STREAM_METADATA: &str = "augur.stream_metadata";
 
 /// Per-frame context bus key carrying [`SensorMonitoringV1`]. Host-written and
 /// read-only for plugins. Absent whenever the host is not streaming from a
 /// camera that can measure these values — see the type's docs.
 pub const CTX_SENSOR_MONITORING: &str = "augur.sensor_monitoring";
-/// Reserved JSON key inside [`HostActionRequest::params`] that the host uses
-/// to attach raw table-row snapshots for cluster-scoped actions.
-pub const HOST_ACTION_CLUSTER_ROWS_PARAM: &str = "__augur_cluster_rows";
-
-/// Persistent context bus key where the host publishes pending
-/// [`HostActionRequest`]s for plugins to consume. Single-writer: only the
-/// host appends or clears this queue; plugins treat it as read-only and
-/// dedupe by monotonic `request_id`.
-pub const CTX_INVESTIGATION_ACTION_REQUESTS: &str = "augur.investigation.action_requests";
 
 /// Active region of interest in sensor pixel coordinates, mirrored from the
-/// host camera config so plugins can restrict analysis to the illuminated
+/// host camera config so plugins can restrict analysis to the effective sensor
 /// window. A zero `width`/`height` means "use the full sensor".
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RoiV1 {
@@ -163,15 +20,18 @@ pub struct RoiV1 {
     pub height: u16,
 }
 
+/// Host-published stream and sensor configuration metadata for the current
+/// frame pass.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct GlobalSettings {
-    pub nm_per_pixel: f64,
+pub struct StreamMetadata {
     pub sensor_width: u16,
     pub sensor_height: u16,
+    pub pixel_pitch_nm: f64,
+    #[serde(default)]
+    pub pixel_scale_calibrated: bool,
     pub acq_time_ms: u64,
     pub event_store_budget_bytes: usize,
     /// Whether live recordings persist the sensor-monitoring companion file.
-    /// Older hosts omit it and therefore retain the safe disabled default.
     #[serde(default)]
     pub record_sensor_telemetry: bool,
     /// Active ROI from the host camera config.
@@ -180,145 +40,22 @@ pub struct GlobalSettings {
     /// Masked (dead/hot) pixels from the host camera config.
     #[serde(default)]
     pub masked_pixels: Vec<(u16, u16)>,
-    /// Sensor-side event-shaping stages that change *which* events reach the
-    /// stream at all.
+    /// Names of active sensor-side event filters that shape incoming events.
     #[serde(default)]
-    pub event_filters: EventFiltersV1,
-}
-
-/// State of the on-sensor filters that discard events before they are streamed.
-/// Plugins can use this host-owned state to decide whether the active camera
-/// configuration is compatible with their own workflow.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct EventFiltersV1 {
-    /// Spatio-temporal contrast filter.
-    pub stc_enabled: bool,
-    /// Trail filter. Shares the on-chip block with STC, so the two are
-    /// mutually exclusive.
-    pub trail_enabled: bool,
-    /// Event-rate controller. Always `false` on hosts that do not implement one.
-    pub erc_enabled: bool,
-}
-
-/// Absolute 8-bit bias codes as programmed on the sensor.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct SensorBiasCodesV1 {
-    pub diff_on: u8,
-    pub diff_off: u8,
-    pub fo: u8,
-    pub hpf: u8,
-    pub refr: u8,
-}
-
-/// Source for a complete host-owned camera configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum CameraConfigurationSourceV1 {
-    /// Preserve and confirm the configuration currently active in the host.
-    Current,
-    /// Resolve a named host profile at apply time.
-    NamedProfile { name: String },
-    /// Apply an immutable, versioned snapshot supplied by the plugin.
-    Snapshot {
-        snapshot: CameraConfigurationSnapshotV1,
-    },
-}
-
-/// Versioned host-owned camera/global settings snapshot. It intentionally
-/// contains no plugin-local settings.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CameraConfigurationSnapshotV1 {
-    pub schema_version: u32,
-    pub biases: CameraBiasOffsetsV1,
-    pub roi: RoiV1,
-    #[serde(default)]
-    pub masked_pixels: Vec<(u16, u16)>,
-    pub digital_filter: CameraDigitalFilterV1,
-    #[serde(default)]
-    pub external_trigger: CameraExternalTriggerV1,
-    pub global: CameraGlobalSettingsV1,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct CameraBiasOffsetsV1 {
-    pub diff_on: i32,
-    pub diff_off: i32,
-    pub fo: i32,
-    pub hpf: i32,
-    pub refr: i32,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CameraDigitalFilterV1 {
-    pub stc_enabled: bool,
-    pub stc_threshold_us: u32,
-    pub trail_enabled: bool,
-    /// Event-rate controller state. `None` means the host did not report it;
-    /// scientific consumers must not interpret an older missing field as OFF.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub erc_enabled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct CameraExternalTriggerV1 {
-    pub enabled: bool,
-    pub channel: u8,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CameraGlobalSettingsV1 {
-    pub nm_per_pixel: f64,
-    #[serde(default)]
-    pub pixel_scale_calibrated: bool,
-    pub sensor_width: u16,
-    pub sensor_height: u16,
-    pub acq_time_ms: u64,
-    pub event_store_budget_mib: u64,
-    pub preview_interval_ms: u64,
-    pub point_cloud_interval_ms: u64,
-    pub disk_writer_buffer_mib: u64,
-    #[serde(default)]
-    pub record_sensor_telemetry: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CameraConfigurationProvenanceV1 {
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_name: Option<String>,
-    pub schema_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_revision: Option<u64>,
-    pub sha256: String,
-}
-
-/// Programmed bias codes together with the per-unit factory trim the
-/// configured offsets are relative to. `current - factory_default` is the
-/// offset shown in the host settings panel.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct SensorBiasReadbackV1 {
-    pub current: SensorBiasCodesV1,
-    pub factory_default: SensorBiasCodesV1,
+    pub active_filters: Vec<String>,
 }
 
 /// Absolute, sensor-measured counterparts to the abstract camera settings.
 ///
-/// The host camera configuration expresses biases as relative offsets around a
-/// per-unit factory trim, so a plugin cannot derive physical values from it.
-/// This is the sensor's own report.
-///
 /// **Availability:** present only while the host streams from a camera with a
-/// monitoring block (currently the EVK4/IMX636). Replay, decoded imports and
-/// deterministic offline analysis runs never carry it, because there is no
-/// device to ask — a plugin that needs these values must treat them as
-/// optional and must not change its results depending on their presence, or
-/// live and offline runs over the same data will disagree.
+/// monitoring block. Replay, decoded imports and deterministic offline analysis
+/// runs never carry it, because there is no device to ask — a plugin that needs
+/// these values must treat them as optional and must not change its results
+/// depending on their presence, or live and offline runs over the same data will
+/// disagree.
 ///
-/// A `None` field means the sensor cannot report that quantity. Only `refr`
-/// has a physical unit among the biases; the other four are exposed as their
-/// absolute code in `bias_codes`, because no vendor-documented conversion to
-/// a physical unit exists.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+/// A `None` field means the sensor cannot report that quantity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SensorMonitoringV1 {
     /// Measured pixel dead time (refractory period) in microseconds.
     #[serde(default)]
@@ -329,12 +66,11 @@ pub struct SensorMonitoringV1 {
     /// Sensor die temperature in degrees Celsius.
     #[serde(default)]
     pub temperature_c: Option<f32>,
-    /// Absolute bias codes plus the factory defaults they offset from.
+    /// Absolute bias codes plus the factory defaults they offset from, keyed by
+    /// bias identifier.
     #[serde(default)]
-    pub bias_codes: Option<SensorBiasReadbackV1>,
-    /// Seconds since the host actually read these values from the sensor. The
-    /// host polls at a few hertz, so a reading is normally well under a second
-    /// old but is never simultaneous with the frame it arrives on.
+    pub bias_codes: Option<crate::control::SensorBiasReadbackV1>,
+    /// Seconds since the host actually read these values from the sensor.
     #[serde(default)]
     pub age_s: f64,
 }
@@ -343,73 +79,49 @@ pub struct SensorMonitoringV1 {
 pub struct HostViewRegistry {
     pub datasets: Vec<HostDatasetDescriptor>,
     pub views: Vec<HostViewDescriptor>,
-    /// Row/dataset/cluster-scoped actions plugins offer to the host. The host
-    /// renders buttons + modals from `param_schema` and publishes selections
-    /// to [`CTX_INVESTIGATION_ACTION_REQUESTS`].
+    /// Plugin/dataset/row/group-scoped actions plugins offer to the host.
+    /// When triggered, the host delivers a [`PluginActionRequest`] directly
+    /// to [`Plugin::on_action`](crate::Plugin::on_action).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<HostActionDescriptor>,
 }
 
 /// Declarative descriptor for a plugin-owned action the host should offer
-/// alongside a dataset or a selected row/cluster.
-///
-/// The host renders a button whose enabled state is driven by `scope`, and
-/// — if `param_schema` is set — a modal generated from the schema. Apply
-/// publishes a [`HostActionRequest`] to [`CTX_INVESTIGATION_ACTION_REQUESTS`];
-/// the plugin consumes it on its next frame.
+/// alongside a plugin panel, dataset, or selected row/group.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostActionDescriptor {
     pub id: String,
     pub title: String,
     pub scope: HostActionScope,
-    /// Optional JSON-encoded [`SettingsSchema`](crate::SettingsSchema) used
-    /// to drive the action modal. When absent, the host renders a confirm
-    /// dialog with no parameters.
+    /// Optional [`SettingsSchema`] used to drive the action parameter modal.
+    /// When absent, the host triggers the action directly (or with a confirm
+    /// dialog when scoped to a selection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub param_schema: Option<serde_json::Value>,
+    pub param_schema: Option<SettingsSchema>,
 }
 
 /// When an action applies.
-///
-/// - `Dataset` — always applicable once the dataset exists.
-/// - `Row` — applicable when exactly one row of the named dataset is selected.
-/// - `Cluster` — applicable when selected rows share a common `group_column`
-///   value on the named dataset.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostActionScope {
+    Plugin,
     Dataset {
         dataset_id: String,
     },
     Row {
         dataset_id: String,
     },
-    Cluster {
+    Group {
         dataset_id: String,
         group_column: String,
     },
 }
 
-/// A host-issued action invocation the plugin should consume on its next
-/// frame. Plugins dedupe on `request_id` — the host never reuses an id.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct HostActionRequest {
-    /// Monotonically increasing id assigned by the host. Plugins treat the
-    /// queue as read-only and skip any id they have already consumed.
-    pub request_id: u64,
-    pub action_id: String,
-    pub scope_payload: HostActionScopePayload,
-    /// Parameters captured from the action modal, keyed by `SettingItem.key`.
-    /// Empty object when the descriptor has no `param_schema`.
-    #[serde(default)]
-    pub params: serde_json::Value,
-}
-
-/// Concrete scope the user clicked on when invoking the action.
+/// Concrete scope passed to [`Plugin::on_action`](crate::Plugin::on_action).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HostActionScopePayload {
-    None,
+pub enum ActionScopePayload {
+    Plugin,
     Dataset {
         dataset_id: String,
     },
@@ -417,19 +129,23 @@ pub enum HostActionScopePayload {
         dataset_id: String,
         row_id: String,
     },
-    Cluster {
+    Group {
         dataset_id: String,
         group_column: String,
         group_value: String,
+        #[serde(default)]
+        row_ids: Vec<String>,
     },
 }
 
-/// Queue payload published at [`CTX_INVESTIGATION_ACTION_REQUESTS`]. The
-/// host owns the queue; plugins read and skip already-processed ids.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct HostActionRequestQueue {
+/// Direct action request delivered to [`Plugin::on_action`](crate::Plugin::on_action).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginActionRequest {
+    pub request_id: u64,
+    pub action_id: String,
+    pub scope: ActionScopePayload,
     #[serde(default)]
-    pub requests: Vec<HostActionRequest>,
+    pub params: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -621,8 +337,6 @@ pub struct TableRowProvenance {
     pub span_start_column: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span_end_column: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anchor_frame_column: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -799,26 +513,12 @@ impl<'de> Deserialize<'de> for TableCoordinateSpace3d {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum HostMarkerShape {
-    #[default]
-    Circle,
-    Square,
-    Diamond,
-    Cross,
-    Point,
-    Box,
-    Ellipse,
-    FilledCircle,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct HostDatasetDisplayMetadata {
     pub layer_title: Option<String>,
     pub default_visibility: Option<bool>,
     pub default_color: Option<[u8; 4]>,
-    pub default_marker_shape: Option<HostMarkerShape>,
+    pub default_marker_shape: Option<MarkerShape>,
     pub default_size: Option<f32>,
 }
 
@@ -828,6 +528,14 @@ pub struct TableDatasetV1 {
 }
 
 impl TableDatasetV1 {
+    pub fn to_binary(&self) -> Result<Vec<u8>, String> {
+        dataset_codec::encode_table_binary(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        dataset_codec::decode_table(bytes)
+    }
+
     pub fn new(columns: Vec<TableColumnData>) -> Result<Self, String> {
         let expected = columns.first().map(TableColumnData::len).unwrap_or(0);
         if columns.iter().any(|column| column.len() != expected) {
@@ -989,6 +697,14 @@ pub struct Image2dV1 {
 }
 
 impl Image2dV1 {
+    pub fn to_binary(&self) -> Result<Vec<u8>, String> {
+        dataset_codec::encode_image2d_binary(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        dataset_codec::decode_image2d(bytes)
+    }
+
     pub fn new(width: u32, height: u32, pixels: Vec<f32>) -> Result<Self, String> {
         let image = Self {
             width,
@@ -1063,6 +779,14 @@ pub struct Series1dV1 {
 }
 
 impl Series1dV1 {
+    pub fn to_binary(&self) -> Result<Vec<u8>, String> {
+        dataset_codec::encode_series1d_binary(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        dataset_codec::decode_series1d(bytes)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.iter().all(|line| line.points.is_empty())
     }
@@ -1073,70 +797,31 @@ impl Series1dV1 {
 }
 
 #[cfg(test)]
-mod camera_command_tests {
+mod stream_metadata_tests {
     use super::*;
 
-    fn snapshot() -> CameraConfigurationSnapshotV1 {
-        CameraConfigurationSnapshotV1 {
-            schema_version: 1,
-            biases: CameraBiasOffsetsV1 {
-                diff_on: 12,
-                diff_off: -7,
-                fo: 0,
-                hpf: 0,
-                refr: 0,
-            },
+    #[test]
+    fn stream_metadata_round_trips_through_json() {
+        let meta = StreamMetadata {
+            sensor_width: 1280,
+            sensor_height: 720,
+            pixel_pitch_nm: 4_860.0,
+            pixel_scale_calibrated: true,
+            acq_time_ms: 50,
+            event_store_budget_bytes: 100 * 1024 * 1024,
+            record_sensor_telemetry: true,
             roi: RoiV1 {
-                x: 1,
-                y: 2,
-                width: 640,
-                height: 480,
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
             },
             masked_pixels: vec![(3, 4)],
-            digital_filter: CameraDigitalFilterV1 {
-                stc_enabled: false,
-                stc_threshold_us: 0,
-                trail_enabled: false,
-                erc_enabled: Some(false),
-            },
-            external_trigger: CameraExternalTriggerV1::default(),
-            global: CameraGlobalSettingsV1 {
-                nm_per_pixel: 1_000.0,
-                pixel_scale_calibrated: true,
-                sensor_width: 1280,
-                sensor_height: 720,
-                acq_time_ms: 1,
-                event_store_budget_mib: 512,
-                preview_interval_ms: 16,
-                point_cloud_interval_ms: 50,
-                disk_writer_buffer_mib: 64,
-                record_sensor_telemetry: true,
-            },
-        }
-    }
-
-    #[test]
-    fn camera_configuration_command_roundtrips_without_losing_sensor_recording() {
-        let command = HostCommand::ApplyCameraConfiguration {
-            configuration: CameraConfigurationSourceV1::Snapshot {
-                snapshot: snapshot(),
-            },
+            active_filters: vec!["stc".into()],
         };
-        let json = serde_json::to_string(&command).expect("serialize");
-        let decoded: HostCommand = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(decoded, command);
-        assert!(json.contains("record_sensor_telemetry"));
-    }
-
-    #[test]
-    fn current_configuration_source_is_explicit() {
-        let command = HostCommand::ApplyCameraConfiguration {
-            configuration: CameraConfigurationSourceV1::Current,
-        };
-        let json = serde_json::to_string(&command).expect("serialize");
-        assert_eq!(
-            json,
-            r#"{"command":"apply_camera_configuration","configuration":{"source":"current"}}"#
-        );
+        let encoded = serde_json::to_vec(&meta).expect("encode");
+        let decoded: StreamMetadata = serde_json::from_slice(&encoded).expect("decode");
+        assert_eq!(decoded, meta);
+        assert_eq!(CTX_STREAM_METADATA, "augur.stream_metadata");
     }
 }

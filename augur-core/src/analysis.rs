@@ -18,12 +18,14 @@ pub struct SubpixelMarker {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MarkerShape {
-    Point,
-    Cross,
-    Box,
-    Ellipse,
-    Diamond,
+    Circle,
     FilledCircle,
+    Square,
+    Box,
+    Diamond,
+    Cross,
+    Point,
+    Ellipse,
 }
 
 #[derive(Debug, Clone, PartialEq)]

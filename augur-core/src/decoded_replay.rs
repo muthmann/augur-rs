@@ -848,11 +848,14 @@ mod tests {
     use std::str::FromStr;
 
     pub(super) fn temp_path(suffix: &str) -> PathBuf {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock must be after epoch")
             .as_nanos();
-        env::temp_dir().join(format!("augur-decoded-replay-{nanos}.{suffix}"))
+        let pid = std::process::id();
+        let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        env::temp_dir().join(format!("augur-decoded-replay-{pid}-{nanos}-{seq}.{suffix}"))
     }
 
     pub(super) fn sample_events() -> Vec<CdEvent> {

@@ -4,14 +4,12 @@ use crate::{
     ffi::{
         AnalysisSeverity, ExecutionMode, FfiCdEvent, FfiColorRgba, FfiEventFrame,
         FfiEventStoreHandle, FfiExecutionContext, FfiExternalTriggerEvent, FfiMarkerOverlayItem,
-        FfiOutputCallbacks, FfiPixel, FfiPluginContext, FfiPluginControlContext, FfiPreviewFrame,
-        FfiSlice, FfiString, FfiSubpixelMarker, PluginCapabilities, PluginDiscontinuity,
-        PluginInput, PluginRuntimeRole, PluginStateKind,
+        FfiOutputCallbacks, FfiPixel, FfiPluginContext, FfiPreviewFrame, FfiSlice, FfiString,
+        MarkerShape, PluginCapabilities, PluginDiscontinuity, PluginInput, PluginStateKind,
     },
     settings::{SettingsSchema, StatusEntry},
-    HostCommandRequest, HostViewRegistry, PluginControlInbox, PluginControlSnapshot,
-    PluginServiceOutcome, PluginServiceReply, PluginServiceRequest, SensorMonitoringV1,
-    CTX_SENSOR_MONITORING,
+    HostViewRegistry, PluginActionRequest, SensorMonitoringV1, StreamMetadata,
+    CTX_SENSOR_MONITORING, CTX_STREAM_METADATA,
 };
 
 /// Owned view of the host-provided execution context.
@@ -64,46 +62,6 @@ impl ExecutionContext {
                 .as_deref()
                 .map_or_else(FfiString::empty, FfiString::borrowed),
         }
-    }
-}
-
-/// Safe, call-scoped wrapper for the frame-independent plugin service plane.
-pub struct PluginControlContext<'a> {
-    raw: &'a mut FfiPluginControlContext,
-    inbox: PluginControlInbox,
-}
-
-impl<'a> PluginControlContext<'a> {
-    pub fn new(raw: &'a mut FfiPluginControlContext) -> Self {
-        let inbox =
-            serde_json::from_slice(unsafe { raw.inbox_json.as_slice() }).unwrap_or_default();
-        Self { raw, inbox }
-    }
-
-    pub fn execution(&self) -> ExecutionContext {
-        ExecutionContext::from_ffi(&self.raw.execution)
-    }
-
-    pub fn inbox(&self) -> &PluginControlInbox {
-        &self.inbox
-    }
-
-    pub fn request_service(&mut self, request: &PluginServiceRequest) -> Result<(), String> {
-        self.emit(request, self.raw.emit_service_request)
-    }
-
-    pub fn request_host(&mut self, request: &HostCommandRequest) -> Result<(), String> {
-        self.emit(request, self.raw.emit_host_command)
-    }
-
-    fn emit<T: Serialize>(
-        &mut self,
-        value: &T,
-        callback: unsafe extern "C" fn(*mut std::ffi::c_void, FfiSlice<u8>),
-    ) -> Result<(), String> {
-        let json = serde_json::to_vec(value).map_err(|err| err.to_string())?;
-        unsafe { callback(self.raw.ctx, FfiSlice::from_slice(&json)) };
-        Ok(())
     }
 }
 
@@ -164,29 +122,49 @@ impl<'a> HostOutput<'a> {
     }
 
     pub fn add_highlight_pixels(&mut self, pixels: &[FfiPixel], color: [u8; 4]) {
-        unsafe {
-            (self.raw.add_highlight_pixels)(
-                self.raw.ctx,
-                FfiSlice::from_slice(pixels),
-                FfiColorRgba::from_rgba(color),
-            );
+        if pixels.is_empty() {
+            return;
         }
+        let rgba = FfiColorRgba::from_rgba(color);
+        let items: Vec<FfiMarkerOverlayItem> = pixels
+            .iter()
+            .map(|px| FfiMarkerOverlayItem {
+                x: f32::from(px.x) + 0.5,
+                y: f32::from(px.y) + 0.5,
+                shape: MarkerShape::Box,
+                size: 1.0,
+                color: rgba,
+                timestamp_us: 0,
+                has_timestamp: false,
+                stable_id: FfiString::empty(),
+                source_dataset_id: FfiString::empty(),
+                source_row_id: FfiString::empty(),
+            })
+            .collect();
+        self.add_marker_overlay(&items, None, None, None);
     }
 
-    pub fn add_crosshair_markers(
-        &mut self,
-        markers: &[FfiSubpixelMarker],
-        color: [u8; 4],
-        arm_len: u16,
-    ) {
-        unsafe {
-            (self.raw.add_crosshair_markers)(
-                self.raw.ctx,
-                FfiSlice::from_slice(markers),
-                FfiColorRgba::from_rgba(color),
-                arm_len,
-            );
+    pub fn add_crosshair_markers(&mut self, centers: &[(f32, f32)], color: [u8; 4], size: f32) {
+        if centers.is_empty() {
+            return;
         }
+        let rgba = FfiColorRgba::from_rgba(color);
+        let items: Vec<FfiMarkerOverlayItem> = centers
+            .iter()
+            .map(|&(x, y)| FfiMarkerOverlayItem {
+                x,
+                y,
+                shape: MarkerShape::Cross,
+                size,
+                color: rgba,
+                timestamp_us: 0,
+                has_timestamp: false,
+                stable_id: FfiString::empty(),
+                source_dataset_id: FfiString::empty(),
+                source_row_id: FfiString::empty(),
+            })
+            .collect();
+        self.add_marker_overlay(&items, None, None, None);
     }
 
     pub fn add_marker_overlay(
@@ -317,10 +295,6 @@ impl<'a> HostContext<'a> {
         Self { raw }
     }
 
-    pub fn raw_events(&self) -> &[FfiCdEvent] {
-        unsafe { self.raw.raw_events.as_slice() }
-    }
-
     /// The host-provided execution context for this invocation.
     pub fn execution(&self) -> ExecutionContext {
         let raw = &self.raw.execution;
@@ -332,6 +306,11 @@ impl<'a> HostContext<'a> {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
         }
+    }
+
+    /// Host-published stream and sensor geometry/scale metadata for this pass.
+    pub fn stream_metadata(&self) -> Option<StreamMetadata> {
+        self.get(CTX_STREAM_METADATA).ok().flatten()
     }
 
     /// Absolute values measured by the sensor for this frame's capture.
@@ -429,18 +408,12 @@ pub trait Plugin: Default {
         ""
     }
 
-    fn enabled(&self) -> bool;
-
-    fn set_enabled(&mut self, enabled: bool);
-
-    /// Informs the instance whether it is a configuration mirror, the
-    /// effectful live worker, or an offline analysis instance.
-    fn set_runtime_role(&mut self, _role: PluginRuntimeRole) {}
-
     fn reset(&mut self);
 
-    fn on_discontinuity(&mut self, _reason: PluginDiscontinuity) {
-        if self.plugin_state_kind() == PluginStateKind::Accumulating {
+    fn on_discontinuity(&mut self, reason: PluginDiscontinuity) {
+        if reason != PluginDiscontinuity::Disabled
+            && self.plugin_state_kind() == PluginStateKind::Accumulating
+        {
             self.reset();
         }
     }
@@ -457,6 +430,8 @@ pub trait Plugin: Default {
         PluginCapabilities::default()
     }
 
+    /// Stable manifest plugin IDs that must run before this plugin when
+    /// multiple plugins are active.
     fn dependencies(&self) -> &[&'static str] {
         &[]
     }
@@ -469,33 +444,14 @@ pub trait Plugin: Default {
         event_store: &EventStoreHandle<'_>,
     );
 
-    /// Frame-independent service-plane tick. The live worker invokes this at
-    /// a bounded cadence even when no camera frame is available.
-    fn process_control(&mut self, _context: &mut PluginControlContext<'_>) {}
-
-    /// Handle one semantic request on the target plugin's worker-owned
-    /// instance. The default is fail-closed.
-    fn handle_service_request(
+    /// Invoked directly by the host when a user triggers a `SettingKind::Button`
+    /// or `HostActionDescriptor` action.
+    fn on_action(
         &mut self,
-        request: &PluginServiceRequest,
+        _request: &PluginActionRequest,
         _execution: &ExecutionContext,
-    ) -> PluginServiceReply {
-        PluginServiceReply {
-            request_id: request.request_id,
-            source_plugin_id: request.source_plugin_id.clone(),
-            target_plugin_id: request.target_plugin_id.clone(),
-            service: request.service.clone(),
-            outcome: PluginServiceOutcome::Rejected {
-                code: "unsupported_service".into(),
-                message: format!("service '{}' is not supported", request.service),
-            },
-        }
-    }
-
-    /// Small versioned status snapshots available to peer plugins on the
-    /// next control tick. Bulk data must use datasets or plugin-owned files.
-    fn control_snapshots(&self) -> Vec<PluginControlSnapshot> {
-        Vec::new()
+    ) -> Result<(), String> {
+        Err("action not supported".into())
     }
 
     fn settings_schema(&self) -> SettingsSchema {
@@ -533,9 +489,45 @@ mod tests {
 
     use super::{EventStoreHandle, HostContext};
     use crate::{
-        EventStore, FfiCdEvent, FfiEventFrame, FfiEventStoreHandle, FfiPluginContext, FfiSlice,
-        FfiString,
+        FfiCdEvent, FfiEventFrame, FfiEventStoreHandle, FfiPluginContext, FfiSlice, FfiString,
     };
+
+    #[derive(Default)]
+    struct TestEventStore {
+        frames: Vec<(Vec<FfiCdEvent>, u64, u64)>,
+    }
+
+    impl TestEventStore {
+        fn push_frame(&mut self, events: &[FfiCdEvent], start_us: u64, end_us: u64) {
+            self.frames.push((events.to_vec(), start_us, end_us));
+        }
+
+        fn frame_count(&self) -> usize {
+            self.frames.len()
+        }
+
+        fn frame(&self, index: usize) -> Option<FfiEventFrame> {
+            let (events, start_us, end_us) = self.frames.get(index)?;
+            Some(FfiEventFrame::from_slice(events, *start_us, *end_us))
+        }
+
+        fn frame_range_for_timestamps(&self, start_us: u64, end_us: u64) -> Option<(usize, usize)> {
+            let start = self
+                .frames
+                .iter()
+                .position(|(_, _, frame_end)| *frame_end >= start_us)?;
+            let end = self
+                .frames
+                .iter()
+                .rposition(|(_, frame_start, _)| *frame_start <= end_us)?
+                + 1;
+            (start < end).then_some((start, end))
+        }
+
+        fn oldest_timestamp_us(&self) -> Option<u64> {
+            self.frames.first().map(|(_, start, _)| *start)
+        }
+    }
 
     #[derive(Default)]
     struct PublishCapture {
@@ -581,7 +573,7 @@ mod tests {
     }
 
     unsafe extern "C" fn frame_count(ctx: *const c_void) -> usize {
-        let store = unsafe { &*(ctx.cast::<EventStore>()) };
+        let store = unsafe { &*(ctx.cast::<TestEventStore>()) };
         store.frame_count()
     }
 
@@ -590,7 +582,7 @@ mod tests {
         index: usize,
         out_frame: *mut FfiEventFrame,
     ) -> bool {
-        let store = unsafe { &*(ctx.cast::<EventStore>()) };
+        let store = unsafe { &*(ctx.cast::<TestEventStore>()) };
         let Some(frame) = store.frame(index) else {
             return false;
         };
@@ -608,7 +600,7 @@ mod tests {
         out_start: *mut usize,
         out_end: *mut usize,
     ) -> bool {
-        let store = unsafe { &*(ctx.cast::<EventStore>()) };
+        let store = unsafe { &*(ctx.cast::<TestEventStore>()) };
         let Some((start, end)) = store.frame_range_for_timestamps(start_us, end_us) else {
             if !out_start.is_null() {
                 unsafe {
@@ -636,7 +628,7 @@ mod tests {
     }
 
     unsafe extern "C" fn oldest_timestamp_us(ctx: *const c_void) -> u64 {
-        let store = unsafe { &*(ctx.cast::<EventStore>()) };
+        let store = unsafe { &*(ctx.cast::<TestEventStore>()) };
         store.oldest_timestamp_us().unwrap_or(0)
     }
 
@@ -655,7 +647,6 @@ mod tests {
         let mut capture = PublishCapture::default();
         let mut context = FfiPluginContext {
             ctx: &mut capture as *mut _ as *mut c_void,
-            raw_events: FfiSlice::empty(),
             publish: publish_transient,
             get: get_missing,
             publish_persistent,
@@ -705,7 +696,6 @@ mod tests {
         let mut capture = PublishCapture::default();
         let mut ffi = FfiPluginContext {
             ctx: &mut capture as *mut _ as *mut c_void,
-            raw_events: FfiSlice::empty(),
             publish: publish_transient,
             get: get_missing,
             publish_persistent,
@@ -738,7 +728,7 @@ mod tests {
 
     #[test]
     fn event_store_handle_exposes_frame_based_queries() {
-        let mut store = EventStore::default();
+        let mut store = TestEventStore::default();
         store.push_frame(&[event(10, 1), event(20, 2)], 10, 20);
         store.push_frame(&[event(30, 3), event(40, 4)], 30, 40);
 
