@@ -1551,7 +1551,8 @@ dependencies = [
 [[package]]
 name = "evt3"
 version = "0.5.0"
-source = "git+https://github.com/muthmann/evt3.git?rev=1e06847abe911b4221991cfece1aee88cb6715a9#1e06847abe911b4221991cfece1aee88cb6715a9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2664623e288a1599815f0344774bdc9bba98e541dff2b219969aa8db3181ee60"
 dependencies = [
  "byteorder",
  "thiserror 1.0.69",

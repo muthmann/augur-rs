@@ -32,8 +32,7 @@ egui-wgpu = "0.35"
 egui-phosphor = "0.13"
 egui_extras = "0.35"
 egui_plot = "0.36"
-# Use an immutable upstream revision until 0.5.0 is available on crates.io.
-evt3-core = { package = "evt3", version = "0.5.0", git = "https://github.com/muthmann/evt3.git", rev = "1e06847abe911b4221991cfece1aee88cb6715a9", default-features = false }
+evt3-core = { package = "evt3", version = "0.5.0", default-features = false }
 hdf5 = { package = "hdf5-metno", version = "0.12.3" }
 rusb = { version = "0.9", features = ["vendored"] }
 serde = { version = "1", features = ["derive"] }
