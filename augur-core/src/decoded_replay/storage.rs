@@ -88,6 +88,17 @@ enum Backend {
         reads: u64,
         bytes: u64,
     },
+    #[cfg(feature = "hdf5")]
+    Hdf5Columnar {
+        t: hdf5::Dataset,
+        x: hdf5::Dataset,
+        y: hdf5::Dataset,
+        p: hdf5::Dataset,
+        t_offset: i64,
+        path: PathBuf,
+        reads: u64,
+        bytes: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -392,7 +403,9 @@ impl Backend {
                 (reader.get_ref().reads, reader.get_ref().bytes)
             }
             #[cfg(feature = "hdf5")]
-            Self::Hdf5 { reads, bytes, .. } => (*reads, *bytes),
+            Self::Hdf5 { reads, bytes, .. } | Self::Hdf5Columnar { reads, bytes, .. } => {
+                (*reads, *bytes)
+            }
         }
     }
 
@@ -513,6 +526,67 @@ impl Backend {
                     events.push(decode_hdf5_event(event, path)?);
                 }
             }
+            #[cfg(feature = "hdf5")]
+            Self::Hdf5Columnar {
+                t,
+                x,
+                y,
+                p,
+                t_offset,
+                path,
+                reads,
+                bytes,
+            } => {
+                let ts = t.read_slice_1d::<i64, _>(start..end).map_err(|error| {
+                    CameraError::Config(format!(
+                        "hdf5 replay file {} failed to read events/t: {error}",
+                        path.display()
+                    ))
+                })?;
+                let xs = x.read_slice_1d::<u16, _>(start..end).map_err(|error| {
+                    CameraError::Config(format!(
+                        "hdf5 replay file {} failed to read events/x: {error}",
+                        path.display()
+                    ))
+                })?;
+                let ys = y.read_slice_1d::<u16, _>(start..end).map_err(|error| {
+                    CameraError::Config(format!(
+                        "hdf5 replay file {} failed to read events/y: {error}",
+                        path.display()
+                    ))
+                })?;
+                let ps = p.read_slice_1d::<i8, _>(start..end).map_err(|error| {
+                    CameraError::Config(format!(
+                        "hdf5 replay file {} failed to read events/p: {error}",
+                        path.display()
+                    ))
+                })?;
+                *reads += 4;
+                *bytes += (ts.len() * std::mem::size_of::<i64>()
+                    + xs.len() * std::mem::size_of::<u16>()
+                    + ys.len() * std::mem::size_of::<u16>()
+                    + ps.len() * std::mem::size_of::<i8>()) as u64;
+                for (((raw_t, raw_x), raw_y), raw_p) in ts
+                    .into_iter()
+                    .zip(xs.into_iter())
+                    .zip(ys.into_iter())
+                    .zip(ps.into_iter())
+                {
+                    let shifted = i128::from(raw_t) + i128::from(*t_offset);
+                    let timestamp = u64::try_from(shifted).map_err(|_| {
+                        CameraError::Config(format!(
+                            "hdf5 replay file {} contains negative shifted timestamp {shifted}",
+                            path.display()
+                        ))
+                    })?;
+                    events.push(CdEvent {
+                        x: raw_x,
+                        y: raw_y,
+                        polarity: raw_p > 0,
+                        timestamp,
+                    });
+                }
+            }
         }
         if events
             .windows(2)
@@ -600,6 +674,21 @@ fn open_with_limit(
         return Err(CameraError::Config(
             "HDF5 replay support is not compiled in; rebuild with `--features hdf5`".into(),
         ));
+    }
+    match extension.as_str() {
+        "dat" => {
+            let (events, width, height) = crate::formats::dat::parse_dat(path, cancelled)?;
+            return Ok((events.into(), width, height));
+        }
+        "es" => {
+            let (events, width, height) = crate::formats::es::parse_es(path, cancelled)?;
+            return Ok((events.into(), width, height));
+        }
+        "aedat4" => {
+            let (events, width, height) = crate::formats::aedat4::parse_aedat4(path, cancelled)?;
+            return Ok((events.into(), width, height));
+        }
+        _ => {}
     }
     let size = path.metadata()?.len();
     if size <= eager_bytes {
@@ -838,6 +927,44 @@ fn decode_hdf5_event(raw: RawHdf5CdEvent, path: &Path) -> Result<CdEvent> {
 }
 
 #[cfg(feature = "hdf5")]
+fn parse_hdf5_columnar_dims(file: &hdf5::File) -> Option<(u32, u32)> {
+    let read_pair = |container: &hdf5::Location| -> Option<(u32, u32)> {
+        if let (Ok(w), Ok(h)) = (
+            container.attr("width").and_then(|a| a.read_scalar::<u32>()),
+            container
+                .attr("height")
+                .and_then(|a| a.read_scalar::<u32>()),
+        ) {
+            return Some((w, h));
+        }
+        None
+    };
+    read_pair(file).or_else(|| file.group("events").ok().and_then(|g| read_pair(&g)))
+}
+
+#[cfg(feature = "hdf5")]
+fn read_hdf5_t_offset(file: &hdf5::File) -> i64 {
+    if let Ok(ds) = file.dataset("t_offset") {
+        if let Ok(val) = ds.read_scalar::<i64>() {
+            return val;
+        }
+    }
+    if let Ok(attr) = file.attr("t_offset") {
+        if let Ok(val) = attr.read_scalar::<i64>() {
+            return val;
+        }
+    }
+    if let Ok(group) = file.group("events") {
+        if let Ok(attr) = group.attr("t_offset") {
+            if let Ok(val) = attr.read_scalar::<i64>() {
+                return val;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(feature = "hdf5")]
 fn open_hdf5(
     path: &Path,
     cancelled: &AtomicBool,
@@ -849,23 +976,75 @@ fn open_hdf5(
             path.display()
         ))
     })?;
-    let geometry = parse_hdf5_geometry(&file, path)?;
-    let dataset = file.dataset("CD/events").map_err(|error| {
-        CameraError::Config(format!(
-            "hdf5 replay file {} is missing CD/events: {error}",
-            path.display()
-        ))
-    })?;
-    if dataset.ndim() != 1 {
-        return Err(CameraError::Config(
-            "hdf5 CD/events must be one dimensional".into(),
-        ));
-    }
-    let len = dataset.size();
-    let native_chunk = dataset
-        .chunk()
-        .and_then(|shape| shape.first().copied())
-        .unwrap_or(PAGE_EVENTS);
+    let geometry = parse_hdf5_geometry(&file, path)?.or_else(|| parse_hdf5_columnar_dims(&file));
+    let (mut backend, len, native_chunk, is_compound) =
+        if let Ok(dataset) = file.dataset("CD/events") {
+            if dataset.ndim() != 1 {
+                return Err(CameraError::Config(
+                    "hdf5 CD/events must be one dimensional".into(),
+                ));
+            }
+            let len = dataset.size();
+            let native_chunk = dataset
+                .chunk()
+                .and_then(|shape| shape.first().copied())
+                .unwrap_or(PAGE_EVENTS);
+            (
+                Backend::Hdf5 {
+                    dataset,
+                    path: path.to_owned(),
+                    reads: 0,
+                    bytes: 0,
+                },
+                len,
+                native_chunk,
+                true,
+            )
+        } else if let (Ok(t), Ok(x), Ok(y), Ok(p)) = (
+            file.dataset("events/t"),
+            file.dataset("events/x"),
+            file.dataset("events/y"),
+            file.dataset("events/p"),
+        ) {
+            if t.ndim() != 1 || x.ndim() != 1 || y.ndim() != 1 || p.ndim() != 1 {
+                return Err(CameraError::Config(format!(
+                    "hdf5 replay file {} events/{{t,x,y,p}} datasets must be one dimensional",
+                    path.display()
+                )));
+            }
+            let len = t.size();
+            if x.size() != len || y.size() != len || p.size() != len {
+                return Err(CameraError::Config(format!(
+                    "hdf5 replay file {} events/{{t,x,y,p}} datasets must have equal length",
+                    path.display()
+                )));
+            }
+            let native_chunk = t
+                .chunk()
+                .and_then(|shape| shape.first().copied())
+                .unwrap_or(PAGE_EVENTS);
+            let t_offset = read_hdf5_t_offset(&file);
+            (
+                Backend::Hdf5Columnar {
+                    t,
+                    x,
+                    y,
+                    p,
+                    t_offset,
+                    path: path.to_owned(),
+                    reads: 0,
+                    bytes: 0,
+                },
+                len,
+                native_chunk,
+                false,
+            )
+        } else {
+            return Err(CameraError::Config(format!(
+                "hdf5 replay file {} must contain either CD/events or events/{{t,x,y,p}}",
+                path.display()
+            )));
+        };
     // Match compressed native chunks when they fit the decoded cache budget.
     let page_events = if native_chunk > 0 && native_chunk <= CACHE_EVENTS {
         PAGE_EVENTS
@@ -874,12 +1053,6 @@ fn open_hdf5(
             .min(CACHE_EVENTS)
     } else {
         PAGE_EVENTS
-    };
-    let mut backend = Backend::Hdf5 {
-        dataset,
-        path: path.to_owned(),
-        reads: 0,
-        bytes: 0,
     };
     let eager = len as u64 <= eager_bytes / std::mem::size_of::<CdEvent>() as u64;
     let mut events = Vec::new();
@@ -915,41 +1088,69 @@ fn open_hdf5(
             first = Some(backend.probe_event(0, cancelled)?);
             last = Some(backend.probe_event(len - 1, cancelled)?);
         }
-        if let Ok(indexes) = file.dataset("CD/indexes") {
-            if indexes.ndim() != 1 {
-                return Err(CameraError::Config(
-                    "hdf5 CD/indexes must be one dimensional".into(),
-                ));
-            }
-            let offset = match indexes.attr("offset") {
-                Ok(attr) => attr.read_scalar::<i64>().map_err(|error| {
-                    CameraError::Config(format!("hdf5 index offset is unreadable: {error}"))
-                })?,
-                Err(_) => 0,
-            };
-            let index_stride = indexes.size().div_ceil(MAX_INDEX_ENTRIES).max(1);
-            for position in (0..indexes.size()).step_by(index_stride) {
-                check_cancel(cancelled)?;
-                let raw = indexes
-                    .read_slice_1d::<Hdf5Index, _>(position..position + 1)
-                    .map_err(|error| {
-                        CameraError::Config(format!("hdf5 CD/indexes read failed: {error}"))
-                    })?;
-                let raw = &raw[0];
-                let timestamp = i128::from(raw.ts) - i128::from(offset);
-                if let (Ok(event), Ok(timestamp)) =
-                    (usize::try_from(raw.id), u64::try_from(timestamp))
-                {
-                    if event < len
-                        && index.last().is_none_or(|entry: &IndexEntry| {
-                            entry.event < event && entry.timestamp <= timestamp
-                        })
+        if is_compound {
+            if let Ok(indexes) = file.dataset("CD/indexes") {
+                if indexes.ndim() != 1 {
+                    return Err(CameraError::Config(
+                        "hdf5 CD/indexes must be one dimensional".into(),
+                    ));
+                }
+                let offset = match indexes.attr("offset") {
+                    Ok(attr) => attr.read_scalar::<i64>().map_err(|error| {
+                        CameraError::Config(format!("hdf5 index offset is unreadable: {error}"))
+                    })?,
+                    Err(_) => 0,
+                };
+                let index_stride = indexes.size().div_ceil(MAX_INDEX_ENTRIES).max(1);
+                for position in (0..indexes.size()).step_by(index_stride) {
+                    check_cancel(cancelled)?;
+                    let raw = indexes
+                        .read_slice_1d::<Hdf5Index, _>(position..position + 1)
+                        .map_err(|error| {
+                            CameraError::Config(format!("hdf5 CD/indexes read failed: {error}"))
+                        })?;
+                    let raw = &raw[0];
+                    let timestamp = i128::from(raw.ts) - i128::from(offset);
+                    if let (Ok(event), Ok(timestamp)) =
+                        (usize::try_from(raw.id), u64::try_from(timestamp))
                     {
-                        index.push(IndexEntry {
-                            event,
-                            timestamp,
-                            byte: 0,
-                        });
+                        if event < len
+                            && index.last().is_none_or(|entry: &IndexEntry| {
+                                entry.event < event && entry.timestamp <= timestamp
+                            })
+                        {
+                            index.push(IndexEntry {
+                                event,
+                                timestamp,
+                                byte: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if let Ok(ms_to_idx) = file.dataset("ms_to_idx") {
+            if ms_to_idx.ndim() == 1 && ms_to_idx.size() > 0 {
+                let stride = ms_to_idx.size().div_ceil(MAX_INDEX_ENTRIES).max(1);
+                for ms in (0..ms_to_idx.size()).step_by(stride) {
+                    check_cancel(cancelled)?;
+                    let raw = ms_to_idx
+                        .read_slice_1d::<u64, _>(ms..ms + 1)
+                        .map_err(|error| {
+                            CameraError::Config(format!("hdf5 ms_to_idx read failed: {error}"))
+                        })?;
+                    let event = raw[0] as usize;
+                    if event < len && index.last().is_none_or(|entry| entry.event < event) {
+                        let timestamp = backend.probe_event(event, cancelled)?.timestamp;
+                        if index
+                            .last()
+                            .is_none_or(|entry| entry.timestamp <= timestamp)
+                        {
+                            index.push(IndexEntry {
+                                event,
+                                timestamp,
+                                byte: 0,
+                            });
+                        }
                     }
                 }
             }
@@ -1400,6 +1601,90 @@ mod tests {
             }
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[cfg(feature = "hdf5")]
+    #[test]
+    fn columnar_dsec_hdf5_with_t_offset_and_ms_to_idx_opens_and_seeks() {
+        let path = temp_path("h5");
+        let expected = events(PAGE_EVENTS * 2 + 13);
+        let t_offset = 500_i64;
+        let ts_raw: Vec<i64> = expected
+            .iter()
+            .map(|e| e.timestamp as i64 - t_offset)
+            .collect();
+        let xs: Vec<u16> = expected.iter().map(|e| e.x).collect();
+        let ys: Vec<u16> = expected.iter().map(|e| e.y).collect();
+        let ps: Vec<i8> = expected
+            .iter()
+            .map(|e| if e.polarity { 1 } else { -1 })
+            .collect();
+
+        let file = hdf5::File::create(&path).unwrap();
+        file.new_attr::<u32>()
+            .shape(())
+            .create("width")
+            .unwrap()
+            .write_scalar(&320_u32)
+            .unwrap();
+        file.new_attr::<u32>()
+            .shape(())
+            .create("height")
+            .unwrap()
+            .write_scalar(&240_u32)
+            .unwrap();
+        file.new_dataset_builder()
+            .with_data(&[t_offset])
+            .shape(())
+            .create("t_offset")
+            .unwrap();
+        let group = file.create_group("events").unwrap();
+        group
+            .new_dataset_builder()
+            .with_data(&ts_raw)
+            .chunk((2048,))
+            .deflate(1)
+            .create("t")
+            .unwrap();
+        group
+            .new_dataset_builder()
+            .with_data(&xs)
+            .chunk((2048,))
+            .deflate(1)
+            .create("x")
+            .unwrap();
+        group
+            .new_dataset_builder()
+            .with_data(&ys)
+            .chunk((2048,))
+            .deflate(1)
+            .create("y")
+            .unwrap();
+        group
+            .new_dataset_builder()
+            .with_data(&ps)
+            .chunk((2048,))
+            .deflate(1)
+            .create("p")
+            .unwrap();
+        let ms_to_idx: Vec<u64> = vec![0, (expected.len() / 2) as u64];
+        file.new_dataset_builder()
+            .with_data(&ms_to_idx)
+            .create("ms_to_idx")
+            .unwrap();
+        drop(file);
+
+        let (data, width, height) = open_with_limit(&path, &AtomicBool::new(false), 0).unwrap();
+        assert_eq!((width, height), (320, 240));
+        assert!(data.is_file_backed());
+        assert!(data.cache_stats().index_entries > 0);
+        assert_eq!(data.read_events(0, data.len()).unwrap(), expected);
+        let mid_ts = expected[expected.len() / 2].timestamp;
+        let chunk = data
+            .fetch_range(mid_ts, mid_ts + 5, &AtomicBool::new(false))
+            .unwrap();
+        assert!(!chunk.events.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(feature = "hdf5")]

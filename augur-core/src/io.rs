@@ -14,6 +14,7 @@ use crate::{
         DecodedEventData, DecodedEventFileCamera, DecodedReplayEventSource,
         PACKED_EVENT_RECORD_BYTES,
     },
+    formats::{aedat4::probe_aedat4, dat::probe_dat, es::probe_es},
     pipeline::{
         spawn_batch_pipeline, spawn_pipeline, Evt3CorePreviewDecoder, PipelineController,
         PipelineOptions,
@@ -216,7 +217,10 @@ impl EventFormatRegistry {
             registry.register(DecodedCsvFormat);
             registry.register(DecodedBinFormat);
             registry.register(DecodedNpyFormat);
-            registry.register(PropheseeHdf5Format);
+            registry.register(DatFormat);
+            registry.register(EventStreamFormat);
+            registry.register(Aedat4Format);
+            registry.register(Hdf5Format);
             registry
         })
     }
@@ -685,9 +689,156 @@ impl EventFileFormat for DecodedNpyFormat {
     }
 }
 
-struct PropheseeHdf5Format;
+struct DatFormat;
 
-impl EventFileFormat for PropheseeHdf5Format {
+impl EventFileFormat for DatFormat {
+    fn id(&self) -> &'static str {
+        "dat"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Prophesee DAT v2"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["dat"]
+    }
+
+    fn seek_capability(&self) -> SeekCapability {
+        SeekCapability::ExactTimestamp
+    }
+
+    fn probe(&self, path: &Path, header_bytes: &[u8]) -> ProbeConfidence {
+        if probe_dat(header_bytes) {
+            return ProbeConfidence::MagicMatched;
+        }
+        if extension_matches(path, self.extensions()) {
+            ProbeConfidence::ExtensionOnly
+        } else {
+            ProbeConfidence::None
+        }
+    }
+
+    fn open_reader(
+        &self,
+        path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Box<dyn EventReader>> {
+        open_decoded_reader(path, cancel)
+    }
+
+    fn open_replay_session(
+        &self,
+        path: &Path,
+        acq_time_ms: u64,
+        options: PipelineOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OpenedReplaySession> {
+        open_decoded_session(path, acq_time_ms, options, cancel)
+    }
+}
+
+struct EventStreamFormat;
+
+impl EventFileFormat for EventStreamFormat {
+    fn id(&self) -> &'static str {
+        "es"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Event Stream (.es)"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["es"]
+    }
+
+    fn seek_capability(&self) -> SeekCapability {
+        SeekCapability::ExactTimestamp
+    }
+
+    fn probe(&self, path: &Path, header_bytes: &[u8]) -> ProbeConfidence {
+        if probe_es(header_bytes) {
+            return ProbeConfidence::MagicMatched;
+        }
+        if extension_matches(path, self.extensions()) {
+            ProbeConfidence::ExtensionOnly
+        } else {
+            ProbeConfidence::None
+        }
+    }
+
+    fn open_reader(
+        &self,
+        path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Box<dyn EventReader>> {
+        open_decoded_reader(path, cancel)
+    }
+
+    fn open_replay_session(
+        &self,
+        path: &Path,
+        acq_time_ms: u64,
+        options: PipelineOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OpenedReplaySession> {
+        open_decoded_session(path, acq_time_ms, options, cancel)
+    }
+}
+
+struct Aedat4Format;
+
+impl EventFileFormat for Aedat4Format {
+    fn id(&self) -> &'static str {
+        "aedat4"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "AEDAT 4.0"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["aedat4"]
+    }
+
+    fn seek_capability(&self) -> SeekCapability {
+        SeekCapability::ExactTimestamp
+    }
+
+    fn probe(&self, path: &Path, header_bytes: &[u8]) -> ProbeConfidence {
+        if probe_aedat4(header_bytes) {
+            return ProbeConfidence::MagicMatched;
+        }
+        if extension_matches(path, self.extensions()) {
+            ProbeConfidence::ExtensionOnly
+        } else {
+            ProbeConfidence::None
+        }
+    }
+
+    fn open_reader(
+        &self,
+        path: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Box<dyn EventReader>> {
+        open_decoded_reader(path, cancel)
+    }
+
+    fn open_replay_session(
+        &self,
+        path: &Path,
+        acq_time_ms: u64,
+        options: PipelineOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OpenedReplaySession> {
+        open_decoded_session(path, acq_time_ms, options, cancel)
+    }
+}
+
+struct Hdf5Format;
+
+impl EventFileFormat for Hdf5Format {
     fn id(&self) -> &'static str {
         "hdf5"
     }
@@ -777,7 +928,7 @@ mod tests {
         let registry = EventFormatRegistry::default_registry();
         assert_eq!(
             registry.supported_read_extensions(),
-            vec!["raw", "csv", "bin", "npy", "h5", "hdf5"]
+            vec!["raw", "csv", "bin", "npy", "dat", "es", "aedat4", "h5", "hdf5"]
         );
 
         let raw = temp_path("raw");
@@ -800,6 +951,46 @@ mod tests {
             ProbeConfidence::MagicMatched
         );
         fs::remove_file(csv).unwrap();
+
+        let mut batch = EventBatch::default();
+        let dat = temp_path("dat");
+        let mut dat_bytes =
+            b"% Data file containing CD events\n% Version 2\n% Width 32\n% Height 24\n".to_vec();
+        dat_bytes.extend_from_slice(&[12, 8]);
+        dat_bytes.extend_from_slice(&100_u32.to_le_bytes());
+        dat_bytes.extend_from_slice(&(1_u32 | (2_u32 << 14) | (1_u32 << 28)).to_le_bytes());
+        fs::write(&dat, dat_bytes).unwrap();
+        let fmt = registry.resolve(&dat).expect("resolve dat");
+        assert_eq!(fmt.id(), "dat");
+        assert_eq!(
+            fmt.probe(&dat, &read_header_prefix(&dat).unwrap()),
+            ProbeConfidence::MagicMatched
+        );
+        let mut reader = registry.open_reader(&dat, None).expect("open dat reader");
+        assert!(reader.read_next_batch(8, &mut batch).expect("dat batch"));
+        assert_eq!(batch.events, vec![CompactEvent::new(1, 2, 100, 1)]);
+        fs::remove_file(dat).unwrap();
+
+        let es = temp_path("es");
+        let mut es_bytes = Vec::new();
+        es_bytes.extend_from_slice(b"Event Stream");
+        es_bytes.extend_from_slice(&[2, 0, 0, 1]);
+        es_bytes.extend_from_slice(&32_u16.to_le_bytes());
+        es_bytes.extend_from_slice(&24_u16.to_le_bytes());
+        es_bytes.push((50 << 1) | 1);
+        es_bytes.extend_from_slice(&4_u16.to_le_bytes());
+        es_bytes.extend_from_slice(&5_u16.to_le_bytes());
+        fs::write(&es, es_bytes).unwrap();
+        let fmt = registry.resolve(&es).expect("resolve es");
+        assert_eq!(fmt.id(), "es");
+        assert_eq!(
+            fmt.probe(&es, &read_header_prefix(&es).unwrap()),
+            ProbeConfidence::MagicMatched
+        );
+        let mut reader = registry.open_reader(&es, None).expect("open es reader");
+        assert!(reader.read_next_batch(8, &mut batch).expect("es batch"));
+        assert_eq!(batch.events, vec![CompactEvent::new(4, 5, 50, 1)]);
+        fs::remove_file(es).unwrap();
     }
 
     #[test]
@@ -826,6 +1017,45 @@ mod tests {
         assert_eq!(batch.events, vec![CompactEvent::new(3, 4, 200, 1)]);
         assert!(!reader.read_next_batch(8, &mut batch).expect("csv eof"));
         fs::remove_file(csv).unwrap();
+
+        let dat = temp_path("dat");
+        let mut dat_bytes =
+            b"% Data file containing CD events\n% Version 2\n% Width 32\n% Height 24\n".to_vec();
+        dat_bytes.extend_from_slice(&[12, 8]);
+        dat_bytes.extend_from_slice(&100_u32.to_le_bytes());
+        dat_bytes.extend_from_slice(&(1_u32 | (2_u32 << 14) | (1_u32 << 28)).to_le_bytes());
+        fs::write(&dat, dat_bytes).unwrap();
+        let fmt = registry.resolve(&dat).expect("resolve dat");
+        assert_eq!(fmt.id(), "dat");
+        assert_eq!(
+            fmt.probe(&dat, &read_header_prefix(&dat).unwrap()),
+            ProbeConfidence::MagicMatched
+        );
+        let mut reader = registry.open_reader(&dat, None).expect("open dat reader");
+        assert!(reader.read_next_batch(8, &mut batch).expect("dat batch"));
+        assert_eq!(batch.events, vec![CompactEvent::new(1, 2, 100, 1)]);
+        fs::remove_file(dat).unwrap();
+
+        let es = temp_path("es");
+        let mut es_bytes = Vec::new();
+        es_bytes.extend_from_slice(b"Event Stream");
+        es_bytes.extend_from_slice(&[2, 0, 0, 1]);
+        es_bytes.extend_from_slice(&32_u16.to_le_bytes());
+        es_bytes.extend_from_slice(&24_u16.to_le_bytes());
+        es_bytes.push((50 << 1) | 1);
+        es_bytes.extend_from_slice(&4_u16.to_le_bytes());
+        es_bytes.extend_from_slice(&5_u16.to_le_bytes());
+        fs::write(&es, es_bytes).unwrap();
+        let fmt = registry.resolve(&es).expect("resolve es");
+        assert_eq!(fmt.id(), "es");
+        assert_eq!(
+            fmt.probe(&es, &read_header_prefix(&es).unwrap()),
+            ProbeConfidence::MagicMatched
+        );
+        let mut reader = registry.open_reader(&es, None).expect("open es reader");
+        assert!(reader.read_next_batch(8, &mut batch).expect("es batch"));
+        assert_eq!(batch.events, vec![CompactEvent::new(4, 5, 50, 1)]);
+        fs::remove_file(es).unwrap();
     }
 
     #[test]
