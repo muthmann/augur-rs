@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+};
 
 use gethostname::gethostname;
 use serde::{Deserialize, Serialize};
@@ -223,6 +228,19 @@ impl RecordingSidecar {
         let encoded = toml::to_string_pretty(self)
             .map_err(|e| CameraError::Other(format!("failed to encode TOML: {e}")))?;
         fs::write(path, encoded)?;
+        Ok(())
+    }
+
+    pub fn save_new_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
+        let encoded = toml::to_string_pretty(self)
+            .map_err(|e| CameraError::Other(format!("failed to encode TOML: {e}")))?;
+        let path = path.as_ref();
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        if let Err(err) = file.write_all(encoded.as_bytes()) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err.into());
+        }
         Ok(())
     }
 }

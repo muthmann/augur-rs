@@ -1,4 +1,4 @@
-use std::{thread, time::Duration};
+use std::{collections::HashSet, thread, time::Duration};
 
 use augur_event_types::{CompactEvent, EventBatch, SensorGeometry};
 
@@ -8,6 +8,7 @@ use crate::{
         CameraParameterSchema, CameraStream, DeviceInfo, DigitalFilterCapabilities, OpenedCamera,
         PixelMaskCapabilities, SensorMonitoringCapabilities,
     },
+    config::CameraConfig,
     pipeline::EventBatchReader,
     CameraError, Result,
 };
@@ -24,11 +25,11 @@ const BATCH_STEP_US: u64 = 2_000;
 pub struct SimulatedCameraDriver;
 
 impl CameraDriver for SimulatedCameraDriver {
-    fn driver_id(&self) -> &'static str {
+    fn driver_id(&self) -> &str {
         "simulated"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Simulated Event Camera"
     }
 
@@ -118,17 +119,36 @@ struct SimulatedBatchReader {
     timestamp_us: u64,
     rng_state: u64,
     started: bool,
+    config: CameraConfig,
+    masked_pixels: HashSet<(u16, u16)>,
 }
 
 impl SimulatedBatchReader {
     fn new(width: u16, height: u16) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let config = CameraConfig {
+            roi: crate::config::RoiConfig::full_frame_for(width, height),
+            ..CameraConfig::default()
+        };
         Self {
-            width: width.max(1),
-            height: height.max(1),
+            width,
+            height,
             timestamp_us: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             started: false,
+            config,
+            masked_pixels: HashSet::new(),
         }
+    }
+
+    fn event_enabled(&self, x: u16, y: u16) -> bool {
+        let roi = self.config.roi;
+        let in_roi = u32::from(x) >= u32::from(roi.x)
+            && u32::from(y) >= u32::from(roi.y)
+            && u32::from(x) < u32::from(roi.x) + u32::from(roi.width)
+            && u32::from(y) < u32::from(roi.y) + u32::from(roi.height);
+        in_roi && !self.masked_pixels.contains(&(x, y))
     }
 
     fn next_u32(&mut self) -> u32 {
@@ -142,6 +162,18 @@ impl SimulatedBatchReader {
 }
 
 impl EventBatchReader for SimulatedBatchReader {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        config.validate(self.width, self.height)?;
+        let masked_pixels = config
+            .pixel_mask
+            .resolved_masked_pixels(self.width, self.height)?
+            .into_iter()
+            .collect();
+        self.config = config.clone();
+        self.masked_pixels = masked_pixels;
+        Ok(())
+    }
+
     fn start(&mut self) -> Result<()> {
         self.started = true;
         Ok(())
@@ -165,12 +197,23 @@ impl EventBatchReader for SimulatedBatchReader {
         let cos_a = phase.cos();
         let sin_a = phase.sin();
 
-        let steps = 48_usize;
-        out.events.reserve(steps * 2 + 24);
+        let activity = self.config.biases.get("activity_level").unwrap_or(0);
+        let activity_percent = (activity + 50).clamp(0, 100) as usize;
+        let noise = self.config.biases.get("noise_level").unwrap_or(0);
+        let noise_percent = (noise + 50).clamp(0, 100) as usize;
+        let steps = 48 * activity_percent / 50;
+        let spot_events = (16 * activity_percent / 50) as u16;
+        let noise_events = 8 * noise_percent / 50;
+        out.events
+            .reserve(steps * 2 + usize::from(spot_events) + noise_events);
 
         // Rotating contrast bar (leading ON edge, trailing OFF edge)
         for step in 0..steps {
-            let frac = (step as f64 / (steps - 1) as f64) * 2.0 - 1.0;
+            let frac = if steps == 1 {
+                0.0
+            } else {
+                (step as f64 / (steps - 1) as f64) * 2.0 - 1.0
+            };
             let px = cx + cos_a * radius * frac;
             let py = cy + sin_a * radius * frac;
             let nx = -sin_a * 2.0;
@@ -189,7 +232,7 @@ impl EventBatchReader for SimulatedBatchReader {
         // Orbiting bright/dark spot + sparse background noise
         let spot_x = cx + (phase * 1.7).cos() * (radius * 0.72);
         let spot_y = cy + (phase * 1.7).sin() * (radius * 0.72);
-        for k in 0..16_u16 {
+        for k in 0..spot_events {
             let a = f64::from(k) * (std::f64::consts::TAU / 16.0);
             let x = (spot_x + a.cos() * 10.0)
                 .round()
@@ -205,7 +248,7 @@ impl EventBatchReader for SimulatedBatchReader {
             ));
         }
 
-        for _ in 0..8 {
+        for _ in 0..noise_events {
             let x = (self.next_u32() % u32::from(self.width)) as u16;
             let y = (self.next_u32() % u32::from(self.height)) as u16;
             let p = (self.next_u32() & 1) as u8;
@@ -217,6 +260,8 @@ impl EventBatchReader for SimulatedBatchReader {
             ));
         }
 
+        out.events
+            .retain(|event| self.event_enabled(event.x, event.y));
         out.events.sort_by_key(|ev| ev.t_us);
         self.timestamp_us = self.timestamp_us.saturating_add(BATCH_STEP_US);
         Ok(true)
@@ -264,6 +309,77 @@ mod tests {
             }
             CameraStream::NativePackets { .. } => panic!("expected DecodedBatches stream"),
         }
+    }
+
+    #[test]
+    fn simulated_reader_reconfigures_activity_roi_and_pixel_mask() {
+        let mut control_reader = SimulatedBatchReader::new(64, 48);
+        let mut control = EventBatch::default();
+        control_reader.read_batch(&mut control).unwrap();
+        let masked = (control.events[0].x, control.events[0].y);
+        let masked_count = control
+            .events
+            .iter()
+            .filter(|event| (event.x, event.y) == masked)
+            .count();
+        assert!(masked_count > 0);
+
+        let mut reader = SimulatedBatchReader::new(64, 48);
+        let mut config = CameraConfig {
+            roi: crate::config::RoiConfig::full_frame_for(64, 48),
+            ..CameraConfig::default()
+        };
+        config.pixel_mask.masked_pixels.push(masked);
+        reader.configure(&config).unwrap();
+        let mut batch = EventBatch::default();
+        reader.read_batch(&mut batch).unwrap();
+        assert_eq!(batch.events.len(), control.events.len() - masked_count);
+        assert!(batch
+            .events
+            .iter()
+            .all(|event| (event.x, event.y) != masked));
+
+        control_reader.read_batch(&mut control).unwrap();
+        let roi_event = control
+            .events
+            .iter()
+            .find(|event| (event.x, event.y) != masked)
+            .expect("an unmasked control event");
+        let roi = (roi_event.x, roi_event.y);
+        let expected_roi_events = control
+            .events
+            .iter()
+            .filter(|event| (event.x, event.y) == roi)
+            .count();
+        config.roi = crate::config::RoiConfig {
+            x: roi.0,
+            y: roi.1,
+            width: 1,
+            height: 1,
+        };
+        reader.configure(&config).unwrap();
+        reader.read_batch(&mut batch).unwrap();
+        assert!(expected_roi_events > 0);
+        assert_eq!(batch.events.len(), expected_roi_events);
+        assert!(batch.events.iter().all(|event| (event.x, event.y) == roi));
+
+        config.roi = crate::config::RoiConfig::full_frame_for(64, 48);
+        config.pixel_mask.masked_pixels.clear();
+        config.biases.set("activity_level", -50);
+        reader.configure(&config).unwrap();
+        reader.read_batch(&mut batch).unwrap();
+        assert_eq!(batch.events.len(), 8, "noise remains independently active");
+
+        config.biases.set("activity_level", 0);
+        config.biases.set("noise_level", -50);
+        reader.configure(&config).unwrap();
+        reader.read_batch(&mut batch).unwrap();
+        assert_eq!(batch.events.len(), 112, "scene activity remains active");
+
+        config.biases.set("activity_level", -50);
+        reader.configure(&config).unwrap();
+        reader.read_batch(&mut batch).unwrap();
+        assert!(batch.events.is_empty());
     }
 
     #[test]

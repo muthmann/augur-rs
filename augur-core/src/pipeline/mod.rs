@@ -17,6 +17,7 @@ use crossbeam_channel::{bounded, select, Receiver, Sender};
 use crate::{
     camera::PacketStreamCamera,
     config::{CameraConfig, GlobalSettingsConfig},
+    formats::DecodedEventWriter,
     metadata::{RecordingMetadata, RecordingSidecar},
     CameraError, Result,
 };
@@ -45,9 +46,10 @@ use stream_loop::{
     UsbBuffer,
 };
 use telemetry::{
-    poll_sensor_monitoring, poll_sensor_telemetry, prepare_sensor_telemetry_writer,
-    write_sensor_telemetry_sample, SensorMonitoringState, SensorTelemetrySample,
-    SensorTelemetrySchedule, SENSOR_TELEMETRY_QUEUE_CAPACITY,
+    poll_sensor_monitoring, poll_sensor_monitoring_with, poll_sensor_telemetry,
+    poll_sensor_telemetry_with, prepare_sensor_telemetry_writer, run_sensor_telemetry_writer,
+    SensorMonitoringState, SensorTelemetrySample, SensorTelemetrySchedule,
+    SENSOR_TELEMETRY_QUEUE_CAPACITY,
 };
 
 pub const BUF_SIZE: usize = 65_536;
@@ -202,9 +204,9 @@ impl PipelineController {
     }
 
     /// Latest sensor monitoring readback, or `None` until the first successful
-    /// poll after [`Self::sensor_monitoring_needed`] was set. Always `None` for
-    /// sources whose camera runs inline on the stream thread — polling there
-    /// would pause packet reads and cost recorded events.
+    /// poll after [`Self::sensor_monitoring_needed`] was set. Native inline
+    /// packet cameras do not poll on their stream thread; decoded batch readers
+    /// poll between batches where their contract permits it.
     pub fn sensor_monitoring(&self) -> Option<SensorMonitoringSnapshot> {
         let now = Instant::now();
         self.sensor_monitoring
@@ -315,30 +317,113 @@ where
     R: EventBatchReader + 'static,
 {
     initial_config.validate(options.sensor_width, options.sensor_height)?;
-    if options.output_path.is_some() {
+    if options.sensor_telemetry.is_some() && options.output_path.is_none() {
         return Err(CameraError::Config(
-            "decoded batch pipeline does not write raw EVT3 recordings".into(),
+            "sensor telemetry requires a recording output path".into(),
         ));
     }
-    if options.sensor_telemetry.is_some() {
+    if options.sensor_telemetry.is_some_and(|options| {
+        options.illumination_interval.is_zero() || options.slow_interval.is_zero()
+    }) {
         return Err(CameraError::Config(
-            "sensor telemetry requires a camera with an independent control thread".into(),
+            "sensor telemetry intervals must be greater than zero".into(),
         ));
     }
 
     let PipelineOptions {
+        output_path,
         sensor_width,
         sensor_height,
+        disk_writer_buffer_bytes,
         event_ring_capacity_events,
         plugin_event_history,
+        sensor_telemetry,
+        metadata,
         ..
     } = options;
+    let sensor_telemetry_path = sensor_telemetry
+        .and(output_path.as_deref())
+        .and_then(sensor_telemetry_path);
+    let mut recording_metadata = metadata.unwrap_or_default();
+    if let (Some(options), Some(path)) = (sensor_telemetry, sensor_telemetry_path.as_ref()) {
+        recording_metadata.extra.insert(
+            "sensor_monitoring_file".into(),
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        recording_metadata.extra.insert(
+            "sensor_monitoring_clock".into(),
+            "host_monotonic_with_raw_data_offset_bracket".into(),
+        );
+        recording_metadata.extra.insert(
+            "sensor_monitoring_illumination_hz".into(),
+            format!("{:.6}", 1.0 / options.illumination_interval.as_secs_f64()),
+        );
+        recording_metadata.extra.insert(
+            "sensor_monitoring_slow_hz".into(),
+            format!("{:.6}", 1.0 / options.slow_interval.as_secs_f64()),
+        );
+    }
+
+    let mut decoded_writer = match output_path.as_deref() {
+        Some(path) => match DecodedEventWriter::create(
+            path,
+            sensor_width,
+            sensor_height,
+            disk_writer_buffer_bytes,
+        ) {
+            Ok(writer) => Some(writer),
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    let sensor_telemetry_writer = match sensor_telemetry_path.as_deref() {
+        Some(path) => match prepare_sensor_telemetry_writer(path) {
+            Ok(writer) => Some(writer),
+            Err(err) => {
+                drop(decoded_writer);
+                if let Some(path) = output_path.as_deref() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+    let mut recording_sidecar = None;
+    if let Some(ref output_path) = output_path {
+        if let Some(config_path) = recording_config_path(output_path) {
+            if let Err(err) =
+                RecordingSidecar::new(initial_config.clone(), recording_metadata.clone())
+                    .save_new_to_path(&config_path)
+            {
+                drop(decoded_writer);
+                drop(sensor_telemetry_writer);
+                let _ = std::fs::remove_file(output_path);
+                if let Some(path) = sensor_telemetry_path.as_deref() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
+            }
+            recording_sidecar = Some(RecordingSidecarState {
+                path: config_path,
+                config: initial_config.clone(),
+                metadata: recording_metadata,
+            });
+        }
+    }
 
     let (preview_shutdown_tx, _preview_shutdown_rx) = bounded::<()>(1);
     let (frame_tx, frame_rx) = bounded::<PreviewFrame>(PREVIEW_FRAME_QUEUE_CAPACITY);
-    let (settings_tx, _settings_rx) = bounded::<CameraConfig>(8);
-    let (tracked_settings_tx, _tracked_settings_rx) = bounded::<CameraSettingsUpdate>(8);
+    let (settings_tx, settings_rx) = bounded::<CameraConfig>(8);
+    let (tracked_settings_tx, tracked_settings_rx) = bounded::<CameraSettingsUpdate>(8);
     let (error_tx, error_rx) = bounded::<String>(32);
+    let (sensor_telemetry_tx, sensor_telemetry_rx) = sensor_telemetry_writer
+        .as_ref()
+        .map(|_| bounded::<SensorTelemetrySample>(SENSOR_TELEMETRY_QUEUE_CAPACITY))
+        .unzip();
 
     let acq_time_us = Arc::new(AtomicU64::new(
         initial_config
@@ -351,7 +436,10 @@ where
     let sensor_monitoring_needed = Arc::new(AtomicBool::new(false));
     let next_configuration_generation = Arc::new(AtomicU64::new(0));
     let sensor_monitoring = Arc::new(Mutex::new(None::<SensorMonitoringState>));
-    let sensor_telemetry_state = Arc::new(Mutex::new(SensorTelemetrySnapshot::default()));
+    let sensor_telemetry_state = Arc::new(Mutex::new(SensorTelemetrySnapshot {
+        output_path: sensor_telemetry_path,
+        ..SensorTelemetrySnapshot::default()
+    }));
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Mutex::new(PipelineStatsInner::new()));
     let event_source = LiveEventSource::with_capacity(event_ring_capacity_events);
@@ -364,14 +452,42 @@ where
         )
     });
 
+    let sensor_telemetry_thread =
+        sensor_telemetry_writer
+            .zip(sensor_telemetry_rx)
+            .map(|(writer, sample_rx)| {
+                let telemetry_state = Arc::clone(&sensor_telemetry_state);
+                thread::spawn(move || {
+                    run_sensor_telemetry_writer(writer, sample_rx, telemetry_state);
+                })
+            });
+
     let stop_worker = Arc::clone(&stop);
     let stats_worker = Arc::clone(&stats);
     let acq_worker = Arc::clone(&acq_time_us);
     let raw_events_worker = Arc::clone(&raw_events_needed);
     let error_worker = error_tx.clone();
     let event_source_worker = event_source.clone();
+    let monitoring_needed = Arc::clone(&sensor_monitoring_needed);
+    let monitoring_state = Arc::clone(&sensor_monitoring);
+    let telemetry_state = Arc::clone(&sensor_telemetry_state);
+    let configuration_generation_counter = Arc::clone(&next_configuration_generation);
 
     let worker_thread = thread::spawn(move || {
+        let mut telemetry_schedule =
+            sensor_telemetry.map(|options| SensorTelemetrySchedule::new(options, Instant::now()));
+        if let Err(err) = reader.configure(&initial_config) {
+            report_pipeline_error(
+                &error_worker,
+                &stop_worker,
+                "stream",
+                format!("initial batch stream configure failed: {err}"),
+            );
+            if let Some(writer) = decoded_writer.take() {
+                finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
+            }
+            return;
+        }
         if let Err(err) = reader.start() {
             report_pipeline_error(
                 &error_worker,
@@ -379,6 +495,9 @@ where
                 "stream",
                 format!("batch stream start failed: {err}"),
             );
+            if let Some(writer) = decoded_writer.take() {
+                finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
+            }
             return;
         }
 
@@ -386,7 +505,7 @@ where
             sensor_width,
             sensor_height,
             frame_tx,
-            stats_worker,
+            Arc::clone(&stats_worker),
             event_source_worker,
             None,
             acq_worker,
@@ -394,12 +513,63 @@ where
         );
         let mut batch = EventBatch::default();
         let mut cd_events = Vec::<CdEvent>::with_capacity(4_096);
+        let mut last_monitoring_poll = None;
+        let mut configuration_generation = 0;
 
         while !stop_worker.load(Ordering::Relaxed) {
+            {
+                let mut apply_config =
+                    |config: &CameraConfig, generation: u64| match reader.configure(config) {
+                        Ok(()) => {
+                            configuration_generation = generation;
+                            if let Some(schedule) = telemetry_schedule.as_mut() {
+                                schedule.force_bias_readback();
+                            }
+                            last_monitoring_poll = None;
+                        }
+                        Err(err) => {
+                            let _ = error_worker
+                                .try_send(format!("stream: runtime reconfigure failed: {err}"));
+                        }
+                    };
+                for update in tracked_settings_rx.try_iter() {
+                    apply_config(&update.config, update.generation);
+                }
+                for config in settings_rx.try_iter() {
+                    let generation = configuration_generation_counter
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1);
+                    apply_config(&config, generation);
+                }
+            }
+
             match reader.read_batch(&mut batch) {
                 Ok(true) => {
                     cd_events.clear();
                     cd_events.extend(batch.events.iter().copied().map(CdEvent::from));
+                    if let Some(writer) = decoded_writer.as_mut() {
+                        let write_started = Instant::now();
+                        let write_result = writer.write_batch(&cd_events);
+                        if let Ok(mut stats) = stats_worker.lock() {
+                            stats.record_disk_write_time(write_started.elapsed());
+                        }
+                        match write_result {
+                            Ok(bytes) => {
+                                if let Ok(mut stats) = stats_worker.lock() {
+                                    stats.record_written_bytes(Instant::now(), bytes as u64);
+                                }
+                            }
+                            Err(err) => {
+                                report_pipeline_error(
+                                    &error_worker,
+                                    &stop_worker,
+                                    "disk",
+                                    format!("failed writing decoded events: {err}"),
+                                );
+                                break;
+                            }
+                        }
+                    }
                     accumulator.push_cd_and_triggers(&cd_events, &batch.triggers);
                 }
                 Ok(false) => break,
@@ -414,6 +584,28 @@ where
                     break;
                 }
             }
+
+            if let (Some(schedule), Some(sample_tx)) =
+                (telemetry_schedule.as_mut(), sensor_telemetry_tx.as_ref())
+            {
+                poll_sensor_telemetry_with(
+                    |selection| reader.read_monitoring_selected(selection),
+                    schedule,
+                    stats_worker.as_ref(),
+                    monitoring_state.as_ref(),
+                    sample_tx,
+                    telemetry_state.as_ref(),
+                    configuration_generation,
+                );
+            } else {
+                poll_sensor_monitoring_with(
+                    |selection| reader.read_monitoring_selected(selection),
+                    &monitoring_needed,
+                    monitoring_state.as_ref(),
+                    &mut last_monitoring_poll,
+                    configuration_generation,
+                );
+            }
         }
 
         accumulator.flush_eof(&[]);
@@ -424,6 +616,9 @@ where
                 "stream",
                 format!("batch stream stop failed: {err}"),
             );
+        }
+        if let Some(writer) = decoded_writer.take() {
+            finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
         }
     });
 
@@ -443,10 +638,31 @@ where
         stats,
         sensor_monitoring,
         sensor_telemetry: sensor_telemetry_state,
-        recording_sidecar: None,
+        recording_sidecar,
         threads: vec![worker_thread],
-        sensor_telemetry_thread: None,
+        sensor_telemetry_thread,
     })
+}
+
+fn finish_decoded_writer(
+    writer: DecodedEventWriter,
+    stats: &Mutex<PipelineStatsInner>,
+    error_tx: &Sender<String>,
+    stop: &AtomicBool,
+) {
+    let flush_started = Instant::now();
+    let result = writer.flush_and_finish();
+    if let Ok(mut stats) = stats.lock() {
+        stats.record_disk_write_time(flush_started.elapsed());
+    }
+    if let Err(err) = result {
+        report_pipeline_error(
+            error_tx,
+            stop,
+            "disk",
+            format!("failed flushing decoded output file: {err}"),
+        );
+    }
 }
 
 pub fn spawn_pipeline<C, D>(
@@ -659,27 +875,10 @@ where
     let sensor_telemetry_thread =
         sensor_telemetry_writer
             .zip(sensor_telemetry_rx)
-            .map(|(mut writer, sample_rx)| {
+            .map(|(writer, sample_rx)| {
                 let telemetry_state = Arc::clone(&sensor_telemetry_state);
                 thread::spawn(move || {
-                    while let Ok(sample) = sample_rx.recv() {
-                        if let Err(err) = write_sensor_telemetry_sample(&mut writer, &sample) {
-                            if let Ok(mut state) = telemetry_state.lock() {
-                                state.write_error =
-                                    Some(format!("failed writing sensor telemetry: {err}"));
-                            }
-                            return;
-                        }
-                        if let Ok(mut state) = telemetry_state.lock() {
-                            state.samples_written = state.samples_written.saturating_add(1);
-                        }
-                    }
-                    if let Err(err) = writer.flush() {
-                        if let Ok(mut state) = telemetry_state.lock() {
-                            state.write_error =
-                                Some(format!("failed flushing sensor telemetry: {err}"));
-                        }
-                    }
+                    run_sensor_telemetry_writer(writer, sample_rx, telemetry_state);
                 })
             });
 

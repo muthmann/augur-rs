@@ -210,6 +210,16 @@ impl PipelineStatsInner {
         self.prune_recent(now);
     }
 
+    pub(super) fn record_written_bytes(&mut self, now: Instant, bytes: u64) {
+        self.bytes_total = self.bytes_total.saturating_add(bytes);
+        self.recent_samples.push_back(PipelineStatsSample {
+            at: now,
+            bytes,
+            events: 0,
+        });
+        self.prune_recent(now);
+    }
+
     pub(super) fn recording_anchor(&self, now: Instant) -> (u64, u64) {
         (
             now.saturating_duration_since(self.started).as_micros() as u64,

@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     sync::atomic::AtomicBool,
 };
@@ -11,6 +11,71 @@ use super::{check_cancel, infer_geometry};
 
 const DAT_RECORD_BYTES: usize = 8;
 const DAT_CHUNK_BYTES: usize = 64 * 1024;
+const DAT_COORDINATE_LIMIT: u16 = 0x4000;
+
+pub struct DatEventWriter<W: Write> {
+    writer: W,
+    bytes_written: u64,
+}
+
+impl<W: Write> DatEventWriter<W> {
+    pub fn new(mut writer: W, width: u16, height: u16) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(CameraError::Config(format!(
+                "dat recording dimensions must be non-zero (got {width}x{height})"
+            )));
+        }
+        if width > DAT_COORDINATE_LIMIT || height > DAT_COORDINATE_LIMIT {
+            return Err(CameraError::Config(format!(
+                "dat recording dimensions {width}x{height} exceed the 14-bit coordinate limit of 16384x16384"
+            )));
+        }
+
+        let header = format!(
+            "% Data file containing CD events\n% Version 2\n% Width {width}\n% Height {height}\n"
+        );
+        writer.write_all(header.as_bytes())?;
+        writer.write_all(&[12, 8])?;
+        Ok(Self {
+            writer,
+            bytes_written: header.len() as u64 + 2,
+        })
+    }
+
+    pub fn write_events(&mut self, events: &[CdEvent]) -> Result<usize> {
+        if let Some(event) = events
+            .iter()
+            .find(|event| event.x >= DAT_COORDINATE_LIMIT || event.y >= DAT_COORDINATE_LIMIT)
+        {
+            return Err(CameraError::Config(format!(
+                "dat event coordinate ({},{}) exceeds the 14-bit range 0..=16383",
+                event.x, event.y
+            )));
+        }
+
+        let start_bytes = self.bytes_written;
+        let mut record = [0_u8; DAT_RECORD_BYTES];
+        for event in events {
+            let packed = u32::from(event.x & 0x3FFF)
+                | (u32::from(event.y & 0x3FFF) << 14)
+                | (u32::from(event.polarity) << 28);
+            record[..4].copy_from_slice(&(event.timestamp as u32).to_le_bytes());
+            record[4..].copy_from_slice(&packed.to_le_bytes());
+            self.writer.write_all(&record)?;
+            self.bytes_written += record.len() as u64;
+        }
+        Ok((self.bytes_written - start_bytes) as usize)
+    }
+
+    pub fn finish(mut self) -> Result<usize> {
+        self.writer.flush()?;
+        Ok(self.bytes_written() as usize)
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+}
 
 pub(crate) fn probe_dat(header_bytes: &[u8]) -> bool {
     let header = String::from_utf8_lossy(header_bytes);
@@ -189,6 +254,82 @@ mod tests {
         out[0..4].copy_from_slice(&t.to_le_bytes());
         out[4..8].copy_from_slice(&packed.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn writer_rejects_geometry_and_events_outside_the_14bit_coordinate_range() {
+        let err = DatEventWriter::new(Vec::new(), 16_385, 1)
+            .err()
+            .expect("oversized geometry must be rejected");
+        assert!(err.to_string().contains("14-bit coordinate limit"));
+
+        let mut writer = DatEventWriter::new(Vec::new(), 16_384, 16_384).unwrap();
+        writer
+            .write_events(&[CdEvent {
+                x: 16_383,
+                y: 16_383,
+                ..CdEvent::default()
+            }])
+            .expect("maximum representable coordinate");
+        let bytes_before_invalid = writer.bytes_written();
+        for event in [
+            CdEvent {
+                x: 16_384,
+                ..CdEvent::default()
+            },
+            CdEvent {
+                y: 16_384,
+                ..CdEvent::default()
+            },
+        ] {
+            let err = writer
+                .write_events(&[event])
+                .expect_err("out-of-range event must be rejected");
+            assert!(err.to_string().contains("14-bit range"));
+            assert_eq!(writer.bytes_written(), bytes_before_invalid);
+        }
+    }
+
+    #[test]
+    fn writer_round_trips_geometry_polarity_multiple_batches_and_timestamp_wraparound() {
+        let path = temp_dat("writer-round-trip");
+        let input = [
+            CdEvent {
+                x: 10,
+                y: 20,
+                timestamp: u64::from(u32::MAX - 5),
+                polarity: true,
+            },
+            CdEvent {
+                x: 30,
+                y: 40,
+                timestamp: (1_u64 << 32) + 4,
+                polarity: false,
+            },
+            CdEvent {
+                x: 50,
+                y: 60,
+                timestamp: (1_u64 << 32) + 9,
+                polarity: true,
+            },
+        ];
+        let mut bytes = Vec::new();
+        {
+            let mut writer = DatEventWriter::new(&mut bytes, 640, 480).unwrap();
+            assert_eq!(writer.write_events(&input[..1]).unwrap(), 8);
+            assert_eq!(writer.write_events(&input[1..]).unwrap(), 16);
+            let expected_bytes = writer.bytes_written();
+            assert_eq!(writer.finish().unwrap() as u64, expected_bytes);
+        }
+        let header = "% Data file containing CD events\n% Version 2\n% Width 640\n% Height 480\n";
+        assert_eq!(&bytes[..header.len()], header.as_bytes());
+        assert_eq!(&bytes[header.len()..header.len() + 2], &[12, 8]);
+
+        fs::write(&path, bytes).unwrap();
+        let (events, width, height) = parse_dat(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!((width, height), (640, 480));
+        assert_eq!(events, input);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

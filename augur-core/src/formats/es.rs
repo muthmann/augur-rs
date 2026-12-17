@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Write},
     path::Path,
     sync::atomic::AtomicBool,
 };
@@ -15,6 +15,79 @@ const ES_STREAM_DVS: u8 = 0x01;
 const ES_STREAM_ATIS: u8 = 0x02;
 const ES_DVS_OVERFLOW_US: u64 = 0b0111_1111; // 127 us
 const ES_ATIS_OVERFLOW_US: u64 = 0b0011_1111; // 63 us per tick
+
+pub struct EsEventWriter<W: Write> {
+    writer: W,
+    last_timestamp: u64,
+    bytes_written: u64,
+}
+
+impl<W: Write> EsEventWriter<W> {
+    pub fn new(mut writer: W, width: u16, height: u16) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(CameraError::Config(format!(
+                "es recording dimensions must be non-zero (got {width}x{height})"
+            )));
+        }
+
+        let mut header = [0_u8; ES_HEADER_BYTES + 4];
+        header[..12].copy_from_slice(ES_MAGIC);
+        header[12..16].copy_from_slice(&[2, 0, 0, ES_STREAM_DVS]);
+        header[16..18].copy_from_slice(&width.to_le_bytes());
+        header[18..20].copy_from_slice(&height.to_le_bytes());
+        writer.write_all(&header)?;
+
+        Ok(Self {
+            writer,
+            last_timestamp: 0,
+            bytes_written: header.len() as u64,
+        })
+    }
+
+    pub fn write_events(&mut self, events: &[CdEvent]) -> Result<usize> {
+        let start_bytes = self.bytes_written;
+        let mut record = [0_u8; 5];
+        for event in events {
+            let monotonic = event.timestamp >= self.last_timestamp;
+            let mut delta = if monotonic {
+                event.timestamp - self.last_timestamp
+            } else {
+                0
+            };
+            while delta >= ES_DVS_OVERFLOW_US {
+                self.writer.write_all(&[0xFF])?;
+                self.bytes_written += 1;
+                delta -= ES_DVS_OVERFLOW_US;
+            }
+
+            record[0] = ((delta as u8) << 1) | u8::from(event.polarity);
+            record[1..3].copy_from_slice(&event.x.to_le_bytes());
+            record[3..5].copy_from_slice(&event.y.to_le_bytes());
+            self.writer.write_all(&record)?;
+            self.bytes_written += record.len() as u64;
+
+            if monotonic {
+                self.last_timestamp = event.timestamp;
+            }
+        }
+        Ok((self.bytes_written - start_bytes) as usize)
+    }
+
+    pub fn finish(self) -> Result<usize> {
+        let bytes_written = self.bytes_written();
+        let mut writer = self.into_inner();
+        writer.flush()?;
+        Ok(bytes_written as usize)
+    }
+
+    pub fn into_inner(self) -> W {
+        self.writer
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+}
 
 pub(crate) fn probe_es(header_bytes: &[u8]) -> bool {
     header_bytes.starts_with(ES_MAGIC)
@@ -161,6 +234,70 @@ mod tests {
             .expect("clock")
             .as_nanos();
         env::temp_dir().join(format!("augur-es-{tag}-{}-{nanos}.es", std::process::id()))
+    }
+
+    #[test]
+    fn writer_round_trips_dvs_boundaries_overflow_polarity_and_multiple_batches() {
+        let path = temp_es("writer-round-trip");
+        let input = [
+            CdEvent {
+                x: 1,
+                y: 2,
+                timestamp: 0,
+                polarity: false,
+            },
+            CdEvent {
+                x: 3,
+                y: 4,
+                timestamp: 126,
+                polarity: true,
+            },
+            CdEvent {
+                x: 5,
+                y: 6,
+                timestamp: 253,
+                polarity: false,
+            },
+            CdEvent {
+                x: 7,
+                y: 8,
+                timestamp: 1_000,
+                polarity: true,
+            },
+            CdEvent {
+                x: 9,
+                y: 10,
+                timestamp: 500,
+                polarity: false,
+            },
+            CdEvent {
+                x: 11,
+                y: 12,
+                timestamp: 1_100,
+                polarity: true,
+            },
+        ];
+        let mut bytes = Vec::new();
+        {
+            let mut writer = EsEventWriter::new(&mut bytes, 320, 240).unwrap();
+            assert_eq!(writer.bytes_written(), 20);
+            assert_eq!(writer.write_events(&input[..3]).unwrap(), 16);
+            assert_eq!(writer.write_events(&input[3..]).unwrap(), 20);
+            assert_eq!(writer.bytes_written(), 56);
+            let _ = writer.into_inner();
+        }
+        assert_eq!(bytes.len(), 56);
+        assert_eq!(bytes[25], 0xFD, "delta 126 is the largest event byte");
+        assert_eq!(bytes[30], 0xFF, "delta 127 starts with an overflow");
+        assert_eq!(bytes[31], 0x00, "the overflow remainder is zero");
+
+        fs::write(&path, bytes).unwrap();
+        let (events, width, height) = parse_es(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!((width, height), (320, 240));
+        let mut expected = input;
+        expected[4].timestamp = 1_000;
+        assert_eq!(events, expected);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

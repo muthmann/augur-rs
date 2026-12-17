@@ -11,8 +11,14 @@ use augur_event_types::{CompactEvent, CursorId, EventBatch, ExternalTriggerEvent
 use crossbeam_channel::Sender;
 use evt3_core::{CdEvent as Evt3CdEvent, Evt3Decoder, TriggerEvent as Evt3TriggerEvent};
 
-use super::{stats::PipelineStatsInner, CdEvent, LiveEventSource, PREVIEW_FRAME_QUEUE_CAPACITY};
-use crate::{evt3_timestamps::Evt3TimestampMapper, CameraError, Result};
+use super::{
+    stats::PipelineStatsInner, CameraConfig, CdEvent, LiveEventSource, PREVIEW_FRAME_QUEUE_CAPACITY,
+};
+use crate::{
+    camera::{SensorMonitoring, SensorMonitoringSelection},
+    evt3_timestamps::Evt3TimestampMapper,
+    CameraError, Result,
+};
 
 pub(super) const PREVIEW_FRAME_POOL_CAPACITY: usize = PREVIEW_FRAME_QUEUE_CAPACITY * 2;
 /// Upper bound on trigger edges held as pending preview-frame annotations.
@@ -61,12 +67,28 @@ impl PreviewDecoder for Box<dyn PreviewDecoder> {
 /// Streaming reader yielding already-decoded event batches directly into the
 /// preview/analysis pipeline without intermediate wire-format serialization.
 pub trait EventBatchReader: Send {
+    fn configure(&mut self, _config: &CameraConfig) -> Result<()> {
+        Ok(())
+    }
+
     fn start(&mut self) -> Result<()> {
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        Ok(SensorMonitoring::default())
+    }
+
+    fn read_monitoring_selected(
+        &mut self,
+        selection: SensorMonitoringSelection,
+    ) -> Result<SensorMonitoring> {
+        self.read_monitoring()
+            .map(|values| selection.filter(values))
     }
 
     /// Fill `out` with the next decoded batch. Returns `Ok(false)` at EOF, or
@@ -75,12 +97,27 @@ pub trait EventBatchReader: Send {
 }
 
 impl EventBatchReader for Box<dyn EventBatchReader> {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        (**self).configure(config)
+    }
+
     fn start(&mut self) -> Result<()> {
         (**self).start()
     }
 
     fn stop(&mut self) -> Result<()> {
         (**self).stop()
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        (**self).read_monitoring()
+    }
+
+    fn read_monitoring_selected(
+        &mut self,
+        selection: SensorMonitoringSelection,
+    ) -> Result<SensorMonitoring> {
+        (**self).read_monitoring_selected(selection)
     }
 
     fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {

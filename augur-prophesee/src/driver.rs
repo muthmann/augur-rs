@@ -12,11 +12,11 @@ use crate::{evk4::Evk4Camera, sensors::Imx636, transport::Transport};
 pub struct PropheseeDriver;
 
 impl CameraDriver for PropheseeDriver {
-    fn driver_id(&self) -> &'static str {
+    fn driver_id(&self) -> &str {
         "prophesee-evk4"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Prophesee EVK4 (Treuzell USB)"
     }
 

@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 
 use super::stats::{PipelineStatsInner, SensorTelemetrySnapshot};
 use crate::{
@@ -212,14 +212,41 @@ pub(super) fn write_sensor_telemetry_sample(
 pub(super) fn prepare_sensor_telemetry_writer(path: &Path) -> Result<BufWriter<File>> {
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::new(file);
-    writeln!(
+    if let Err(err) = writeln!(
         writer,
         "schema_version,sample_id,poll_kind,host_elapsed_start_us,host_elapsed_end_us,\
 raw_data_offset_before_bytes,raw_data_offset_after_bytes,illumination_lux,temperature_c,\
 pixel_dead_time_us,bias_diff_on_code,bias_diff_off_code,bias_fo_code,bias_hpf_code,\
 bias_refr_code,status,error"
-    )?;
+    ) {
+        drop(writer);
+        let _ = std::fs::remove_file(path);
+        return Err(err.into());
+    }
     Ok(writer)
+}
+
+pub(super) fn run_sensor_telemetry_writer(
+    mut writer: BufWriter<File>,
+    sample_rx: Receiver<SensorTelemetrySample>,
+    telemetry_state: Arc<Mutex<SensorTelemetrySnapshot>>,
+) {
+    while let Ok(sample) = sample_rx.recv() {
+        if let Err(err) = write_sensor_telemetry_sample(&mut writer, &sample) {
+            if let Ok(mut state) = telemetry_state.lock() {
+                state.write_error = Some(format!("failed writing sensor telemetry: {err}"));
+            }
+            return;
+        }
+        if let Ok(mut state) = telemetry_state.lock() {
+            state.samples_written = state.samples_written.saturating_add(1);
+        }
+    }
+    if let Err(err) = writer.flush() {
+        if let Ok(mut state) = telemetry_state.lock() {
+            state.write_error = Some(format!("failed flushing sensor telemetry: {err}"));
+        }
+    }
 }
 
 pub fn sensor_telemetry_path(raw_path: &Path) -> Option<PathBuf> {
@@ -272,10 +299,26 @@ impl SensorMonitoringState {
 }
 
 /// Re-reads the sensor monitoring block when a consumer is asking for it and
-/// the previous reading has aged out. Runs on the camera-control thread, which
-/// is the only thread allowed to touch the control endpoint.
+/// the previous reading has aged out. The caller chooses the camera-control
+/// thread or decoded batch boundary at which reader access is valid.
 pub(super) fn poll_sensor_monitoring(
     camera: &mut dyn EventCamera,
+    needed: &AtomicBool,
+    state: &Mutex<Option<SensorMonitoringState>>,
+    last_poll: &mut Option<Instant>,
+    configuration_generation: u64,
+) {
+    poll_sensor_monitoring_with(
+        |selection| camera.read_monitoring_selected(selection),
+        needed,
+        state,
+        last_poll,
+        configuration_generation,
+    );
+}
+
+pub(super) fn poll_sensor_monitoring_with(
+    mut read_monitoring: impl FnMut(SensorMonitoringSelection) -> Result<SensorMonitoring>,
     needed: &AtomicBool,
     state: &Mutex<Option<SensorMonitoringState>>,
     last_poll: &mut Option<Instant>,
@@ -299,7 +342,7 @@ pub(super) fn poll_sensor_monitoring(
     }
     *last_poll = Some(now);
 
-    let result = camera.read_monitoring_selected(SensorMonitoringSelection::ALL);
+    let result = read_monitoring(SensorMonitoringSelection::ALL);
     if let Ok(mut slot) = state.lock() {
         match result {
             // A source that reports nothing has no monitoring block. Publishing
@@ -342,6 +385,26 @@ pub(super) fn poll_sensor_telemetry(
     telemetry_state: &Mutex<SensorTelemetrySnapshot>,
     configuration_generation: u64,
 ) {
+    poll_sensor_telemetry_with(
+        |selection| camera.read_monitoring_selected(selection),
+        schedule,
+        stats,
+        monitoring_state,
+        sample_tx,
+        telemetry_state,
+        configuration_generation,
+    );
+}
+
+pub(super) fn poll_sensor_telemetry_with(
+    mut read_monitoring: impl FnMut(SensorMonitoringSelection) -> Result<SensorMonitoring>,
+    schedule: &mut SensorTelemetrySchedule,
+    stats: &Mutex<PipelineStatsInner>,
+    monitoring_state: &Mutex<Option<SensorMonitoringState>>,
+    sample_tx: &Sender<SensorTelemetrySample>,
+    telemetry_state: &Mutex<SensorTelemetrySnapshot>,
+    configuration_generation: u64,
+) {
     let now = Instant::now();
     let Some((sample_id, poll_kind, selection)) = schedule.due(now) else {
         return;
@@ -351,7 +414,7 @@ pub(super) fn poll_sensor_telemetry(
         .map(|stats| stats.recording_anchor(now))
         .unwrap_or_default();
 
-    let result = camera.read_monitoring_selected(selection);
+    let result = read_monitoring(selection);
     let completed = Instant::now();
     let (host_elapsed_end_us, raw_data_offset_after_bytes) = stats
         .lock()

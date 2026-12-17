@@ -1,9 +1,11 @@
 use std::{collections::VecDeque, path::Path};
 
 use super::{decoder::*, event_source::*, stats::*, stream_loop::*, telemetry::*, *};
-use crate::camera::{DeviceInfo, EventCamera, SensorMonitoring, SensorMonitoringSelection};
-use crate::metadata::RecordingMetadata;
-use augur_event_types::ExternalTriggerEvent;
+use crate::camera::{
+    BiasCodes, BiasReadback, DeviceInfo, EventCamera, SensorMonitoring, SensorMonitoringSelection,
+};
+use crate::metadata::{RecordingMetadata, RecordingSidecar};
+use augur_event_types::{CompactEvent, ExternalTriggerEvent, SensorGeometry};
 
 #[test]
 fn sensor_telemetry_companion_path_keeps_the_raw_stem() {
@@ -189,6 +191,336 @@ fn telemetry_rejects_inline_camera_without_leaving_output_files() {
     assert!(!raw_path.exists());
     assert!(!telemetry_path.exists());
     assert!(!config_path.exists());
+}
+
+struct FiniteBatchReader {
+    batches: VecDeque<EventBatch>,
+}
+
+impl EventBatchReader for FiniteBatchReader {
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+        let Some(batch) = self.batches.pop_front() else {
+            return Ok(false);
+        };
+        *out = batch;
+        Ok(true)
+    }
+}
+
+fn decoded_recording_path(extension: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .expect("system clock is valid")
+        .as_nanos();
+    static NEXT_PATH_ID: AtomicU64 = AtomicU64::new(0);
+    let path_id = NEXT_PATH_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "augur-decoded-recording-{}-{nanos}-{path_id}.{extension}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn decoded_recording_setup_rejects_collisions_without_removing_existing_files() {
+    let try_start = |path: &Path, telemetry: bool| {
+        let mut options = PipelineOptions::new(path);
+        options.sensor_telemetry = telemetry.then_some(SensorTelemetryOptions::default());
+        spawn_batch_pipeline(
+            FiniteBatchReader {
+                batches: VecDeque::new(),
+            },
+            CameraConfig::default(),
+            options,
+        )
+    };
+
+    let raw_path = decoded_recording_path("raw");
+    let raw_sidecar = recording_config_path(&raw_path).unwrap();
+    let err = match try_start(&raw_path, false) {
+        Ok(controller) => {
+            let _ = controller.shutdown();
+            panic!("decoded .raw output must be rejected");
+        }
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("cannot write .raw"));
+    assert!(!raw_path.exists());
+    assert!(!raw_sidecar.exists());
+
+    let existing_output = decoded_recording_path("es");
+    let existing_output_sidecar = recording_config_path(&existing_output).unwrap();
+    std::fs::write(&existing_output, b"keep event output").unwrap();
+    assert!(try_start(&existing_output, false).is_err());
+    assert_eq!(
+        std::fs::read(&existing_output).unwrap(),
+        b"keep event output"
+    );
+    assert!(!existing_output_sidecar.exists());
+    std::fs::remove_file(existing_output).unwrap();
+
+    let sidecar_collision = decoded_recording_path("es");
+    let existing_sidecar = recording_config_path(&sidecar_collision).unwrap();
+    std::fs::write(&existing_sidecar, b"keep sidecar").unwrap();
+    assert!(try_start(&sidecar_collision, false).is_err());
+    assert!(!sidecar_collision.exists());
+    assert_eq!(std::fs::read(&existing_sidecar).unwrap(), b"keep sidecar");
+    std::fs::remove_file(existing_sidecar).unwrap();
+
+    let telemetry_collision = decoded_recording_path("dat");
+    let existing_telemetry = sensor_telemetry_path(&telemetry_collision).unwrap();
+    let telemetry_sidecar = recording_config_path(&telemetry_collision).unwrap();
+    std::fs::write(&existing_telemetry, b"keep telemetry").unwrap();
+    assert!(try_start(&telemetry_collision, true).is_err());
+    assert!(!telemetry_collision.exists());
+    assert!(!telemetry_sidecar.exists());
+    assert_eq!(
+        std::fs::read(&existing_telemetry).unwrap(),
+        b"keep telemetry"
+    );
+    std::fs::remove_file(existing_telemetry).unwrap();
+}
+
+#[test]
+fn batch_pipeline_records_es_and_dat_with_sidecars_and_round_trips_events() {
+    let expected = vec![
+        CdEvent {
+            x: 1,
+            y: 2,
+            timestamp: 0,
+            polarity: false,
+        },
+        CdEvent {
+            x: 3,
+            y: 4,
+            timestamp: 126,
+            polarity: true,
+        },
+        CdEvent {
+            x: 5,
+            y: 6,
+            timestamp: 253,
+            polarity: false,
+        },
+        CdEvent {
+            x: 7,
+            y: 8,
+            timestamp: 1_000,
+            polarity: true,
+        },
+        CdEvent {
+            x: 9,
+            y: 10,
+            timestamp: 1_100,
+            polarity: false,
+        },
+    ];
+
+    for extension in ["es", "dat"] {
+        let path = decoded_recording_path(extension);
+        let sidecar_path = recording_config_path(&path).expect("sidecar path");
+        let reader = FiniteBatchReader {
+            batches: VecDeque::from([
+                EventBatch {
+                    events: expected[..2]
+                        .iter()
+                        .map(|event| CompactEvent::from(*event))
+                        .collect(),
+                    triggers: Vec::new(),
+                },
+                EventBatch {
+                    events: expected[2..]
+                        .iter()
+                        .map(|event| CompactEvent::from(*event))
+                        .collect(),
+                    triggers: Vec::new(),
+                },
+            ]),
+        };
+        let mut options = PipelineOptions::for_recording(&path, SensorGeometry::new(64, 48));
+        options.disk_writer_buffer_bytes = 1;
+        let initial_config = CameraConfig {
+            roi: crate::config::RoiConfig::full_frame_for(64, 48),
+            global: crate::config::GlobalSettingsConfig {
+                sensor_width: 64,
+                sensor_height: 48,
+                ..crate::config::GlobalSettingsConfig::default()
+            },
+            ..CameraConfig::default()
+        };
+        let controller = spawn_batch_pipeline(reader, initial_config, options)
+            .expect("decoded recording starts");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.stats_snapshot().events_total < expected.len() as u64 {
+            assert!(Instant::now() < deadline, "decoded batches were not read");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let stats = controller
+            .shutdown_with_stats()
+            .expect("decoded recording shuts down");
+
+        let (recorded, width, height) = match extension {
+            "es" => crate::formats::es::parse_es(&path, &AtomicBool::new(false)),
+            "dat" => crate::formats::dat::parse_dat(&path, &AtomicBool::new(false)),
+            _ => unreachable!(),
+        }
+        .expect("recorded events can be parsed");
+        assert_eq!((width, height), (64, 48));
+        assert_eq!(recorded, expected, "round-trip format: {extension}");
+        assert_eq!(stats.events_total, expected.len() as u64);
+        assert_eq!(stats.recording_duration_us, Some(1_100));
+        assert_eq!(
+            stats.bytes_total,
+            if extension == "es" { 31 } else { 40 },
+            "encoded payload bytes: {extension}"
+        );
+
+        let sidecar: RecordingSidecar =
+            toml::from_str(&std::fs::read_to_string(&sidecar_path).expect("sidecar can be read"))
+                .expect("sidecar can be parsed");
+        assert_eq!(sidecar.metadata.total_events, Some(5));
+        assert_eq!(sidecar.metadata.recording_duration_us, Some(1_100));
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(sidecar_path).unwrap();
+    }
+}
+
+struct MonitoringBatchReader {
+    diff_on: i32,
+}
+
+impl EventBatchReader for MonitoringBatchReader {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        self.diff_on = config.biases.diff_on;
+        Ok(())
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        Ok(SensorMonitoring {
+            biases: Some(BiasReadback {
+                current: BiasCodes {
+                    diff_on: (100 + self.diff_on) as u8,
+                    ..BiasCodes::default()
+                },
+                factory_default: BiasCodes {
+                    diff_on: 100,
+                    ..BiasCodes::default()
+                },
+            }),
+            ..SensorMonitoring::default()
+        })
+    }
+
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+        out.clear();
+        std::thread::sleep(Duration::from_millis(2));
+        Err(CameraError::Timeout("waiting for settings".into()))
+    }
+}
+
+#[test]
+fn batch_pipeline_applies_tracked_settings_and_publishes_monitoring_generation() {
+    let controller = spawn_batch_pipeline(
+        MonitoringBatchReader { diff_on: 0 },
+        CameraConfig::default(),
+        PipelineOptions::preview_only(1280, 720),
+    )
+    .expect("batch preview starts");
+    controller
+        .sensor_monitoring_needed
+        .store(true, Ordering::Relaxed);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if controller.sensor_monitoring().is_some_and(|snapshot| {
+            snapshot
+                .values
+                .biases
+                .is_some_and(|biases| biases.current.diff_on == 100)
+                && snapshot.bias_configuration_generation == 0
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initial monitoring was not published"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut updated = CameraConfig::default();
+    updated.biases.diff_on = 7;
+    let generation = controller
+        .try_apply_settings(updated)
+        .expect("tracked settings can be queued");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if controller.sensor_monitoring().is_some_and(|snapshot| {
+            snapshot
+                .values
+                .biases
+                .is_some_and(|biases| biases.current.diff_on == 107)
+                && snapshot.bias_configuration_generation == generation
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "updated monitoring was not published"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(generation, 1);
+    controller.shutdown().expect("batch preview shuts down");
+}
+
+#[test]
+fn batch_pipeline_records_sensor_telemetry_and_finalizes_companion_metadata() {
+    let path = decoded_recording_path("dat");
+    let telemetry_path = sensor_telemetry_path(&path).expect("telemetry path");
+    let sidecar_path = recording_config_path(&path).expect("sidecar path");
+    let mut options = PipelineOptions::new(&path);
+    options.sensor_telemetry = Some(SensorTelemetryOptions::default());
+    let controller = spawn_batch_pipeline(
+        MonitoringBatchReader { diff_on: 0 },
+        CameraConfig::default(),
+        options,
+    )
+    .expect("batch telemetry recording starts");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while controller.sensor_telemetry().samples_written == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "telemetry sample was not written"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    controller.shutdown().expect("telemetry recording stops");
+
+    let csv = std::fs::read_to_string(&telemetry_path).expect("telemetry CSV can be read");
+    assert!(csv.lines().count() >= 2, "CSV contains a sample: {csv}");
+    assert!(csv.contains("illumination+slow+biases"));
+    let sidecar: RecordingSidecar =
+        toml::from_str(&std::fs::read_to_string(&sidecar_path).expect("sidecar can be read"))
+            .expect("sidecar can be parsed");
+    assert_eq!(
+        sidecar
+            .metadata
+            .extra
+            .get("sensor_monitoring_file")
+            .map(String::as_str),
+        telemetry_path.file_name().and_then(|name| name.to_str())
+    );
+    assert!(sidecar
+        .metadata
+        .extra
+        .get("sensor_monitoring_samples_written")
+        .is_some_and(|count| count.parse::<u64>().is_ok_and(|count| count >= 1)));
+
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(telemetry_path).unwrap();
+    std::fs::remove_file(sidecar_path).unwrap();
 }
 
 struct ScriptedPacketCamera {

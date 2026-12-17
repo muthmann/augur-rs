@@ -134,7 +134,7 @@ impl SensorMonitoringSelection {
         self == Self::NONE
     }
 
-    fn filter(self, mut values: SensorMonitoring) -> SensorMonitoring {
+    pub(crate) fn filter(self, mut values: SensorMonitoring) -> SensorMonitoring {
         if !self.pixel_dead_time {
             values.pixel_dead_time_us = None;
         }
@@ -514,7 +514,7 @@ impl OpenedCamera {
     pub fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
         match &mut self.stream {
             CameraStream::NativePackets { camera, .. } => camera.read_monitoring(),
-            CameraStream::DecodedBatches { .. } => Ok(SensorMonitoring::default()),
+            CameraStream::DecodedBatches { reader, .. } => reader.read_monitoring(),
         }
     }
 
@@ -542,8 +542,8 @@ impl OpenedCamera {
 }
 
 pub trait CameraDriver: Send + Sync {
-    fn driver_id(&self) -> &'static str;
-    fn display_name(&self) -> &'static str;
+    fn driver_id(&self) -> &str;
+    fn display_name(&self) -> &str;
     /// Virtual/simulated drivers are excluded from automatic `open_first()`
     /// physical camera discovery and must be opened explicitly by `driver_id`.
     fn is_virtual(&self) -> bool {
@@ -568,6 +568,22 @@ impl CameraDriverRegistry {
 
     pub fn register(&mut self, driver: Box<dyn CameraDriver>) {
         self.drivers.push(driver);
+    }
+
+    pub fn replace_or_register(&mut self, driver: Box<dyn CameraDriver>) {
+        if let Some(index) = self
+            .drivers
+            .iter()
+            .position(|existing| existing.driver_id() == driver.driver_id())
+        {
+            self.drivers[index] = driver;
+        } else {
+            self.drivers.push(driver);
+        }
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&dyn CameraDriver) -> bool) {
+        self.drivers.retain(|driver| keep(driver.as_ref()));
     }
 
     pub fn drivers(&self) -> &[Box<dyn CameraDriver>] {
@@ -778,10 +794,10 @@ mod tests {
 
     struct MockPacketDriver;
     impl CameraDriver for MockPacketDriver {
-        fn driver_id(&self) -> &'static str {
+        fn driver_id(&self) -> &str {
             "mock-packet"
         }
-        fn display_name(&self) -> &'static str {
+        fn display_name(&self) -> &str {
             "Mock Packet"
         }
         fn default_capabilities(&self) -> CameraCapabilities {
@@ -815,10 +831,10 @@ mod tests {
 
     struct MockBatchDriver;
     impl CameraDriver for MockBatchDriver {
-        fn driver_id(&self) -> &'static str {
+        fn driver_id(&self) -> &str {
             "mock-batch"
         }
-        fn display_name(&self) -> &'static str {
+        fn display_name(&self) -> &str {
             "Mock Batch"
         }
         fn default_capabilities(&self) -> CameraCapabilities {
@@ -846,6 +862,23 @@ mod tests {
                 },
             })
         }
+    }
+
+    #[test]
+    fn driver_registry_replaces_in_place_appends_and_retains() {
+        let mut registry = CameraDriverRegistry::new();
+        registry.replace_or_register(Box::new(MockPacketDriver));
+        registry.replace_or_register(Box::new(MockBatchDriver));
+        registry.replace_or_register(Box::new(MockPacketDriver));
+
+        assert_eq!(registry.drivers().len(), 2);
+        assert_eq!(registry.drivers()[0].driver_id(), "mock-packet");
+        assert_eq!(registry.drivers()[1].driver_id(), "mock-batch");
+
+        registry.retain(|driver| driver.driver_id() == "mock-batch");
+        assert_eq!(registry.drivers().len(), 1);
+        assert!(registry.driver("mock-packet").is_none());
+        assert!(registry.driver("mock-batch").is_some());
     }
 
     #[test]
