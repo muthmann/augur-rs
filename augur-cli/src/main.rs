@@ -2,7 +2,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use augur_core::{
-    camera::{CameraDriverRegistry, OpenedCamera},
+    camera::{CameraDriverRegistry, CameraStream, OpenedCamera},
     config::{CameraConfig, RoiConfig},
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::PipelineOptions,
@@ -35,10 +35,15 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// List registered camera drivers and detected devices.
-    Devices,
+    Devices {
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
     Status {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
         #[arg(long)]
         driver: Option<String>,
         #[arg(long)]
@@ -48,6 +53,8 @@ enum Command {
         output: PathBuf,
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
         #[arg(long)]
         driver: Option<String>,
         #[arg(long)]
@@ -147,15 +154,17 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.cmd {
-        Command::Devices => devices(),
+        Command::Devices { plugins_dir } => devices(plugins_dir),
         Command::Status {
             config,
+            plugins_dir,
             driver,
             device,
-        } => status(config, driver, device),
+        } => status(config, plugins_dir, driver, device),
         Command::Record {
             output,
             config,
+            plugins_dir,
             driver,
             device,
             duration_s,
@@ -165,6 +174,7 @@ fn main() -> Result<()> {
         } => record(
             output,
             config,
+            plugins_dir,
             driver,
             device,
             duration_s,
@@ -511,6 +521,57 @@ fn default_camera_registry() -> CameraDriverRegistry {
     registry
 }
 
+fn camera_registry_with_plugins(
+    plugins_dir: Option<PathBuf>,
+) -> Result<(CameraDriverRegistry, Option<Arc<Mutex<PluginManager>>>)> {
+    let mut registry = default_camera_registry();
+    let (plugins_dir, explicit) = match plugins_dir {
+        Some(path) => (path, true),
+        None => (default_plugins_dir(), false),
+    };
+    if explicit {
+        anyhow::ensure!(
+            plugins_dir.exists(),
+            "plugin directory does not exist: {}",
+            plugins_dir.display()
+        );
+    } else if !plugins_dir.exists() {
+        return Ok((registry, None));
+    }
+
+    let manager = match scan_plugins(plugins_dir) {
+        Ok(manager) => manager,
+        Err(error) if !explicit => {
+            eprintln!("warning: could not scan default plugin directory: {error}");
+            return Ok((registry, None));
+        }
+        Err(error) => return Err(error),
+    };
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Direct CLI camera access stays on this command thread.
+    let manager = Arc::new(Mutex::new(manager));
+    for driver in augur_runtime::camera_drivers(Arc::clone(&manager)) {
+        registry.replace_or_register(driver);
+    }
+    Ok((registry, Some(manager)))
+}
+
+fn normalize_recording_output_path(mut path: PathBuf, decoded_recording: bool) -> PathBuf {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_owned);
+    if extension.is_none()
+        || (decoded_recording
+            && extension
+                .as_deref()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("raw")))
+    {
+        path.set_extension(if decoded_recording { "es" } else { "raw" });
+    }
+    path
+}
+
 fn open_camera(
     registry: &CameraDriverRegistry,
     driver: Option<&str>,
@@ -551,15 +612,21 @@ fn open_camera(
     }
 }
 
-fn devices() -> Result<()> {
-    let registry = default_camera_registry();
+fn devices(plugins_dir: Option<PathBuf>) -> Result<()> {
+    let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
     println!("registered drivers:");
     for driver in registry.drivers() {
         let caps = driver.default_capabilities();
+        let kind = if driver.is_virtual() {
+            "virtual"
+        } else {
+            "hardware"
+        };
         println!(
-            "  {} — {} ({}x{})",
+            "  {} — {} [{}] ({}x{})",
             driver.driver_id(),
             driver.display_name(),
+            kind,
             caps.geometry.width,
             caps.geometry.height
         );
@@ -587,11 +654,12 @@ fn devices() -> Result<()> {
 
 fn status(
     config_path: Option<PathBuf>,
+    plugins_dir: Option<PathBuf>,
     driver: Option<String>,
     device: Option<String>,
 ) -> Result<()> {
     let cfg = load_config(config_path.as_deref())?;
-    let registry = default_camera_registry();
+    let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
     let mut camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
     let info = camera.device_info().clone();
     let caps = camera.capabilities().clone();
@@ -671,12 +739,13 @@ fn print_sensor_readback(camera: &mut OpenedCamera) {
 fn record(
     output: PathBuf,
     config_path: Option<PathBuf>,
+    plugins_dir: Option<PathBuf>,
     driver: Option<String>,
     device: Option<String>,
     duration_s: Option<u64>,
     annotations: RecordingAnnotations,
 ) -> Result<()> {
-    let registry = default_camera_registry();
+    let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
     let camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
     let cfg = match config_path.as_deref() {
         Some(path) if path.exists() => {
@@ -691,6 +760,10 @@ fn record(
 
     let info = camera.device_info().clone();
     let geometry = camera.capabilities().geometry;
+    let output = normalize_recording_output_path(
+        output,
+        matches!(&camera.stream, CameraStream::DecodedBatches { .. }),
+    );
     println!(
         "[{} / {}] (driver: {})",
         info.model,
@@ -920,4 +993,132 @@ fn fmt_elapsed(seconds: f64) -> String {
     let m = (total % 3600) / 60;
     let s = total % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_plugins_test_dir() -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .expect("system clock is valid")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "augur-cli-plugins-test-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn devices_parses_plugins_dir() {
+        let cli =
+            Cli::try_parse_from(["augur", "devices", "--plugins-dir", "/tmp/example-plugins"])
+                .unwrap();
+        match cli.cmd {
+            Command::Devices { plugins_dir } => {
+                assert_eq!(plugins_dir, Some(PathBuf::from("/tmp/example-plugins")));
+            }
+            other => panic!("expected devices command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_parses_plugins_dir_with_camera_options() {
+        let cli = Cli::try_parse_from([
+            "augur",
+            "status",
+            "--driver",
+            "simulated",
+            "--plugins-dir",
+            "/tmp/example-plugins",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Command::Status {
+                plugins_dir,
+                driver,
+                device,
+                ..
+            } => {
+                assert_eq!(plugins_dir, Some(PathBuf::from("/tmp/example-plugins")));
+                assert_eq!(driver.as_deref(), Some("simulated"));
+                assert_eq!(device, None);
+            }
+            other => panic!("expected status command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_parses_plugins_dir_with_recording_options() {
+        let cli = Cli::try_parse_from([
+            "augur",
+            "record",
+            "capture.es",
+            "--duration-s",
+            "5",
+            "--plugins-dir",
+            "/tmp/example-plugins",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Command::Record {
+                output,
+                plugins_dir,
+                duration_s,
+                ..
+            } => {
+                assert_eq!(output, PathBuf::from("capture.es"));
+                assert_eq!(plugins_dir, Some(PathBuf::from("/tmp/example-plugins")));
+                assert_eq!(duration_s, Some(5));
+            }
+            other => panic!("expected record command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plugin_registry_requires_explicit_directory_and_accepts_an_empty_one() {
+        let directory = unique_plugins_test_dir();
+        assert!(camera_registry_with_plugins(Some(directory.clone())).is_err());
+
+        std::fs::create_dir_all(&directory).unwrap();
+        let (registry, manager) = camera_registry_with_plugins(Some(directory.clone())).unwrap();
+        assert!(manager.is_some());
+        assert!(registry.driver("prophesee-evk4").is_some());
+        assert!(registry.driver("simulated").is_some());
+        assert!(!registry.driver("prophesee-evk4").unwrap().is_virtual());
+        assert!(registry.driver("simulated").unwrap().is_virtual());
+
+        drop(registry);
+        drop(manager);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recording_path_defaults_match_stream_kind_and_preserve_decoded_formats() {
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.raw"), true),
+            PathBuf::from("capture.es")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture"), true),
+            PathBuf::from("capture.es")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.es"), true),
+            PathBuf::from("capture.es")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.dat"), true),
+            PathBuf::from("capture.dat")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture"), false),
+            PathBuf::from("capture.raw")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.raw"), false),
+            PathBuf::from("capture.raw")
+        );
+    }
 }

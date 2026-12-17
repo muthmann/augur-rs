@@ -417,12 +417,33 @@ pub(super) fn recording_started_at_now() -> String {
         .unwrap_or_else(|_| format_timestamp_now())
 }
 
+pub(super) fn normalize_recording_output_path(
+    mut path: PathBuf,
+    decoded_recording: bool,
+) -> PathBuf {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_owned);
+    if extension.is_none()
+        || (decoded_recording
+            && extension
+                .as_deref()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("raw")))
+    {
+        path.set_extension(if decoded_recording { "es" } else { "raw" });
+    }
+    path
+}
+
 pub(super) fn resolve_plugin_recording_path(
     configured_output: &Path,
     root_dir: Option<&str>,
     base_path: &str,
     run_id: &str,
     always_timestamp: bool,
+    decoded_recording: bool,
+    check_existing: bool,
 ) -> Result<PathBuf, (&'static str, String)> {
     let relative = if base_path.trim().is_empty() {
         PathBuf::from(sanitize_file_stem(run_id))
@@ -444,7 +465,7 @@ pub(super) fn resolve_plugin_recording_path(
         ));
     }
 
-    let relative = ensure_extension(relative, "raw");
+    let relative = normalize_recording_output_path(relative, decoded_recording);
     let configured_dir = configured_output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -506,7 +527,7 @@ pub(super) fn resolve_plugin_recording_path(
     if always_timestamp {
         output = insert_timestamp_suffix(&output);
     }
-    if fs::symlink_metadata(&output).is_ok() {
+    if check_existing && fs::symlink_metadata(&output).is_ok() {
         return Err((
             "recording_path_exists",
             format!(
@@ -653,12 +674,21 @@ impl CameraApp {
                     );
                     return;
                 }
+                // Automatic fallback can change the final extension after the
+                // stream opens. Check only the final path in that case, not a
+                // provisional .raw/.es target that will never be written.
+                let opens_first = self
+                    .active_driver_id
+                    .as_deref()
+                    .is_none_or(|driver_id| self.camera_registry.driver(driver_id).is_none());
                 let path = match resolve_plugin_recording_path(
                     Path::new(&self.output_path),
                     root_dir.as_deref(),
                     &base_path,
                     &run_id,
                     self.always_timestamp,
+                    self.active_driver_uses_decoded_recording(),
+                    !opens_first,
                 ) {
                     Ok(path) => path,
                     Err((code, message)) => {

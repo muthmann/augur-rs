@@ -28,7 +28,6 @@ use crate::{
 };
 
 use super::{
-    camera_session::format_timestamp_now,
     capture_replay::{pipeline_stream_active, sync_acq_time_atomic},
     host_view_dock::host_view_kind_is_dockable,
     investigation_panel::{
@@ -137,14 +136,7 @@ impl eframe::App for CameraApp {
                                 .add_enabled(output_enabled, egui::Button::new("Browse…"))
                                 .clicked()
                             {
-                                let default_name = format!("output_{}.raw", format_timestamp_now());
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name(&default_name)
-                                    .add_filter("RAW", &["raw"])
-                                    .save_file()
-                                {
-                                    self.output_path = path.display().to_string();
-                                }
+                                self.choose_output_path();
                                 ui.close();
                             }
                         });
@@ -494,11 +486,18 @@ impl eframe::App for CameraApp {
                 });
 
                 // ── Camera ────────────────────────────────────────────────────
-                let using_virtual_driver = self.active_driver_id.as_deref().is_some_and(|id| {
-                    self.camera_registry
-                        .driver(id)
-                        .is_some_and(|driver| driver.is_virtual())
-                });
+                let camera_drivers: Vec<(String, String, bool)> = self
+                    .camera_registry
+                    .drivers()
+                    .iter()
+                    .map(|driver| {
+                        (
+                            driver.driver_id().to_owned(),
+                            driver.display_name().to_owned(),
+                            driver.is_virtual(),
+                        )
+                    })
+                    .collect();
                 ui.menu_button("Camera", |ui| {
                     if ui
                         .add_enabled(mode == AppMode::Idle, egui::Button::new("Probe Camera"))
@@ -507,18 +506,39 @@ impl eframe::App for CameraApp {
                         self.probe_camera();
                         ui.close();
                     }
-                    if ui
-                        .add_enabled(
-                            mode == AppMode::Idle,
-                            egui::Button::new("Use Simulated Camera"),
-                        )
-                        .on_hover_text(
-                            "Select the built-in 640x480 simulated event camera for hardware-free preview.",
-                        )
-                        .clicked()
-                    {
-                        self.probe_camera_driver(Some("simulated"));
-                        ui.close();
+                    ui.separator();
+                    for virtual_group in [false, true] {
+                        if !camera_drivers
+                            .iter()
+                            .any(|(_, _, is_virtual)| *is_virtual == virtual_group)
+                        {
+                            continue;
+                        }
+                        if virtual_group {
+                            ui.separator();
+                            ui.label("Virtual / plugin sources");
+                        } else {
+                            ui.label("Hardware drivers");
+                        }
+                        for (driver_id, display_name, _) in camera_drivers
+                            .iter()
+                            .filter(|(_, _, is_virtual)| *is_virtual == virtual_group)
+                        {
+                            let active = self.active_driver_id.as_deref() == Some(driver_id);
+                            let indicator = if active { "✓ " } else { "" };
+                            if ui
+                                .add_enabled(
+                                    mode == AppMode::Idle,
+                                    egui::Button::new(format!(
+                                        "{indicator}{display_name} ({driver_id})"
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                self.probe_camera_driver(Some(driver_id));
+                                ui.close();
+                            }
+                        }
                     }
                     ui.separator();
                     if ui
@@ -537,7 +557,6 @@ impl eframe::App for CameraApp {
                         .add_enabled(
                             (mode == AppMode::Idle || mode == AppMode::Previewing)
                                 && self.camera_info.is_some()
-                                && !using_virtual_driver
                                 && !camera_configuration_workflow_active,
                             egui::Button::new("Record").shortcut_text("\u{2318}R"),
                         )
@@ -1901,7 +1920,14 @@ impl eframe::App for CameraApp {
                             }
                             ui.label(&descriptor.version);
                             ui.label(&descriptor.domain);
-                            ui.label(descriptor.phase_label);
+                            ui.horizontal(|ui| {
+                                ui.label(descriptor.phase_label);
+                                if descriptor.has_source_extension {
+                                    ui.label("[Source]").on_hover_text(
+                                        "Provides a decoded camera/event source in the Camera menu",
+                                    );
+                                }
+                            });
                             let status_color = if descriptor.load_error.is_some() {
                                 ui.visuals().warn_fg_color
                             } else {

@@ -221,6 +221,7 @@ pub(super) fn hz_to_interval_ms(hz: f64, hz_range: std::ops::RangeInclusive<f64>
 pub(super) struct SavedLiveState {
     pub(super) config: CameraConfig,
     pub(super) mask_file: String,
+    pub(super) active_driver_id: Option<String>,
     pub(super) camera_info: Option<DeviceInfo>,
 }
 
@@ -380,6 +381,7 @@ pub struct CameraApp {
     pub(super) saved_live_state: Option<SavedLiveState>,
     pub(super) hotpixel_detection: BuiltInHotpixelDetection,
     pub(super) plugins_dir: PathBuf,
+    pub(super) plugin_camera_sources: Vec<augur_runtime::PluginCameraSourceSummary>,
     pub(super) plugin_ui_descriptors: Vec<PluginUiDescriptor>,
     pub(super) plugin_context_data: HashMap<String, Vec<u8>>,
     pub(super) persistent_context_data: HashMap<String, Vec<u8>>,
@@ -632,6 +634,7 @@ impl CameraApp {
             saved_live_state: None,
             hotpixel_detection: BuiltInHotpixelDetection::default(),
             plugins_dir,
+            plugin_camera_sources: Vec::new(),
             plugin_ui_descriptors: Vec::new(),
             plugin_context_data: HashMap::new(),
             persistent_context_data: HashMap::new(),
@@ -788,6 +791,12 @@ impl CameraApp {
         StreamMetadata {
             sensor_width: self.sensor_width,
             sensor_height: self.sensor_height,
+            driver_id: self.active_driver_id.clone().unwrap_or_default(),
+            source_is_virtual: self
+                .active_driver_id
+                .as_deref()
+                .and_then(|id| self.camera_registry.driver(id))
+                .is_some_and(|driver| driver.is_virtual()),
             pixel_pitch_nm: self.nm_per_pixel,
             pixel_scale_calibrated: self.pixel_scale_calibrated,
             acq_time_ms: self.published_acq_time_ms(),

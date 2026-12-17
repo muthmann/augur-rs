@@ -332,6 +332,7 @@ impl CameraApp {
             self.saved_live_state = Some(SavedLiveState {
                 config: self.config.clone(),
                 mask_file: self.mask_file.clone(),
+                active_driver_id: self.active_driver_id.clone(),
                 camera_info: self.camera_info.clone(),
             });
         }
@@ -347,6 +348,7 @@ impl CameraApp {
         self.config = config;
         let global = self.config.global.clone();
         self.apply_global_config(&global);
+        self.active_driver_id = None;
         self.camera_info = Some(DeviceInfo {
             vendor: "Python".into(),
             model: stream_label.clone(),
@@ -675,63 +677,99 @@ impl CameraApp {
         self.live_analysis_worker.set_control_execution(execution);
     }
 
+    pub(super) fn sync_plugin_camera_sources(
+        &mut self,
+        sources: Vec<augur_runtime::PluginCameraSourceSummary>,
+    ) {
+        if sources == self.plugin_camera_sources {
+            return;
+        }
+        self.plugin_camera_sources = sources;
+
+        let mut camera_registry = default_camera_registry();
+        for summary in &self.plugin_camera_sources {
+            camera_registry
+                .replace_or_register(self.live_analysis_worker.make_camera_driver(summary));
+        }
+        self.camera_registry = camera_registry;
+
+        if self.mode == AppMode::Idle
+            && self
+                .active_driver_id
+                .as_deref()
+                .is_some_and(|driver_id| self.camera_registry.driver(driver_id).is_none())
+        {
+            self.active_driver_id = None;
+            self.camera_info = None;
+        }
+    }
+
+    pub(super) fn apply_live_control_result(&mut self, result: augur_runtime::LiveControlResult) {
+        // Host commands are routed regardless of epoch. The worker has
+        // already recorded each one as in-flight, and re-emission is
+        // deduplicated there, so dropping one here would strand the
+        // plugin with no reply and no timeout. `begin_recording` and
+        // `start_preview` both bump the epoch, so a plugin-driven
+        // start/stop cycle reliably lands in that window. The individual
+        // handlers validate host state, so a stale command is rejected
+        // rather than misapplied.
+        for routed in result.host_requests {
+            self.execute_plugin_host_command(routed.source_plugin_id, routed.request);
+        }
+        for outcome in result.action_outcomes {
+            if let Err(err) = outcome.result {
+                let message = format!(
+                    "{}: {} failed: {err}",
+                    outcome.plugin_name, outcome.action_id
+                );
+                eprintln!("plugin action failed: {message}");
+                self.last_error = Some(message.clone());
+                self.toast_queue
+                    .push(message, crate::toast::ToastTone::Error);
+            }
+        }
+        for warning in result.warnings {
+            eprintln!("plugin control warning: {warning}");
+        }
+        // Camera-source catalogs are independent of analysis epochs: the
+        // worker's initial catalog uses epoch 0, while the GUI starts at 1.
+        // Control results are ordered and carry complete catalogs, so every
+        // catalog is applied before stale analysis snapshots are filtered.
+        self.sync_plugin_camera_sources(result.camera_sources);
+        // Analysis snapshots and status describe worker state computed
+        // against a superseded epoch, so they are dropped.
+        if result.epoch < self.current_analysis_epoch() {
+            return;
+        }
+        self.plugin_ui_descriptors = result.ui_descriptors;
+        self.event_store_usage_bytes = result.event_store_usage_bytes;
+        self.event_store_frame_count = result.event_store_frame_count;
+        // A deliberately selected finished analysis run owns the workspace
+        // until cleared.
+        if !matches!(
+            self.runtime_snapshot_source,
+            Some(RuntimeSnapshotSource::Run(_))
+        ) {
+            self.apply_live_worker_host_snapshots(
+                result.host_snapshot_sequence,
+                result.host_snapshots,
+            );
+        }
+        // `result.plugins` is the full set of enabled plugins each tick,
+        // so replacing the map retires entries for plugins that were
+        // disabled or unloaded since the last tick.
+        self.live_control_status = result
+            .plugins
+            .into_iter()
+            .map(|status| (status.plugin_id.clone(), status))
+            .collect();
+    }
+
     pub(super) fn poll_live_control_results(&mut self) {
         self.poll_plugin_recording_finalize();
         self.poll_pending_camera_configuration();
         while let Ok(result) = self.live_analysis_worker.try_recv_control() {
-            // Host commands are routed regardless of epoch. The worker has
-            // already recorded each one as in-flight, and re-emission is
-            // deduplicated there, so dropping one here would strand the
-            // plugin with no reply and no timeout. `begin_recording` and
-            // `start_preview` both bump the epoch, so a plugin-driven
-            // start/stop cycle reliably lands in that window. The individual
-            // handlers validate host state, so a stale command is rejected
-            // rather than misapplied.
-            for routed in result.host_requests {
-                self.execute_plugin_host_command(routed.source_plugin_id, routed.request);
-            }
-            for outcome in result.action_outcomes {
-                if let Err(err) = outcome.result {
-                    let message = format!(
-                        "{}: {} failed: {err}",
-                        outcome.plugin_name, outcome.action_id
-                    );
-                    eprintln!("plugin action failed: {message}");
-                    self.last_error = Some(message.clone());
-                    self.toast_queue
-                        .push(message, crate::toast::ToastTone::Error);
-                }
-            }
-            for warning in result.warnings {
-                eprintln!("plugin control warning: {warning}");
-            }
-            // Snapshots and status describe worker state computed against a
-            // superseded epoch, so they are dropped.
-            if result.epoch < self.current_analysis_epoch() {
-                continue;
-            }
-            self.plugin_ui_descriptors = result.ui_descriptors;
-            self.event_store_usage_bytes = result.event_store_usage_bytes;
-            self.event_store_frame_count = result.event_store_frame_count;
-            // A deliberately selected finished analysis run owns the workspace
-            // until cleared.
-            if !matches!(
-                self.runtime_snapshot_source,
-                Some(RuntimeSnapshotSource::Run(_))
-            ) {
-                self.apply_live_worker_host_snapshots(
-                    result.host_snapshot_sequence,
-                    result.host_snapshots,
-                );
-            }
-            // `result.plugins` is the full set of enabled plugins each tick,
-            // so replacing the map retires entries for plugins that were
-            // disabled or unloaded since the last tick.
-            self.live_control_status = result
-                .plugins
-                .into_iter()
-                .map(|status| (status.plugin_id.clone(), status))
-                .collect();
+            self.apply_live_control_result(result);
         }
     }
 

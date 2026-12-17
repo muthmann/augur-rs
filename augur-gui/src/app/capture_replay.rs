@@ -12,7 +12,7 @@ use std::{
 
 use augur_core::{
     analysis::AnalysisOutput,
-    camera::CameraCapabilities,
+    camera::{CameraCapabilities, CameraStream},
     config::{CameraConfig, GlobalSettingsConfig},
     io::{replay_pipeline_config, EventFormatRegistry, OpenedReplaySession},
     metadata::{RecordingAnnotations, RecordingMetadata},
@@ -40,9 +40,10 @@ use crate::{
 
 use super::{
     camera_session::{
-        format_timestamp_now, insert_timestamp_suffix, recording_finalize_outcome,
-        should_resume_plugin_preview, validate_camera_configuration_recording_start,
-        PluginRecordingFinalizeResult, PluginRecordingFinalizeTask, PluginRecordingSession,
+        format_timestamp_now, insert_timestamp_suffix, normalize_recording_output_path,
+        recording_finalize_outcome, should_resume_plugin_preview,
+        validate_camera_configuration_recording_start, PluginRecordingFinalizeResult,
+        PluginRecordingFinalizeTask, PluginRecordingSession,
     },
     host_view_dock::cached_table,
     *,
@@ -349,12 +350,25 @@ impl CameraApp {
             .query_time_surface_value(frame, time_surface_tau_us, index)
     }
 
+    pub(super) fn active_driver_uses_decoded_recording(&self) -> bool {
+        self.active_driver_id.as_deref().is_some_and(|driver_id| {
+            driver_id == "simulated"
+                || self
+                    .plugin_camera_sources
+                    .iter()
+                    .any(|summary| summary.driver_id() == driver_id)
+        })
+    }
+
     pub(super) fn validated_output_path(&self) -> Result<PathBuf, String> {
         let p = self.output_path.trim();
         if p.is_empty() {
             return Err("output path must not be empty".into());
         }
-        let mut path = PathBuf::from(p);
+        let mut path = normalize_recording_output_path(
+            PathBuf::from(p),
+            self.active_driver_uses_decoded_recording(),
+        );
 
         if self.always_timestamp {
             path = insert_timestamp_suffix(&path);
@@ -368,12 +382,18 @@ impl CameraApp {
     }
 
     pub(super) fn choose_output_path(&mut self) {
-        let default_name = format!("output_{}.raw", format_timestamp_now());
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter("RAW", &["raw"])
-            .save_file()
-        {
+        let decoded_recording = self.active_driver_uses_decoded_recording();
+        let extension = if decoded_recording { "es" } else { "raw" };
+        let default_name = format!("output_{}.{extension}", format_timestamp_now());
+        let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
+        if decoded_recording {
+            dialog = dialog
+                .add_filter("Event Stream (.es)", &["es"])
+                .add_filter("DAT v2 (.dat)", &["dat"]);
+        } else {
+            dialog = dialog.add_filter("RAW", &["raw"]);
+        }
+        if let Some(path) = dialog.save_file() {
             self.output_path = path.display().to_string();
         }
     }
@@ -713,9 +733,11 @@ impl CameraApp {
                 return Err(error.clone());
             }
         }
-        let actual_path = output_path.unwrap_or(self.validated_output_path()?);
-        let controller =
-            self.start_pipeline_inner_with_recording(false, Some(actual_path.clone()), metadata)?;
+        let (controller, actual_path) =
+            self.start_pipeline_inner_with_recording(false, output_path, metadata)?;
+        let actual_path = actual_path.ok_or_else(|| {
+            "recording pipeline did not return its resolved output path".to_owned()
+        })?;
         self.sync_pipeline_requirements(&controller);
         // Coverage is a per-session statement about this stream's live series.
         self.live_analysis_windows_seen = 0;
@@ -752,6 +774,7 @@ impl CameraApp {
         let saved_live_state = SavedLiveState {
             config: self.config.clone(),
             mask_file: self.mask_file.clone(),
+            active_driver_id: self.active_driver_id.clone(),
             camera_info: self.camera_info.clone(),
         };
 
@@ -819,6 +842,7 @@ impl CameraApp {
         self.mode = AppMode::Replaying;
         self.sync_live_control_execution();
         self.with_active_viewer_mut(ViewerState::clear_session_state);
+        self.active_driver_id = None;
         self.camera_info = Some(replay_info);
         self.config = display_config;
         let global = self.config.global.clone();
@@ -1028,6 +1052,7 @@ impl CameraApp {
         preview_only: bool,
     ) -> Result<PipelineController, String> {
         self.start_pipeline_inner_with_recording(preview_only, None, BTreeMap::new())
+            .map(|(controller, _)| controller)
     }
 
     pub(super) fn start_pipeline_inner_with_recording(
@@ -1035,38 +1060,11 @@ impl CameraApp {
         preview_only: bool,
         explicit_output_path: Option<PathBuf>,
         recording_metadata: BTreeMap<String, String>,
-    ) -> Result<PipelineController, String> {
+    ) -> Result<(PipelineController, Option<PathBuf>), String> {
         self.sync_config_global_from_runtime();
 
-        let options = if preview_only {
-            PipelineOptions::preview_only(self.sensor_width, self.sensor_height)
-        } else {
-            let output_path = match explicit_output_path {
-                Some(path) => path,
-                None => self.validated_output_path()?,
-            };
-            if let Some(parent) = output_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("failed creating output directory {}: {e}", parent.display())
-                })?;
-            }
-            let mut opts = PipelineOptions::new(output_path);
-            opts.sensor_width = self.sensor_width;
-            opts.sensor_height = self.sensor_height;
-            opts.disk_writer_buffer_bytes = mib_to_bytes(self.disk_writer_buffer_mib);
-            if self.record_sensor_telemetry {
-                opts.sensor_telemetry = Some(SensorTelemetryOptions::default());
-            }
-            opts
-        };
-
         let opened = match self.active_driver_id.as_deref() {
-            Some(id)
-                if self
-                    .camera_registry
-                    .driver(id)
-                    .is_some_and(|driver| driver.is_virtual()) =>
-            {
+            Some(id) if self.camera_registry.driver(id).is_some() => {
                 self.camera_registry.open(id, None)
             }
             _ => self.camera_registry.open_first(),
@@ -1089,7 +1087,41 @@ impl CameraApp {
         self.camera_info = Some(camera_info.clone());
         self.camera_capabilities = capabilities;
         self.active_driver_id = Some(driver_id);
-        let mut options = options;
+        let decoded_recording = matches!(&opened.stream, CameraStream::DecodedBatches { .. });
+
+        let (mut options, recording_path) = if preview_only {
+            (
+                PipelineOptions::preview_only(self.sensor_width, self.sensor_height),
+                None,
+            )
+        } else {
+            let output_path = match explicit_output_path {
+                Some(path) => {
+                    let output_path = normalize_recording_output_path(path, decoded_recording);
+                    if fs::symlink_metadata(&output_path).is_ok() {
+                        return Err(format!(
+                            "recording target already exists: {}",
+                            output_path.display()
+                        ));
+                    }
+                    output_path
+                }
+                None => self.validated_output_path()?,
+            };
+            if let Some(parent) = output_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed creating output directory {}: {e}", parent.display())
+                })?;
+            }
+            let mut opts = PipelineOptions::new(output_path.clone());
+            opts.sensor_width = self.sensor_width;
+            opts.sensor_height = self.sensor_height;
+            opts.disk_writer_buffer_bytes = mib_to_bytes(self.disk_writer_buffer_mib);
+            if self.record_sensor_telemetry {
+                opts.sensor_telemetry = Some(SensorTelemetryOptions::default());
+            }
+            (opts, Some(output_path))
+        };
         options.plugin_event_history = false;
         if !preview_only {
             let mut metadata = RecordingMetadata::from_context(&camera_info, &self.config)
@@ -1102,7 +1134,7 @@ impl CameraApp {
             .spawn_pipeline(self.config.clone(), options)
             .map_err(|e| format!("pipeline start failed: {e}"))?;
         sync_acq_time_atomic(&controller.acq_time_us, self.acq_time_ms);
-        Ok(controller)
+        Ok((controller, recording_path))
     }
 
     pub(super) fn set_replay_paused_internal(&self, controls: &ReplayControls, paused: bool) {
@@ -1547,7 +1579,14 @@ impl CameraApp {
         if let Some(saved) = self.saved_live_state.take() {
             self.config = saved.config;
             self.mask_file = saved.mask_file;
-            self.camera_info = saved.camera_info;
+            self.active_driver_id = saved
+                .active_driver_id
+                .filter(|driver_id| self.camera_registry.driver(driver_id).is_some());
+            self.camera_info = if self.active_driver_id.is_some() {
+                saved.camera_info
+            } else {
+                None
+            };
             let global = self.config.global.clone();
             self.apply_global_config(&global);
         }

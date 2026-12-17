@@ -28,6 +28,63 @@ fn unique_recording_test_dir() -> PathBuf {
     std::env::temp_dir().join(format!("augur-recording-contract-{pid}-{nanos}-{seq}"))
 }
 
+fn camera_app_for_test() -> (CameraApp, PathBuf) {
+    let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let directory = unique_recording_test_dir();
+    let app = CameraApp::new_with_plugins_dir(&cc, directory.clone(), false);
+    (app, directory)
+}
+
+struct NonVirtualDecodedDriver(augur_core::simulated_camera::SimulatedCameraDriver);
+
+impl augur_core::camera::CameraDriver for NonVirtualDecodedDriver {
+    fn driver_id(&self) -> &str {
+        "simulated"
+    }
+
+    fn display_name(&self) -> &str {
+        "Nonvirtual decoded test source"
+    }
+
+    fn is_virtual(&self) -> bool {
+        false
+    }
+
+    fn default_capabilities(&self) -> augur_core::camera::CameraCapabilities {
+        augur_core::camera::CameraDriver::default_capabilities(&self.0)
+    }
+
+    fn enumerate(&self) -> augur_core::Result<Vec<augur_core::camera::CameraDescriptor>> {
+        augur_core::camera::CameraDriver::enumerate(&self.0)
+    }
+
+    fn open(
+        &self,
+        device_id: Option<&str>,
+    ) -> augur_core::Result<augur_core::camera::OpenedCamera> {
+        augur_core::camera::CameraDriver::open(&self.0, device_id)
+    }
+}
+
+fn plugin_camera_source(
+    driver_id: &str,
+    is_virtual: bool,
+) -> augur_runtime::PluginCameraSourceSummary {
+    augur_runtime::PluginCameraSourceSummary {
+        plugin_index: 0,
+        plugin_id: Some("org.example.source".into()),
+        plugin_name: "Example Source".into(),
+        descriptor: augur_plugin_api::CameraSourceDescriptorV1 {
+            driver_id: driver_id.into(),
+            display_name: "Example Source".into(),
+            is_virtual,
+        },
+        capabilities: augur_core::camera::CameraCapabilities::default(),
+        devices: Vec::new(),
+        is_virtual,
+    }
+}
+
 #[test]
 fn configured_recordings_finish_without_reopening_preview() {
     assert!(!should_resume_plugin_preview(true, false, true));
@@ -64,25 +121,326 @@ fn plugin_recording_paths_are_confined_and_never_overwritten() {
     fs::create_dir_all(root.join("runs")).expect("test directory exists");
     let configured = root.join("manual.raw");
 
-    let path = resolve_plugin_recording_path(&configured, None, "runs/point", "run-1", false)
-        .expect("relative child path is accepted");
+    let path =
+        resolve_plugin_recording_path(&configured, None, "runs/point", "run-1", false, false, true)
+            .expect("relative child path is accepted");
     assert_eq!(
         path,
         fs::canonicalize(&root).unwrap().join("runs/point.raw")
     );
     fs::write(&path, b"existing").expect("collision fixture is written");
-    let (code, _) = resolve_plugin_recording_path(&configured, None, "runs/point", "run-1", false)
-        .expect_err("existing path is rejected");
+    let (code, _) =
+        resolve_plugin_recording_path(&configured, None, "runs/point", "run-1", false, false, true)
+            .expect_err("existing path is rejected");
     assert_eq!(code, "recording_path_exists");
 
-    let (code, _) = resolve_plugin_recording_path(&configured, None, "../escape", "run-1", false)
-        .expect_err("traversal is rejected");
+    let (code, _) =
+        resolve_plugin_recording_path(&configured, None, "../escape", "run-1", false, false, true)
+            .expect_err("traversal is rejected");
     assert_eq!(code, "path_outside_output_directory");
-    let (code, _) = resolve_plugin_recording_path(&configured, None, "/tmp/escape", "run-1", false)
-        .expect_err("absolute path is rejected");
+    let (code, _) = resolve_plugin_recording_path(
+        &configured,
+        None,
+        "/tmp/escape",
+        "run-1",
+        false,
+        false,
+        true,
+    )
+    .expect_err("absolute path is rejected");
     assert_eq!(code, "path_outside_output_directory");
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn plugin_camera_source_sync_rebuilds_registry_and_retires_missing_selection() {
+    let (mut app, directory) = camera_app_for_test();
+    let source = plugin_camera_source("org.example.source", false);
+
+    app.sync_plugin_camera_sources(vec![source.clone()]);
+    let driver = app
+        .camera_registry
+        .driver(source.driver_id())
+        .expect("source driver is registered");
+    assert_eq!(driver.display_name(), "Example Source");
+    assert!(!driver.is_virtual());
+    assert!(app.camera_registry.driver("simulated").is_some());
+    assert!(app.camera_registry.driver("prophesee-evk4").is_some());
+
+    app.active_driver_id = Some(source.driver_id().to_owned());
+    app.camera_info = Some(augur_core::camera::DeviceInfo::default());
+    app.sync_plugin_camera_sources(Vec::new());
+    assert!(app.camera_registry.driver(source.driver_id()).is_none());
+    assert_eq!(app.active_driver_id, None);
+    assert!(app.camera_info.is_none());
+
+    app.active_driver_id = Some("simulated".into());
+    app.camera_info = Some(augur_core::camera::DeviceInfo::default());
+    app.sync_plugin_camera_sources(vec![source]);
+    assert_eq!(app.active_driver_id.as_deref(), Some("simulated"));
+    assert!(app.camera_info.is_some());
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn initial_control_catalog_registers_sources_despite_stale_analysis_epoch() {
+    let (mut app, directory) = camera_app_for_test();
+    let source = plugin_camera_source("org.example.initial-source", true);
+    assert_eq!(app.current_analysis_epoch(), 1);
+
+    app.apply_live_control_result(augur_runtime::LiveControlResult {
+        epoch: 0,
+        execution: augur_plugin_api::ExecutionContext::fail_closed(),
+        ui_descriptors: Vec::new(),
+        plugins: Vec::new(),
+        camera_sources: vec![source.clone()],
+        host_snapshot_sequence: 0,
+        host_snapshots: Vec::new(),
+        host_requests: Vec::new(),
+        action_outcomes: Vec::new(),
+        warnings: Vec::new(),
+        event_store_usage_bytes: 123,
+        event_store_frame_count: 45,
+    });
+
+    assert!(app.camera_registry.driver(source.driver_id()).is_some());
+    assert_eq!(app.event_store_usage_bytes, 0);
+    assert_eq!(app.event_store_frame_count, 0);
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn stream_metadata_reports_selected_driver_provenance() {
+    let (mut app, directory) = camera_app_for_test();
+
+    app.active_driver_id = None;
+    let metadata = app.current_stream_metadata();
+    assert_eq!(metadata.driver_id, "");
+    assert!(!metadata.source_is_virtual);
+
+    app.active_driver_id = Some("simulated".into());
+    let metadata = app.current_stream_metadata();
+    assert_eq!(metadata.driver_id, "simulated");
+    assert!(metadata.source_is_virtual);
+
+    app.active_driver_id = Some("prophesee-evk4".into());
+    let metadata = app.current_stream_metadata();
+    assert_eq!(metadata.driver_id, "prophesee-evk4");
+    assert!(!metadata.source_is_virtual);
+
+    let source = plugin_camera_source("org.example.virtual-source", true);
+    app.sync_plugin_camera_sources(vec![source.clone()]);
+    app.active_driver_id = Some(source.driver_id().to_owned());
+    let metadata = app.current_stream_metadata();
+    assert_eq!(metadata.driver_id, source.driver_id());
+    assert!(metadata.source_is_virtual);
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn replay_close_revalidates_saved_driver_and_does_not_restore_removed_source() {
+    let (mut app, directory) = camera_app_for_test();
+    let source = plugin_camera_source("org.example.removed-source", true);
+    app.sync_plugin_camera_sources(vec![source.clone()]);
+    app.saved_live_state = Some(SavedLiveState {
+        config: app.config.clone(),
+        mask_file: app.mask_file.clone(),
+        active_driver_id: Some(source.driver_id().to_owned()),
+        camera_info: Some(augur_core::camera::DeviceInfo::default()),
+    });
+
+    // Entering replay clears live-driver provenance. The saved selection is
+    // restored only if its driver still exists when replay closes.
+    app.active_driver_id = None;
+    app.mode = AppMode::Replaying;
+    let metadata = app.current_stream_metadata();
+    assert_eq!(metadata.driver_id, "");
+    assert!(!metadata.source_is_virtual);
+
+    app.sync_plugin_camera_sources(Vec::new());
+    app.restore_saved_live_state();
+    assert_eq!(app.active_driver_id, None);
+    assert!(app.camera_info.is_none());
+
+    app.saved_live_state = Some(SavedLiveState {
+        config: app.config.clone(),
+        mask_file: app.mask_file.clone(),
+        active_driver_id: Some("simulated".into()),
+        camera_info: Some(augur_core::camera::DeviceInfo::default()),
+    });
+    app.restore_saved_live_state();
+    assert_eq!(app.active_driver_id.as_deref(), Some("simulated"));
+    assert!(app.camera_info.is_some());
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn recording_paths_follow_decoded_and_packet_driver_formats() {
+    let (mut app, directory) = camera_app_for_test();
+    let root = directory.join("captures");
+
+    app.active_driver_id = Some("simulated".into());
+    for (requested, expected) in [
+        ("manual.raw", "manual.es"),
+        ("manual", "manual.es"),
+        ("manual.es", "manual.es"),
+        ("manual.dat", "manual.dat"),
+    ] {
+        app.output_path = root.join(requested).display().to_string();
+        assert_eq!(
+            app.validated_output_path().unwrap(),
+            root.join(expected),
+            "decoded output normalization failed for {requested}"
+        );
+    }
+
+    let source = plugin_camera_source("org.example.hardware-source", false);
+    app.sync_plugin_camera_sources(vec![source.clone()]);
+    app.active_driver_id = Some(source.driver_id().to_owned());
+    assert!(app.active_driver_uses_decoded_recording());
+
+    let configured = root.join("configured.raw");
+    for (requested, expected) in [
+        ("plugin", "plugin.es"),
+        ("plugin-raw.raw", "plugin-raw.es"),
+        ("plugin-es.es", "plugin-es.es"),
+        ("plugin-dat.dat", "plugin-dat.dat"),
+    ] {
+        let path = resolve_plugin_recording_path(
+            &configured,
+            root.to_str(),
+            requested,
+            "run",
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(path.file_name().unwrap(), expected);
+    }
+
+    app.active_driver_id = Some("prophesee-evk4".into());
+    assert!(!app.active_driver_uses_decoded_recording());
+    app.output_path = root.join("physical").display().to_string();
+    assert_eq!(
+        app.validated_output_path().unwrap(),
+        root.join("physical.raw")
+    );
+    let physical = resolve_plugin_recording_path(
+        &configured,
+        root.to_str(),
+        "physical-plugin",
+        "run",
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(physical.file_name().unwrap(), "physical-plugin.raw");
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn automatic_decoded_fallback_finalizes_es_paths_and_checks_final_collisions() {
+    let (mut app, directory) = camera_app_for_test();
+    let mut registry = augur_core::camera::CameraDriverRegistry::new();
+    registry.register(Box::new(NonVirtualDecodedDriver(
+        augur_core::simulated_camera::SimulatedCameraDriver,
+    )));
+    app.camera_registry = registry;
+    let capabilities = app.camera_registry.default_capabilities();
+    app.apply_discovered_capabilities(capabilities, true);
+    let root = directory.join("fallback");
+
+    // No selection: open_first() discovers the nonvirtual decoded source. The
+    // final path is chosen only after that stream's actual kind is known.
+    app.active_driver_id = None;
+    app.output_path = root.join("manual.raw").display().to_string();
+    let actual = app
+        .begin_recording(None, std::collections::BTreeMap::new(), None)
+        .unwrap();
+    assert_eq!(actual, root.join("manual.es"));
+    assert_eq!(app.active_driver_id.as_deref(), Some("simulated"));
+    app.stop_pipeline();
+
+    // Host-command path resolution happens before the fallback opens. Its
+    // timestamp survives extension normalization, and collision checks apply
+    // to the final .es target rather than the preliminary .raw request.
+    app.active_driver_id = None;
+    let requested = resolve_plugin_recording_path(
+        &root.join("configured.raw"),
+        root.to_str(),
+        "host",
+        "run",
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(requested.extension().unwrap(), "raw");
+    let actual = app
+        .begin_recording(
+            Some(requested.clone()),
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(actual.extension().unwrap(), "es");
+    assert_eq!(actual.file_stem().unwrap(), requested.file_stem().unwrap());
+    app.stop_pipeline();
+
+    // A provisional .raw collision is irrelevant when the actual decoded
+    // target is .es. Defer that check instead of rejecting an available path.
+    fs::write(root.join("provisional.raw"), b"keep raw").unwrap();
+    app.active_driver_id = None;
+    let requested = resolve_plugin_recording_path(
+        &root.join("configured.raw"),
+        root.to_str(),
+        "provisional.raw",
+        "run",
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    let actual = app
+        .begin_recording(Some(requested), std::collections::BTreeMap::new(), None)
+        .unwrap();
+    assert_eq!(actual.file_name().unwrap(), "provisional.es");
+    app.stop_pipeline();
+    assert_eq!(fs::read(root.join("provisional.raw")).unwrap(), b"keep raw");
+
+    fs::write(root.join("collision.es"), b"keep").unwrap();
+    app.active_driver_id = None;
+    let requested = resolve_plugin_recording_path(
+        &root.join("configured.raw"),
+        root.to_str(),
+        "collision.raw",
+        "run",
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    let error = app
+        .begin_recording(Some(requested), std::collections::BTreeMap::new(), None)
+        .unwrap_err();
+    assert!(error.contains("collision.es"), "unexpected error: {error}");
+    assert_eq!(fs::read(root.join("collision.es")).unwrap(), b"keep");
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -96,6 +454,8 @@ fn plugin_recording_root_overrides_global_and_rejects_invalid_roots() {
         "session/point",
         "run",
         false,
+        false,
+        true,
     )
     .unwrap();
     assert_eq!(
@@ -107,24 +467,48 @@ fn plugin_recording_root_overrides_global_and_rejects_invalid_roots() {
     assert!(!root.join("wrong").exists());
     for invalid in ["", "relative", "../escape"] {
         assert_eq!(
-            resolve_plugin_recording_path(&configured, Some(invalid), "point", "run", false)
-                .unwrap_err()
-                .0,
+            resolve_plugin_recording_path(
+                &configured,
+                Some(invalid),
+                "point",
+                "run",
+                false,
+                false,
+                true
+            )
+            .unwrap_err()
+            .0,
             "invalid_recording_root"
         );
     }
     assert_eq!(
-        resolve_plugin_recording_path(&configured, selected.to_str(), "../escape", "run", false)
-            .unwrap_err()
-            .0,
+        resolve_plugin_recording_path(
+            &configured,
+            selected.to_str(),
+            "../escape",
+            "run",
+            false,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .0,
         "path_outside_output_directory"
     );
     let file_root = root.join("file");
     fs::write(&file_root, b"file").unwrap();
     assert_eq!(
-        resolve_plugin_recording_path(&configured, file_root.to_str(), "point", "run", false)
-            .unwrap_err()
-            .0,
+        resolve_plugin_recording_path(
+            &configured,
+            file_root.to_str(),
+            "point",
+            "run",
+            false,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .0,
         "output_directory_unavailable"
     );
     fs::remove_dir_all(root).unwrap();
@@ -142,15 +526,23 @@ fn plugin_recording_rejects_symlink_escape_before_creating_children() {
     symlink(&outside, selected.join("escape")).unwrap();
     let configured = selected.join("manual.raw");
     assert_eq!(
-        resolve_plugin_recording_path(&configured, None, "escape/new/point", "run", false)
-            .unwrap_err()
-            .0,
+        resolve_plugin_recording_path(
+            &configured,
+            None,
+            "escape/new/point",
+            "run",
+            false,
+            false,
+            true
+        )
+        .unwrap_err()
+        .0,
         "path_outside_output_directory"
     );
     assert!(!outside.join("new").exists());
     symlink(outside.join("missing"), selected.join("dangling.raw")).unwrap();
     assert_eq!(
-        resolve_plugin_recording_path(&configured, None, "dangling", "run", false)
+        resolve_plugin_recording_path(&configured, None, "dangling", "run", false, false, true)
             .unwrap_err()
             .0,
         "recording_path_exists"
