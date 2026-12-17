@@ -1,6 +1,6 @@
 # Recording Format
 
-AugurRS records raw event data in EVT3 format and writes a companion sidecar that keeps the active camera configuration together with recording metadata.
+AugurRS records native packet streams as raw EVT3. Already-decoded batch streams instead write standard Event Stream v2.0 DVS (`.es`) or DAT v2 (`.dat`) selected by the output extension; core does not synthesize vendor-specific `.raw` data. Every recording writes a companion sidecar that keeps the active camera configuration together with recording metadata.
 
 ## Output Files
 
@@ -9,7 +9,7 @@ Recording `captures/run.raw` produces:
 - `captures/run.raw`
 - `captures/run.toml`
 
-The `.toml` sidecar stores the configuration used for that capture so recordings remain reproducible.
+A decoded recording to `captures/run.es` or `captures/run.dat` likewise produces that event file plus `captures/run.toml`. Decoded recording setup refuses to overwrite an existing event, telemetry, or sidecar file. The `.toml` sidecar stores the configuration used for that capture so recordings remain reproducible.
 That includes the host-owned `[global]` settings block that records pixel scale, configured sensor
 geometry, acquisition time, retained history budget, and advanced GUI/runtime tuning, plus a
 `[metadata]` table with device identity, software provenance, and post-recording timing fields.
@@ -38,6 +38,10 @@ If the user leaves the geometry untouched, those values default to `1280x720`. O
 that only contain geometry still open normally, and older Augur builds skip the newer metadata lines
 without breaking replay.
 
+## Decoded Event Output
+
+`.es` output uses the Event Stream v2.0 DVS header and five-byte CD records, with `0xFF` overflow bytes for each full 127 µs timestamp gap. Timestamp regressions are clamped to the previous high-water timestamp. `.dat` output uses the DAT v2 geometry header and eight-byte little-endian CD records; timestamps occupy 32 bits and coordinates use the format's 14-bit fields. DAT setup and batch writes reject geometry or coordinates outside that range instead of wrapping them. These CD-only outputs do not encode external trigger records. Multi-batch recordings can be reopened through the normal decoded replay readers.
+
 ## Sidecar Metadata
 
 The sidecar keeps the effective camera config at the top level and adds a `[metadata]` table with:
@@ -62,9 +66,9 @@ Stop recording with `Ctrl+C` or `--duration-s`.
 
 The recording path is designed to stay bounded under load:
 
-- output files and EVT3 headers are prepared before streaming starts
-- disk writes use bounded backpressure instead of unbounded buffering
-- already-read packets are still drained into the disk queue during shutdown
+- output files and format headers are prepared before streaming starts
+- native disk writes use bounded backpressure instead of unbounded buffering; decoded writers apply backpressure directly at batch boundaries
+- already-read native packets are still drained into the disk queue during shutdown
 - preview delivery is lossy so it does not block USB streaming
 - worker errors are surfaced back to the CLI or GUI session
 

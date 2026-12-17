@@ -142,7 +142,7 @@ AugurRS provides direct, auditable hardware control with no vendor SDK dependenc
 | Camera / source | Sensor / stream | Crate | Access |
 |---|---|---|---|
 | **Prophesee EVK4 / IMX636** | IMX636 over USB 3.0 | `augur-prophesee` | Connect the camera, then probe, preview, or record |
-| **Simulated Event Camera** | Built-in `640x480` synthetic event stream | `augur-core` | `Camera -> Use Simulated Camera` in the GUI or `augur status --driver simulated` on the CLI |
+| **Simulated Event Camera** | Built-in `640x480` synthetic event stream | `augur-core` | Select `simulated` under `Camera -> Virtual / plugin sources` in the GUI or use `augur status --driver simulated` on the CLI |
 | *More hardware backends* | — | — | *Planned* |
 
 ### Capture Pipeline
@@ -150,6 +150,7 @@ AugurRS provides direct, auditable hardware control with no vendor SDK dependenc
 - **Direct hardware path** — Treuzell USB transport + IMX636 register programming
 - **Backpressured 3-thread pipeline** — USB reader, bounded disk writer, lossy preview decoder. Recording never blocks on the UI, never grows unbounded in memory
 - **Reproducible sessions** — every `.raw` file gets a self-describing EVT3 header plus a `.toml` sidecar with config, provenance, and timing metadata
+- **Standard decoded output** — already-decoded sources record `.es` (Event Stream v2.0 DVS) or `.dat` (v2) with the same sidecar and optional sensor telemetry; core never synthesizes vendor-specific `.raw`
 
 ### Sensor Control
 

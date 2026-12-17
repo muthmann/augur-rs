@@ -12,9 +12,9 @@ cargo run --bin augur -- status --driver simulated
 ## Command Summary
 
 ```text
-augur devices
-augur status [--config <PATH>] [--driver <ID>] [--device <ID>]
-augur record <OUTPUT> [--config <PATH>] [--driver <ID>] [--device <ID>]
+augur devices [--plugins-dir <DIR>]
+augur status [--config <PATH>] [--plugins-dir <DIR>] [--driver <ID>] [--device <ID>]
+augur record <OUTPUT> [--config <PATH>] [--plugins-dir <DIR>] [--driver <ID>] [--device <ID>]
              [--duration-s <SECONDS>] [--experiment-id <ID>]
              [--operator <NAME>] [--notes <TEXT>]
 augur analyze <INPUT> --out <DIR> [--config <PATH>] [--plugins-dir <DIR>]
@@ -39,7 +39,7 @@ augur update [--check-only] [--yes]
 - `--device <ID>` selects a device ID. It can be combined with `--driver` or used on its own to find a matching registered device.
 - With neither flag, Augur opens the first available physical camera. Virtual drivers are not selected automatically.
 
-Run `augur devices` to see the driver and device IDs available on the current machine. The simulated camera always enumerates device `sim-0` with a `640x480` stream.
+Run `augur devices` to see the driver and device IDs available on the current machine. The simulated camera always enumerates device `sim-0` with a `640x480` stream. `devices`, `status`, and `record` also accept `--plugins-dir <DIR>` to load camera-source plugins from an explicit existing directory; without the flag they use `~/.augur/plugins/` when present. Registered drivers are labelled `[hardware]` or `[virtual]`.
 
 ## `devices`
 
@@ -49,7 +49,7 @@ List registered camera drivers and detected devices, including each driver's def
 augur devices
 ```
 
-The registered drivers include the Prophesee hardware backend and the built-in simulated backend, so this command is also useful without camera hardware.
+The registered drivers include the Prophesee hardware backend and the built-in simulated backend, plus any loaded camera-source plugins, so this command is also useful without camera hardware.
 
 ## `status`
 
@@ -72,7 +72,7 @@ Flags:
 
 ## `record`
 
-Record a camera stream to `<OUTPUT>`. For an EVK4, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata.
+Record a camera stream to `<OUTPUT>`. For an EVK4, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. Decoded sources, including the simulated camera and camera-source plugins, default to `.es`; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`.
 
 ```bash
 augur record captures/session.raw
@@ -84,6 +84,7 @@ augur record captures/session.raw --experiment-id exp-42 --operator "Ada Lovelac
 Flags:
 
 - `--config <PATH>` loads the camera configuration; otherwise defaults appropriate to the opened camera are used.
+- `--plugins-dir <DIR>` loads camera-source plugins from an explicit existing directory instead of the default plugin directory.
 - `--driver <ID>` and `--device <ID>` select the camera as described above.
 - `--duration-s <SECONDS>` stops automatically after the requested whole-second duration. Without it, recording continues until `Ctrl+C`.
 - `--experiment-id <ID>` stores a lab or notebook reference in the sidecar metadata.

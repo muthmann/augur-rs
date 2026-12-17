@@ -53,6 +53,7 @@ The main safe authoring types exported by `augur-plugin-api` are:
 - `Plugin`, `PluginFrame`, `HostOutput`, `HostContext`, and `EventStoreHandle`;
 - `export_plugin!` for ordinary analysis/vision plugins;
 - `ControlPlugin`, `PluginControlContext`, and `export_control_plugin!` for the optional control plane;
+- `CameraSourcePlugin`, `CameraSourceSession`, and `export_plugin!(Type, source)` for optional decoded camera/event sources;
 - `PluginInput`, `PluginStateKind`, `PluginCapabilities`, and `PluginDiscontinuity`;
 - `ExecutionContext` and `ExecutionMode`;
 - `SettingsSchema`, `SettingItem`, `SettingKind`, and `StatusEntry`;
@@ -84,7 +85,7 @@ asset_prefix = "event_activity"
 token_env = "AUGUR_PLUGIN_GITHUB_TOKEN"
 ```
 
-`id` is required for control-plane routing and is the stable identity used by `dependencies()`. IDs start with a lowercase ASCII letter or digit and otherwise contain only lowercase ASCII letters, digits, `.`, `-`, and `_`. `name` and `version` are required. `description`, `domain`, `library`, `min_augur_version`, `host_commands`, and `update` are optional. See [Dynamic Plugin Loading](./dynamic-plugins.md) for library resolution and manager workflows.
+`id` is required for control-plane routing and is the stable identity used by `dependencies()`. IDs start with a lowercase ASCII letter or digit and otherwise contain only lowercase ASCII letters, digits, `.`, `-`, and `_`. `name` and `version` are required. `description`, `domain`, `library`, `min_augur_version`, `host_commands`, `provides_camera_source`, and `update` are optional. Set `provides_camera_source = true` for a source plugin so an unloaded manifest still describes its capability; loaded drivers are discovered from the actual source vtable. See [Dynamic Plugin Loading](./dynamic-plugins.md) for library resolution and manager workflows.
 
 `min_augur_version` declares the oldest host release with every context key, command, and behavior the plugin needs. ABI compatibility alone does not make a plugin behaviorally compatible with an older host.
 
@@ -110,10 +111,12 @@ fn dependencies(&self) -> &[&'static str] {
 
 `HostContext` provides transient and persistent publish/get methods. Host-published stream configuration is available through `HostContext::stream_metadata()` under `CTX_STREAM_METADATA`. The domain-neutral `StreamMetadata` fields are:
 
-- `sensor_width`, `sensor_height`, `pixel_pitch_nm`, and `pixel_scale_calibrated`;
+- `sensor_width`, `sensor_height`, `driver_id`, `source_is_virtual`, `pixel_pitch_nm`, and `pixel_scale_calibrated`;
 - `acq_time_ms` and `event_store_budget_bytes`;
 - `record_sensor_telemetry`;
 - `roi`, `masked_pixels`, and `active_filters`.
+
+`driver_id` and `source_is_virtual` describe the selected live camera driver. Replay and decoded-import frames clear live-driver provenance, so they publish an empty `driver_id` and `source_is_virtual = false` rather than attributing data to a previously selected camera.
 
 Use `HostContext::sensor_monitoring()` for optional sensor measurements. It returns `None` on replay, decoded imports, offline analysis, and cameras without monitoring data. Do not make deterministic analysis results depend on its presence; use it for provenance, logging, and sanity checks. Each measurement is independently optional, and `age_s` describes how old the reading is relative to the frame.
 
@@ -187,7 +190,13 @@ A device owner or workflow coordinator additionally implements `ControlPlugin` a
 augur_plugin_api::export_control_plugin!(DeviceOwnerPlugin);
 ```
 
-This attaches a `PluginControlVTable` containing `process_control`, `handle_service_request`, and `control_snapshots`. The runtime exposes its presence through `DynPlugin::has_control_extension`. `process_control` runs on the same worker-owned plugin instance at a bounded 50 ms cadence, even without camera frames. See [Plugin Service Control Plane](./plugin-service-control-plane.md) for request routing, capabilities, receipts, and safety rules.
+This attaches a `PluginControlVTable` containing `process_control`, `handle_service_request`, and `control_snapshots`. The runtime exposes its presence through `DynPlugin::has_control_extension`. `process_control` runs on the same worker-owned plugin instance at a bounded 50 ms cadence, even without camera frames. `request_service_with_binary` and `handle_service_request_binary` carry an exact byte payload alongside the JSON envelope. The dedupe cache retains only the request plus a payload length/hash fingerprint, never the raw bytes. See [Plugin Service Control Plane](./plugin-service-control-plane.md) for request routing, capabilities, receipts, and safety rules.
+
+## Optional Camera Source Extension
+
+Implement `CameraSourcePlugin` and export with `augur_plugin_api::export_plugin!(Type, source)` (add `control` as well when both extensions are needed). The source descriptor identifies the generic driver, capabilities describe geometry and optional controls, and each opened `CameraSourceSession` yields decoded CD and external-trigger batches through its call-scoped sink. Sessions are `Send`, self-contained, and support configuration and selective monitoring through the same versioned API types used by the control plane.
+
+The runtime validates every source callback, opens sources on the worker-owned plugin instance for the GUI bridge or under the manager mutex for direct CLI use, and adapts sessions to `augur-core`'s `EventBatchReader`. Analysis-pass enablement is independent: any loaded source plugin may provide a camera stream. Open sessions retain their dynamic library and prevent unload, reload, and rescan until the reader is dropped. The GUI lists loaded sources in the Camera menu alongside built-in drivers; CLI `devices`, `status`, and `record` discover them from the default plugin directory or an explicit `--plugins-dir`. Decoded sources record to `.es` by default or `.dat` when explicitly selected.
 
 ## Lifecycle And State
 
@@ -202,10 +211,12 @@ Do not retain host borrows or cache `EventStoreHandle` frame ranges across `proc
 | `augur-plugin-api/src/ffi.rs` | ABI v7 constant, C layouts, `MarkerShape`, and `PluginVTable` |
 | `augur-plugin-api/src/helpers.rs` | `Plugin`, `HostOutput`, `HostContext`, and execution wrappers |
 | `augur-plugin-api/src/control.rs` | `ControlPlugin`, `PluginControlVTable`, services, snapshots, and host commands |
+| `augur-plugin-api/src/source.rs` | `CameraSourcePlugin`, source sessions, and decoded batch FFI |
 | `augur-plugin-api/src/context/` | stream metadata, host-view descriptors, and dataset types |
 | `augur-plugin-api/src/dataset_codec.rs` | `AGD1` binary dataset framing and JSON fallback decoding |
 | `augur-plugin-api/src/macros.rs` | `export_plugin!` and `export_control_plugin!` |
 | `augur-runtime/src/loader.rs` | dynamic loading and FFI callback bridges |
+| `augur-runtime/src/camera_source.rs` | API/core conversion, source drivers, and session lifetime management |
 | `augur-runtime/src/manager.rs` | host-managed enablement and DAG execution order |
 | `augur-runtime/src/worker.rs` | worker-owned instances, live analysis, and control ticks |
 | `augur-runtime/src/datasets.rs` | worker-side dataset validation, decoding, and generation caching |

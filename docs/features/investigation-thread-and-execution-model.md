@@ -6,7 +6,7 @@ This note is the threading companion to [Investigation Dataflow And Memory Model
 
 The short version is:
 
-- Native packet capture uses a stream/USB reader and preview decoder, plus a disk writer while recording; supported cameras can also have independent control and sensor-telemetry workers. Decoded-batch replay instead uses one batch worker that reads batches and feeds the same preview accumulator.
+- Native packet capture uses a stream/USB reader and preview decoder, plus a disk writer while recording; supported cameras can also have independent control and sensor-telemetry workers. Decoded-batch sources instead use one batch worker that reads batches, applies live configuration and monitoring at batch boundaries, feeds the same preview accumulator, and optionally writes `.es`/`.dat` recordings; telemetry CSV output keeps its separate writer.
 - All egui input, workspace state, host-tool execution, scene assembly, and WGPU command submission run on the GUI thread.
 - ABI v7 plugins run on the persistent `augur-runtime` `LiveAnalysisWorker`, including paused-replay recomputation. The GUI does not keep a second `UiMirror` plugin instance.
 - Deterministic analysis runs use separate worker threads and separate `PluginManager` instances with `ExecutionMode::OfflineAnalysis` and effects disabled.
@@ -23,7 +23,7 @@ The former built-in ImageJ TCP worker is gone. ImageJ/Fiji streaming was extract
 | `usb_thread` | `augur-core/src/pipeline/mod.rs` and `stream_loop.rs` | until native pipeline stop | reads packet-stream input and fans out preview and disk data |
 | Camera control thread | `augur-core/src/pipeline/mod.rs` | while a split-stream camera is active | configures/starts/stops the camera and polls sensor monitoring without pausing the packet reader |
 | Sensor telemetry writer | `augur-core/src/pipeline/mod.rs` and `telemetry.rs` | while companion telemetry recording is enabled | writes queued sensor samples and flushes the companion output |
-| Batch replay worker | `spawn_batch_pipeline` in `augur-core/src/pipeline/mod.rs` | until decoded replay stops | reads `EventBatch` values and feeds `PreviewAccumulator`; decoded batch replay has no separate raw disk writer |
+| Batch stream worker | `spawn_batch_pipeline` in `augur-core/src/pipeline/mod.rs` | until the decoded source stops | reads/configures/monitors `EventBatchReader`, feeds `PreviewAccumulator`, and writes optional `.es`/`.dat` output directly at batch boundaries |
 | `preview_thread` | `augur-core/src/pipeline/mod.rs` and `decoder.rs` | until native pipeline stop | decodes events, accumulates frames/histograms, appends retained frames, emits `PreviewFrame` |
 | `disk_thread` | `augur-core/src/pipeline/mod.rs` | native recording session | writes raw recording chunks and flushes the writer |
 | Live analysis worker | `augur-runtime/src/worker.rs` | application worker lifetime | owns plugin instances, executes frame passes and 50 ms control ticks, decodes host datasets |
@@ -94,11 +94,11 @@ The native reader loop in `augur-core/src/pipeline/stream_loop.rs`:
 
 An inline-camera worker applies configuration on that worker. A split-stream camera instead has a dedicated control thread for configure/start/stop and monitoring, keeping control transfers from pausing the packet reader. Replay pacing belongs to the replay/input implementations, not to egui; pause and speed changes are observed through shared replay controls.
 
-`spawn_batch_pipeline` handles decoded replay differently: one worker calls `EventBatchReader::read_batch`, converts the batch events, and passes events/triggers directly to `PreviewAccumulator`. It uses the same bounded `PreviewFrame` delivery and retained event source but does not create the native packet reader, preview-decoder, or raw disk-writer trio.
+`spawn_batch_pipeline` handles decoded sources differently: one worker calls `EventBatchReader::read_batch`, converts the batch events, optionally writes them as Event Stream v2.0 DVS (`.es`) or DAT v2 (`.dat`), and passes events/triggers directly to `PreviewAccumulator`. Runtime configuration and monitoring are applied between batch reads. It uses the same bounded `PreviewFrame` delivery and retained event source but does not create the native packet reader, preview-decoder, or raw disk-writer trio. Decoded writes are synchronous, so storage backpressure delays the next batch read rather than creating an unbounded queue.
 
 ### Disk writer thread
 
-While recording, `disk_thread` receives raw chunks, writes them through the buffered writer, returns buffers to the pool, and records write-side statistics. Shutdown drains/finalizes the writer according to the pipeline stop protocol. Preview load does not change the ownership of this recording path.
+While recording native packets, `disk_thread` receives raw chunks, writes them through the buffered writer, returns buffers to the pool, and records write-side statistics. Decoded-batch recording instead writes from its existing batch worker and uses no separate disk thread. Both paths flush/finalize their writers according to the pipeline stop protocol. Preview load does not change the ownership of either recording path.
 
 ### Preview / decoder thread
 
