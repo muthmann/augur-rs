@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ExecutionContext, FfiExecutionContext, FfiSlice, Plugin, RoiV1};
 
 pub type ControlEmitFn = unsafe extern "C" fn(*mut c_void, FfiSlice<u8>);
+pub type ControlEmitBinaryFn = unsafe extern "C" fn(*mut c_void, FfiSlice<u8>, FfiSlice<u8>);
 
 /// Frame-independent control invocation. `inbox_json` and every callback
 /// context are borrowed for this call only and must not be retained.
@@ -15,6 +16,7 @@ pub struct FfiPluginControlContext {
     pub inbox_json: FfiSlice<u8>,
     pub execution: FfiExecutionContext,
     pub emit_service_request: ControlEmitFn,
+    pub emit_service_request_binary: ControlEmitBinaryFn,
     pub emit_host_command: ControlEmitFn,
 }
 
@@ -25,6 +27,7 @@ pub struct PluginControlVTable {
     pub process_control: unsafe extern "C" fn(*mut c_void, *mut FfiPluginControlContext),
     pub handle_service_request: unsafe extern "C" fn(
         *mut c_void,
+        FfiSlice<u8>,
         FfiSlice<u8>,
         FfiExecutionContext,
         *mut *const u8,
@@ -59,6 +62,22 @@ impl<'a> PluginControlContext<'a> {
 
     pub fn request_service(&mut self, request: &PluginServiceRequest) -> Result<(), String> {
         self.emit(request, self.raw.emit_service_request)
+    }
+
+    pub fn request_service_with_binary(
+        &mut self,
+        request: &PluginServiceRequest,
+        binary_payload: &[u8],
+    ) -> Result<(), String> {
+        let json = serde_json::to_vec(request).map_err(|err| err.to_string())?;
+        unsafe {
+            (self.raw.emit_service_request_binary)(
+                self.raw.ctx,
+                FfiSlice::from_slice(&json),
+                FfiSlice::from_slice(binary_payload),
+            )
+        };
+        Ok(())
     }
 
     pub fn request_host(&mut self, request: &HostCommandRequest) -> Result<(), String> {
@@ -100,6 +119,17 @@ pub trait ControlPlugin: Plugin {
                 message: format!("service '{}' is not supported", request.service),
             },
         }
+    }
+
+    /// Handle a semantic request with an optional binary payload. Existing
+    /// control plugins keep their JSON-only behavior through this default.
+    fn handle_service_request_binary(
+        &mut self,
+        request: &PluginServiceRequest,
+        _binary_payload: &[u8],
+        execution: &ExecutionContext,
+    ) -> PluginServiceReply {
+        self.handle_service_request(request, execution)
     }
 
     /// Small versioned status snapshots available to peer plugins on the

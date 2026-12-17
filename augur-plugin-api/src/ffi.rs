@@ -387,10 +387,11 @@ pub struct PluginVTable {
         unsafe extern "C" fn(*const c_void, FfiString, *mut *const u8, *mut usize) -> bool,
     pub host_view_dataset_generation: HostViewDatasetGenerationFn,
     pub control_vtable: *const crate::control::PluginControlVTable,
+    pub source_vtable: *const crate::source::PluginSourceVTable,
 }
 
-// SAFETY: `PluginVTable` contains stateless function pointers and an optional
-// pointer to a `'static` immutable `PluginControlVTable`.
+// SAFETY: `PluginVTable` contains stateless function pointers and optional
+// pointers to `'static` immutable control and source vtables.
 unsafe impl Sync for PluginVTable {}
 
 pub type PluginEntry = unsafe extern "C" fn() -> *const PluginVTable;

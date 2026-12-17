@@ -5,6 +5,7 @@ mod ffi;
 mod helpers;
 mod macros;
 mod settings;
+pub mod source;
 
 pub use context::{
     ActionScopePayload, HostActionDescriptor, HostActionScope, HostDatasetDescriptor,
@@ -19,10 +20,10 @@ pub use context::{
 pub use control::{
     BiasCodeReadbackV1, CameraConfigurationProvenanceV1, CameraConfigurationSnapshotV1,
     CameraConfigurationSourceV1, CameraDigitalFilterV1, CameraExternalTriggerV1,
-    CameraGlobalSettingsV1, ControlEmitFn, ControlPlugin, FfiPluginControlContext, HostCommand,
-    HostCommandOutcome, HostCommandReply, HostCommandRequest, PluginControlContext,
-    PluginControlInbox, PluginControlSnapshot, PluginControlVTable, PluginServiceOutcome,
-    PluginServiceReply, PluginServiceRequest, SensorBiasReadbackV1,
+    CameraGlobalSettingsV1, ControlEmitBinaryFn, ControlEmitFn, ControlPlugin,
+    FfiPluginControlContext, HostCommand, HostCommandOutcome, HostCommandReply, HostCommandRequest,
+    PluginControlContext, PluginControlInbox, PluginControlSnapshot, PluginControlVTable,
+    PluginServiceOutcome, PluginServiceReply, PluginServiceRequest, SensorBiasReadbackV1,
 };
 pub use ffi::{
     AnalysisSeverity, EventStoreFrameAtFn, EventStoreFrameRangeForTimestampsFn, ExecutionMode,
@@ -39,17 +40,21 @@ pub use helpers::{
 pub use settings::{
     PathDialogKind, SettingItem, SettingKind, SettingsSchema, SettingsSection, StatusEntry,
 };
+pub use source::*;
 
 #[doc(hidden)]
 pub mod __private {
     use std::{cell::RefCell, ffi::c_void, mem::size_of};
 
     use crate::{
-        ControlPlugin, EventStoreHandle, ExecutionContext, FfiEventStoreHandle,
-        FfiExecutionContext, FfiOutputCallbacks, FfiPluginContext, FfiPluginControlContext,
-        FfiPreviewFrame, FfiSlice, FfiString, HostContext, HostOutput, Plugin, PluginActionRequest,
+        BatchReadStatus, CameraConfigurationSnapshotV1, CameraSourcePlugin, CameraSourceSession,
+        ControlPlugin, EventBatchSink, EventStoreHandle, ExecutionContext, FfiBatchReadStatus,
+        FfiEventBatchSink, FfiEventStoreHandle, FfiExecutionContext, FfiOutputCallbacks,
+        FfiPluginContext, FfiPluginControlContext, FfiPreviewFrame, FfiSlice, FfiString,
+        HostContext, HostOutput, MonitoringSelectionV1, Plugin, PluginActionRequest,
         PluginCapabilities, PluginControlContext, PluginControlVTable, PluginDiscontinuity,
-        PluginFrame, PluginInput, PluginServiceRequest, PluginVTable, PLUGIN_ABI_VERSION,
+        PluginFrame, PluginInput, PluginServiceRequest, PluginSourceVTable, PluginVTable,
+        PLUGIN_ABI_VERSION,
     };
 
     pub struct ExportedPlugin<P> {
@@ -62,6 +67,15 @@ pub mod __private {
         pub action_error_bytes: RefCell<Vec<u8>>,
         pub service_reply_json: RefCell<Vec<u8>>,
         pub control_snapshots_json: RefCell<Vec<u8>>,
+        pub source_descriptor_json: RefCell<Vec<u8>>,
+        pub source_capabilities_json: RefCell<Vec<u8>>,
+        pub source_devices_json: RefCell<Vec<u8>>,
+        pub source_open_error_bytes: RefCell<Vec<u8>>,
+    }
+
+    pub struct ExportedSourceSession {
+        session: Box<dyn CameraSourceSession>,
+        output_bytes: RefCell<Vec<u8>>,
     }
 
     impl<P: Default> ExportedPlugin<P> {
@@ -76,6 +90,10 @@ pub mod __private {
                 action_error_bytes: RefCell::new(Vec::new()),
                 service_reply_json: RefCell::new(Vec::new()),
                 control_snapshots_json: RefCell::new(Vec::new()),
+                source_descriptor_json: RefCell::new(Vec::new()),
+                source_capabilities_json: RefCell::new(Vec::new()),
+                source_devices_json: RefCell::new(Vec::new()),
+                source_open_error_bytes: RefCell::new(Vec::new()),
             }
         }
     }
@@ -93,6 +111,14 @@ pub mod __private {
             None
         } else {
             Some(unsafe { &mut *(instance.cast::<ExportedPlugin<P>>()) })
+        }
+    }
+
+    unsafe fn session_mut<'a>(session: *mut c_void) -> Option<&'a mut ExportedSourceSession> {
+        if session.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *(session.cast::<ExportedSourceSession>()) })
         }
     }
 
@@ -434,7 +460,8 @@ pub mod __private {
 
     unsafe extern "C" fn abi_handle_service_request<P: ControlPlugin>(
         instance: *mut c_void,
-        request: FfiSlice<u8>,
+        request_json: FfiSlice<u8>,
+        binary_payload: FfiSlice<u8>,
         execution: FfiExecutionContext,
         out_ptr: *mut *const u8,
         out_len: *mut usize,
@@ -445,13 +472,17 @@ pub mod __private {
                 return;
             };
             let Ok(request) =
-                serde_json::from_slice::<PluginServiceRequest>(unsafe { request.as_slice() })
+                serde_json::from_slice::<PluginServiceRequest>(unsafe { request_json.as_slice() })
             else {
                 unsafe { clear_out_bytes(out_ptr, out_len) };
                 return;
             };
             let execution = ExecutionContext::from_ffi(&execution);
-            let reply = cell.plugin.handle_service_request(&request, &execution);
+            let reply = cell.plugin.handle_service_request_binary(
+                &request,
+                unsafe { binary_payload.as_slice() },
+                &execution,
+            );
             let json = serde_json::to_vec(&reply).unwrap_or_default();
             unsafe { write_bytes(&cell.service_reply_json, json, out_ptr, out_len) };
         }));
@@ -478,8 +509,422 @@ pub mod __private {
         }
     }
 
+    unsafe extern "C" fn abi_source_descriptor<P: CameraSourcePlugin>(
+        instance: *const c_void,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(cell) = (unsafe { instance_ref::<P>(instance) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return;
+            };
+            match serde_json::to_vec(&cell.plugin.source_descriptor()) {
+                Ok(json) => unsafe {
+                    write_bytes(&cell.source_descriptor_json, json, out_ptr, out_len)
+                },
+                Err(_) => unsafe { clear_out_bytes(out_ptr, out_len) },
+            }
+        }));
+        if result.is_err() {
+            unsafe { clear_out_bytes(out_ptr, out_len) };
+        }
+    }
+
+    unsafe extern "C" fn abi_source_capabilities<P: CameraSourcePlugin>(
+        instance: *const c_void,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(cell) = (unsafe { instance_ref::<P>(instance) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return;
+            };
+            match serde_json::to_vec(&cell.plugin.source_capabilities()) {
+                Ok(json) => unsafe {
+                    write_bytes(&cell.source_capabilities_json, json, out_ptr, out_len)
+                },
+                Err(_) => unsafe { clear_out_bytes(out_ptr, out_len) },
+            }
+        }));
+        if result.is_err() {
+            unsafe { clear_out_bytes(out_ptr, out_len) };
+        }
+    }
+
+    unsafe extern "C" fn abi_source_devices<P: CameraSourcePlugin>(
+        instance: *const c_void,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(cell) = (unsafe { instance_ref::<P>(instance) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return;
+            };
+            match serde_json::to_vec(&cell.plugin.list_devices()) {
+                Ok(json) => unsafe {
+                    write_bytes(&cell.source_devices_json, json, out_ptr, out_len)
+                },
+                Err(_) => unsafe { clear_out_bytes(out_ptr, out_len) },
+            }
+        }));
+        if result.is_err() {
+            unsafe { clear_out_bytes(out_ptr, out_len) };
+        }
+    }
+
+    unsafe fn write_source_open_error<P>(
+        instance: *mut c_void,
+        message: &[u8],
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) {
+        if let Some(cell) = unsafe { instance_mut::<P>(instance) } {
+            unsafe {
+                write_bytes(
+                    &cell.source_open_error_bytes,
+                    message.to_vec(),
+                    out_ptr,
+                    out_len,
+                )
+            };
+        } else {
+            unsafe { clear_out_bytes(out_ptr, out_len) };
+        }
+    }
+
+    unsafe extern "C" fn abi_source_open_session<P: CameraSourcePlugin>(
+        instance: *mut c_void,
+        device_id: FfiString,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> *mut c_void {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(cell) = (unsafe { instance_mut::<P>(instance) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return std::ptr::null_mut();
+            };
+            let device_id = match unsafe { device_id.as_str() } {
+                Ok(device_id) => device_id,
+                Err(err) => {
+                    unsafe {
+                        write_bytes(
+                            &cell.source_open_error_bytes,
+                            format!("invalid device_id UTF-8: {err}").into_bytes(),
+                            out_ptr,
+                            out_len,
+                        )
+                    };
+                    return std::ptr::null_mut();
+                }
+            };
+            match cell.plugin.open_source(device_id) {
+                Ok(session) => {
+                    unsafe { clear_out_bytes(out_ptr, out_len) };
+                    Box::into_raw(Box::new(ExportedSourceSession {
+                        session,
+                        output_bytes: RefCell::new(Vec::new()),
+                    })) as *mut c_void
+                }
+                Err(err) => {
+                    unsafe {
+                        write_bytes(
+                            &cell.source_open_error_bytes,
+                            err.into_bytes(),
+                            out_ptr,
+                            out_len,
+                        )
+                    };
+                    std::ptr::null_mut()
+                }
+            }
+        }))
+        .unwrap_or_else(|_| {
+            unsafe {
+                write_source_open_error::<P>(
+                    instance,
+                    b"camera source open_session panicked",
+                    out_ptr,
+                    out_len,
+                )
+            };
+            std::ptr::null_mut()
+        })
+    }
+
+    unsafe extern "C" fn abi_source_destroy_session(session: *mut c_void) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !session.is_null() {
+                drop(unsafe { Box::from_raw(session.cast::<ExportedSourceSession>()) });
+            }
+        }));
+    }
+
+    unsafe fn write_session_error(
+        session: *mut c_void,
+        message: &[u8],
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) {
+        if let Some(session) = unsafe { session_mut(session) } {
+            unsafe { write_bytes(&session.output_bytes, message.to_vec(), out_ptr, out_len) };
+        } else {
+            unsafe { clear_out_bytes(out_ptr, out_len) };
+        }
+    }
+
+    unsafe extern "C" fn abi_source_start_session(
+        session: *mut c_void,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(session) = (unsafe { session_mut(session) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return false;
+            };
+            match session.session.start() {
+                Ok(()) => {
+                    unsafe { clear_out_bytes(out_ptr, out_len) };
+                    true
+                }
+                Err(err) => {
+                    unsafe {
+                        write_bytes(&session.output_bytes, err.into_bytes(), out_ptr, out_len)
+                    };
+                    false
+                }
+            }
+        }))
+        .unwrap_or_else(|_| {
+            unsafe {
+                write_session_error(
+                    session,
+                    b"camera source start_session panicked",
+                    out_ptr,
+                    out_len,
+                )
+            };
+            false
+        })
+    }
+
+    unsafe extern "C" fn abi_source_stop_session(
+        session: *mut c_void,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(session) = (unsafe { session_mut(session) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return false;
+            };
+            match session.session.stop() {
+                Ok(()) => {
+                    unsafe { clear_out_bytes(out_ptr, out_len) };
+                    true
+                }
+                Err(err) => {
+                    unsafe {
+                        write_bytes(&session.output_bytes, err.into_bytes(), out_ptr, out_len)
+                    };
+                    false
+                }
+            }
+        }))
+        .unwrap_or_else(|_| {
+            unsafe {
+                write_session_error(
+                    session,
+                    b"camera source stop_session panicked",
+                    out_ptr,
+                    out_len,
+                )
+            };
+            false
+        })
+    }
+
+    unsafe extern "C" fn abi_source_configure_session(
+        session: *mut c_void,
+        config_json: FfiSlice<u8>,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(session) = (unsafe { session_mut(session) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return false;
+            };
+            let config = match serde_json::from_slice::<CameraConfigurationSnapshotV1>(unsafe {
+                config_json.as_slice()
+            }) {
+                Ok(config) => config,
+                Err(err) => {
+                    unsafe {
+                        write_bytes(
+                            &session.output_bytes,
+                            format!("invalid CameraConfigurationSnapshotV1 JSON: {err}")
+                                .into_bytes(),
+                            out_ptr,
+                            out_len,
+                        )
+                    };
+                    return false;
+                }
+            };
+            match session.session.configure(&config) {
+                Ok(()) => {
+                    unsafe { clear_out_bytes(out_ptr, out_len) };
+                    true
+                }
+                Err(err) => {
+                    unsafe {
+                        write_bytes(&session.output_bytes, err.into_bytes(), out_ptr, out_len)
+                    };
+                    false
+                }
+            }
+        }))
+        .unwrap_or_else(|_| {
+            unsafe {
+                write_session_error(
+                    session,
+                    b"camera source configure_session panicked",
+                    out_ptr,
+                    out_len,
+                )
+            };
+            false
+        })
+    }
+
+    unsafe extern "C" fn abi_source_read_batch(
+        session: *mut c_void,
+        timeout_ms: u32,
+        sink: *mut FfiEventBatchSink,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> FfiBatchReadStatus {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(session) = (unsafe { session_mut(session) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return FfiBatchReadStatus::Error;
+            };
+            let Some(sink) = (unsafe { sink.as_mut() }) else {
+                unsafe {
+                    write_bytes(
+                        &session.output_bytes,
+                        b"null event batch sink".to_vec(),
+                        out_ptr,
+                        out_len,
+                    )
+                };
+                return FfiBatchReadStatus::Error;
+            };
+            let mut sink = EventBatchSink::new(sink);
+            match session.session.read_batch(timeout_ms, &mut sink) {
+                Ok(status) => {
+                    unsafe { clear_out_bytes(out_ptr, out_len) };
+                    match status {
+                        BatchReadStatus::Ready => FfiBatchReadStatus::Ready,
+                        BatchReadStatus::Timeout => FfiBatchReadStatus::Timeout,
+                        BatchReadStatus::Eof => FfiBatchReadStatus::Eof,
+                    }
+                }
+                Err(err) => {
+                    unsafe {
+                        write_bytes(&session.output_bytes, err.into_bytes(), out_ptr, out_len)
+                    };
+                    FfiBatchReadStatus::Error
+                }
+            }
+        }))
+        .unwrap_or_else(|_| {
+            unsafe {
+                write_session_error(
+                    session,
+                    b"camera source read_batch panicked",
+                    out_ptr,
+                    out_len,
+                )
+            };
+            FfiBatchReadStatus::Error
+        })
+    }
+
+    unsafe extern "C" fn abi_source_read_monitoring(
+        session: *mut c_void,
+        selection_json: FfiSlice<u8>,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(session) = (unsafe { session_mut(session) }) else {
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return false;
+            };
+            let selection = match serde_json::from_slice::<MonitoringSelectionV1>(unsafe {
+                selection_json.as_slice()
+            }) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    unsafe {
+                        write_bytes(
+                            &session.output_bytes,
+                            format!("invalid MonitoringSelectionV1 JSON: {err}").into_bytes(),
+                            out_ptr,
+                            out_len,
+                        )
+                    };
+                    return false;
+                }
+            };
+            match session.session.read_monitoring(selection) {
+                Ok(monitoring) => match serde_json::to_vec(&monitoring) {
+                    Ok(json) => {
+                        unsafe { write_bytes(&session.output_bytes, json, out_ptr, out_len) };
+                        true
+                    }
+                    Err(err) => {
+                        unsafe {
+                            write_bytes(
+                                &session.output_bytes,
+                                format!("failed to serialize SensorMonitoringV1: {err}")
+                                    .into_bytes(),
+                                out_ptr,
+                                out_len,
+                            )
+                        };
+                        false
+                    }
+                },
+                Err(err) => {
+                    unsafe {
+                        write_bytes(&session.output_bytes, err.into_bytes(), out_ptr, out_len)
+                    };
+                    false
+                }
+            }
+        }))
+        .unwrap_or_else(|_| {
+            unsafe {
+                write_session_error(
+                    session,
+                    b"camera source read_monitoring panicked",
+                    out_ptr,
+                    out_len,
+                )
+            };
+            false
+        })
+    }
+
     pub const fn build_vtable<P: Plugin>(
         control_vtable: *const PluginControlVTable,
+        source_vtable: *const PluginSourceVTable,
     ) -> PluginVTable {
         PluginVTable {
             vtable_size: size_of::<PluginVTable>(),
@@ -504,6 +949,7 @@ pub mod __private {
             host_view_dataset: abi_host_view_dataset::<P>,
             host_view_dataset_generation: abi_host_view_dataset_generation::<P>,
             control_vtable,
+            source_vtable,
         }
     }
 
@@ -513,6 +959,22 @@ pub mod __private {
             process_control: abi_process_control::<P>,
             handle_service_request: abi_handle_service_request::<P>,
             control_snapshots: abi_control_snapshots::<P>,
+        }
+    }
+
+    pub const fn build_source_vtable<P: CameraSourcePlugin>() -> PluginSourceVTable {
+        PluginSourceVTable {
+            vtable_size: size_of::<PluginSourceVTable>(),
+            descriptor: abi_source_descriptor::<P>,
+            capabilities: abi_source_capabilities::<P>,
+            list_devices: abi_source_devices::<P>,
+            open_session: abi_source_open_session::<P>,
+            destroy_session: abi_source_destroy_session,
+            start_session: abi_source_start_session,
+            stop_session: abi_source_stop_session,
+            configure_session: abi_source_configure_session,
+            read_batch: abi_source_read_batch,
+            read_monitoring: abi_source_read_monitoring,
         }
     }
 
@@ -650,9 +1112,12 @@ mod tests {
         assert_eq!(std::mem::size_of::<FfiEventStoreHandle>(), 40);
         assert_eq!(std::mem::size_of::<FfiOutputCallbacks>(), 24);
         assert_eq!(std::mem::size_of::<crate::FfiPluginContext>(), 72);
-        assert_eq!(std::mem::size_of::<PluginVTable>(), 176);
+        assert_eq!(std::mem::size_of::<PluginVTable>(), 184);
         assert_eq!(std::mem::size_of::<PluginControlVTable>(), 32);
-        assert_eq!(std::mem::size_of::<FfiPluginControlContext>(), 72);
+        assert_eq!(std::mem::size_of::<FfiPluginControlContext>(), 80);
+        assert_eq!(std::mem::size_of::<crate::PluginSourceVTable>(), 88);
+        assert_eq!(std::mem::size_of::<crate::FfiEventBatchSink>(), 16);
+        assert_eq!(std::mem::size_of::<crate::FfiBatchReadStatus>(), 4);
         assert_eq!(std::mem::size_of::<EventStoreFrameAtFn>(), 8);
         assert_eq!(
             std::mem::size_of::<EventStoreFrameRangeForTimestampsFn>(),
@@ -741,6 +1206,8 @@ mod tests {
             pixel_scale_calibrated: true,
             sensor_width: 640,
             sensor_height: 480,
+            driver_id: "simulated".into(),
+            source_is_virtual: true,
             acq_time_ms: 50,
             event_store_budget_bytes: 100 * 1024 * 1024,
             record_sensor_telemetry: true,

@@ -24,6 +24,10 @@ pub struct RoiV1 {
 pub struct StreamMetadata {
     pub sensor_width: u16,
     pub sensor_height: u16,
+    #[serde(default)]
+    pub driver_id: String,
+    #[serde(default)]
+    pub source_is_virtual: bool,
     pub pixel_pitch_nm: f64,
     #[serde(default)]
     pub pixel_scale_calibrated: bool,
@@ -82,6 +86,8 @@ mod stream_metadata_tests {
         let meta = StreamMetadata {
             sensor_width: 1280,
             sensor_height: 720,
+            driver_id: "prophesee".into(),
+            source_is_virtual: false,
             pixel_pitch_nm: 4_860.0,
             pixel_scale_calibrated: true,
             acq_time_ms: 50,
@@ -100,5 +106,20 @@ mod stream_metadata_tests {
         let decoded: StreamMetadata = serde_json::from_slice(&encoded).expect("decode");
         assert_eq!(decoded, meta);
         assert_eq!(CTX_STREAM_METADATA, "augur.stream_metadata");
+    }
+
+    #[test]
+    fn stream_metadata_deserializes_without_source_identity_fields() {
+        let legacy = serde_json::json!({
+            "sensor_width": 640,
+            "sensor_height": 480,
+            "pixel_pitch_nm": 1000.0,
+            "acq_time_ms": 50,
+            "event_store_budget_bytes": 1024
+        });
+        let decoded: StreamMetadata =
+            serde_json::from_value(legacy).expect("legacy metadata must deserialize");
+        assert_eq!(decoded.driver_id, "");
+        assert!(!decoded.source_is_virtual);
     }
 }
