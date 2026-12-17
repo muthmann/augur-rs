@@ -345,6 +345,8 @@ pub fn run_offline_analysis(
             StreamMetadata {
                 sensor_width: info.width,
                 sensor_height: info.height,
+                driver_id: String::new(),
+                source_is_virtual: false,
                 pixel_pitch_nm: info.metadata.pixel_pitch_nm.unwrap_or(1.0),
                 pixel_scale_calibrated: info.metadata.pixel_pitch_nm.is_some(),
                 acq_time_ms: acq_time_us.div_ceil(1_000),

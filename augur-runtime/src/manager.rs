@@ -3,6 +3,7 @@ use std::{
     collections::{BinaryHeap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use augur_core::analysis::{AnalysisOutput, AnalysisSeverity as CoreSeverity, AnalysisWarning};
@@ -14,6 +15,9 @@ use augur_plugin_api::{
 use serde_json::Value;
 
 use crate::{
+    camera_source::{
+        capabilities_from_api, device_from_api, PluginCameraDriver, PluginCameraSourceSummary,
+    },
     event_history::AnalysisPassContext,
     loader::DynPlugin,
     manifest::{
@@ -45,6 +49,7 @@ pub struct PluginUiDescriptor {
     pub setting_values: HashMap<String, Value>,
     pub status_entries: Vec<StatusEntry>,
     pub has_control_extension: bool,
+    pub has_source_extension: bool,
 }
 
 pub struct ManagedPlugin {
@@ -202,6 +207,20 @@ impl PluginManager {
     }
 
     pub fn scan_and_load(&mut self) -> Result<(), String> {
+        if let Some((index, count)) = self
+            .records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let count = record.plugin.as_ref()?.active_source_sessions();
+                (count > 0).then_some((index, count))
+            })
+            .next()
+        {
+            return Err(format!(
+                "cannot rescan plugins while plugin index {index} has {count} active camera source session(s)"
+            ));
+        }
         fs::create_dir_all(&self.plugins_dir)
             .map_err(|err| format!("creating plugin directory failed: {err}"))?;
 
@@ -255,11 +274,28 @@ impl PluginManager {
     }
 
     pub fn reload_plugin(&mut self, index: usize) -> Result<(), String> {
+        self.reload_plugin_using(index, load_record)
+    }
+
+    pub(crate) fn reload_plugin_using(
+        &mut self,
+        index: usize,
+        load: impl FnOnce(PathBuf) -> ManagedPlugin,
+    ) -> Result<(), String> {
         let Some(record) = self.records.get_mut(index) else {
             return Err(format!("plugin index {index} is out of range"));
         };
+        if let Some(plugin) = record.plugin.as_ref() {
+            let active = plugin.active_source_sessions();
+            if active > 0 {
+                return Err(format!(
+                    "cannot reload plugin '{}' while {active} camera source session(s) are open",
+                    plugin.name()
+                ));
+            }
+        }
         let was_enabled = record.enabled();
-        let mut refreshed = load_record(record.spec.entry_dir.clone());
+        let mut refreshed = load(record.spec.entry_dir.clone());
         let result = match &refreshed.load_error {
             Some(err) => Err(err.clone()),
             None => {
@@ -275,6 +311,15 @@ impl PluginManager {
         let Some(record) = self.records.get_mut(index) else {
             return Err(format!("plugin index {index} is out of range"));
         };
+        if let Some(plugin) = record.plugin.as_ref() {
+            let active = plugin.active_source_sessions();
+            if active > 0 {
+                return Err(format!(
+                    "cannot unload plugin '{}' while {active} camera source session(s) are open",
+                    plugin.name()
+                ));
+            }
+        }
         if record.enabled() {
             record.set_enabled(false);
         }
@@ -342,6 +387,54 @@ impl PluginManager {
         Ok(())
     }
 
+    pub fn camera_source_summaries(
+        &self,
+        warnings: &mut Vec<String>,
+    ) -> Vec<PluginCameraSourceSummary> {
+        let mut summaries = Vec::new();
+        for (plugin_index, record) in self.records.iter().enumerate() {
+            let Some(plugin) = record.plugin.as_ref() else {
+                continue;
+            };
+            if !plugin.has_source_extension() {
+                continue;
+            }
+            let plugin_name = plugin.name().to_owned();
+            let summary: Result<PluginCameraSourceSummary, String> = (|| {
+                let descriptor = plugin.source_descriptor()?;
+                let capabilities = capabilities_from_api(&plugin.source_capabilities()?);
+                let devices = plugin
+                    .source_devices()?
+                    .iter()
+                    .map(|device| {
+                        device_from_api(
+                            &descriptor.driver_id,
+                            &descriptor.display_name,
+                            &capabilities,
+                            device,
+                        )
+                    })
+                    .collect();
+                Ok(PluginCameraSourceSummary {
+                    plugin_index,
+                    plugin_id: plugin.id().map(str::to_owned),
+                    plugin_name: plugin_name.clone(),
+                    is_virtual: descriptor.is_virtual,
+                    descriptor,
+                    capabilities,
+                    devices,
+                })
+            })();
+            match summary {
+                Ok(summary) => summaries.push(summary),
+                Err(err) => warnings.push(format!(
+                    "reading camera source metadata from {plugin_name} failed: {err}"
+                )),
+            }
+        }
+        summaries
+    }
+
     pub fn ui_descriptors(&mut self, warnings: &mut Vec<String>) -> Vec<PluginUiDescriptor> {
         self.records
             .iter_mut()
@@ -367,6 +460,7 @@ impl PluginManager {
                     setting_values,
                     status_entries,
                     has_control_extension,
+                    has_source_extension,
                 ) = if let Some(plugin) = record.plugin_mut() {
                     if let Err(err) = plugin.refresh_settings_schema_if_stale() {
                         warnings.push(format!("reading schema from {name} failed: {err}"));
@@ -386,6 +480,7 @@ impl PluginManager {
                         }
                     };
                     let has_control_extension = plugin.has_control_extension();
+                    let has_source_extension = plugin.has_source_extension();
                     (
                         id,
                         input_kind,
@@ -396,6 +491,7 @@ impl PluginManager {
                         setting_values,
                         status_entries,
                         has_control_extension,
+                        has_source_extension,
                     )
                 } else {
                     (
@@ -413,6 +509,11 @@ impl PluginManager {
                         HashMap::new(),
                         Vec::new(),
                         false,
+                        record
+                            .spec
+                            .manifest
+                            .as_ref()
+                            .is_some_and(|manifest| manifest.provides_camera_source),
                     )
                 };
                 PluginUiDescriptor {
@@ -436,6 +537,7 @@ impl PluginManager {
                     setting_values,
                     status_entries,
                     has_control_extension,
+                    has_source_extension,
                 }
             })
             .collect()
@@ -596,6 +698,25 @@ impl PluginManager {
             .map_err(|err| format!("creating plugin directory failed: {err}"))?;
         open_directory(&self.plugins_dir)
     }
+}
+
+pub fn camera_drivers(
+    manager: Arc<Mutex<PluginManager>>,
+) -> Vec<Box<dyn augur_core::camera::CameraDriver>> {
+    let summaries = {
+        let Ok(manager) = manager.lock() else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        manager.camera_source_summaries(&mut warnings)
+    };
+    summaries
+        .into_iter()
+        .map(|summary| {
+            Box::new(PluginCameraDriver::direct(summary, Arc::clone(&manager)))
+                as Box<dyn augur_core::camera::CameraDriver>
+        })
+        .collect()
 }
 
 /// Delivers a discontinuity to every loaded plugin. Host-managed enablement

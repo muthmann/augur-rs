@@ -39,6 +39,8 @@ pub struct PluginManifest {
     #[serde(default)]
     pub host_commands: Vec<String>,
     #[serde(default)]
+    pub provides_camera_source: bool,
+    #[serde(default)]
     pub update: Option<PluginUpdateConfig>,
 }
 

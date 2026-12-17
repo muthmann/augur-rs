@@ -1,3 +1,4 @@
+mod camera_source;
 mod control_plane;
 mod datasets;
 mod event_history;
@@ -9,6 +10,7 @@ mod offline;
 mod tests;
 mod worker;
 
+pub use camera_source::{PluginCameraBatchReader, PluginCameraDriver, PluginCameraSourceSummary};
 pub use control_plane::{LivePluginControlStatus, RoutedHostCommandRequest};
 pub use datasets::{
     decode_dataset_snapshot, HostDatasetSnapshot, HostSnapshotCache, LiveHostDatasetSnapshot,
@@ -19,7 +21,7 @@ pub use event_history::{
     PluginEventHistory,
 };
 pub use loader::{DynPlugin, PLUGIN_UI_CACHE_INTERVAL};
-pub use manager::{ManagedPlugin, PluginManager, PluginUiDescriptor};
+pub use manager::{camera_drivers, ManagedPlugin, PluginManager, PluginUiDescriptor};
 pub use manifest::{
     default_plugins_dir, open_directory, plugin_phase_label, PluginManifest, PluginUpdateConfig,
 };

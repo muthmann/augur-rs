@@ -11,6 +11,7 @@ use std::{
 
 use augur_core::{
     analysis::{AnalysisOutput, AnalysisSeverity as CoreSeverity, AnalysisWarning},
+    camera::{CameraDriver, OpenedCamera},
     pipeline::PreviewFrame,
 };
 use augur_plugin_api::{
@@ -20,6 +21,9 @@ use augur_plugin_api::{
 use serde_json::Value;
 
 use crate::{
+    camera_source::{
+        open_camera_source_from_manager, PluginCameraDriver, PluginCameraSourceSummary,
+    },
     control_plane::{
         tick_control_plane, ControlPlaneState, LivePluginControlStatus, RoutedHostCommandRequest,
     },
@@ -63,6 +67,7 @@ pub struct LiveControlResult {
     pub execution: ExecutionContext,
     pub ui_descriptors: Vec<PluginUiDescriptor>,
     pub plugins: Vec<LivePluginControlStatus>,
+    pub camera_sources: Vec<PluginCameraSourceSummary>,
     /// Worker-local monotonic order for `host_snapshots` across both result
     /// channels.
     pub host_snapshot_sequence: u64,
@@ -325,6 +330,18 @@ impl LiveAnalysisWorker {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_inbox_for_test(inbox: Arc<SharedWorkerInbox>, join: JoinHandle<()>) -> Self {
+        Self {
+            inbox,
+            results: Arc::new(SnapshotMailbox::default()),
+            control_results: Arc::new(SnapshotMailbox::default()),
+            notifications: Arc::new(WorkerNotifications::default()),
+            stop: Arc::new(AtomicBool::new(false)),
+            join: Some(join),
+        }
+    }
+
     /// Called when completed analysis or changed control/dataset state needs
     /// display. Stable service ticks do not request repaint. The host may still
     /// use a separate deadline for its own control-plane work.
@@ -453,6 +470,10 @@ impl LiveAnalysisWorker {
     pub fn try_recv_control(&self) -> Result<LiveControlResult, mpsc::TryRecvError> {
         self.control_results.try_recv()
     }
+
+    pub fn make_camera_driver(&self, summary: &PluginCameraSourceSummary) -> Box<dyn CameraDriver> {
+        Box::new(PluginCameraDriver::worker(summary, Arc::clone(&self.inbox)))
+    }
 }
 
 impl Drop for LiveAnalysisWorker {
@@ -545,7 +566,6 @@ impl LiveAnalysisJob {
     }
 }
 
-#[derive(Debug)]
 pub(crate) enum LiveAnalysisCommand {
     SetPluginEnabled {
         epoch: u64,
@@ -594,6 +614,12 @@ pub(crate) enum LiveAnalysisCommand {
     HostReply {
         plugin_id: String,
         reply: Box<HostCommandReply>,
+    },
+    OpenCameraSource {
+        plugin_index: usize,
+        expected_driver_id: String,
+        device_id: Option<String>,
+        reply_tx: mpsc::SyncSender<augur_core::Result<OpenedCamera>>,
     },
     Stop,
 }
@@ -707,6 +733,7 @@ pub(crate) struct ControlDisplayState {
     pub(crate) execution: ExecutionContext,
     pub(crate) ui_descriptors: Vec<PluginUiDescriptor>,
     pub(crate) plugins: Vec<LivePluginControlStatus>,
+    pub(crate) camera_sources: Vec<PluginCameraSourceSummary>,
     pub(crate) host_snapshots: Vec<HostDisplayState>,
     pub(crate) event_store_usage_bytes: usize,
     pub(crate) event_store_frame_count: usize,
@@ -795,6 +822,7 @@ impl WorkerState {
             execution: result.execution.clone(),
             ui_descriptors: result.ui_descriptors.clone(),
             plugins: result.plugins.clone(),
+            camera_sources: result.camera_sources.clone(),
             host_snapshots: result
                 .host_snapshots
                 .iter()
@@ -841,6 +869,21 @@ impl WorkerState {
             }
             LiveAnalysisCommand::HostReply { plugin_id, reply } => {
                 self.control.resolve_host_request(plugin_id, *reply);
+                handled
+            }
+            LiveAnalysisCommand::OpenCameraSource {
+                plugin_index,
+                expected_driver_id,
+                device_id,
+                reply_tx,
+            } => {
+                let opened = open_camera_source_from_manager(
+                    &mut self.manager,
+                    plugin_index,
+                    &expected_driver_id,
+                    device_id.as_deref(),
+                );
+                let _ = reply_tx.send(opened);
                 handled
             }
             LiveAnalysisCommand::SetPluginEnabled {
@@ -975,6 +1018,8 @@ pub(crate) fn merge_control_results(
     mut previous: LiveControlResult,
     latest: &mut LiveControlResult,
 ) {
+    // `camera_sources` is a complete current snapshot, not a reliable event
+    // queue: the latest value replaces the previous one, including when empty.
     previous.host_requests.append(&mut latest.host_requests);
     latest.host_requests = previous.host_requests;
     previous.action_outcomes.append(&mut latest.action_outcomes);

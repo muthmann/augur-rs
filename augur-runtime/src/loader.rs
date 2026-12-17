@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::{
     ffi::c_void,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -10,18 +14,20 @@ use augur_core::analysis::{
 };
 use augur_core::pipeline::PreviewFrame;
 use augur_plugin_api::{
-    AnalysisSeverity, ExecutionContext, FfiCdEvent, FfiEventFrame, FfiEventStoreHandle,
-    FfiMarkerOverlayItem, FfiOutputCallbacks, FfiPluginContext, FfiPluginControlContext,
-    FfiPreviewFrame, FfiSlice, FfiString, HostCommandRequest, HostViewRegistry,
-    MarkerShape as AbiMarkerShape, PluginActionRequest, PluginCapabilities, PluginControlInbox,
-    PluginControlSnapshot, PluginControlVTable, PluginDiscontinuity, PluginEntry, PluginInput,
-    PluginServiceReply, PluginServiceRequest, PluginVTable, SettingKind, SettingsSchema,
+    AnalysisSeverity, CameraSourceCapabilitiesV1, CameraSourceDescriptorV1, CameraSourceDeviceV1,
+    ExecutionContext, FfiCdEvent, FfiEventFrame, FfiEventStoreHandle, FfiMarkerOverlayItem,
+    FfiOutputCallbacks, FfiPluginContext, FfiPluginControlContext, FfiPreviewFrame, FfiSlice,
+    FfiString, HostCommandRequest, HostViewRegistry, MarkerShape as AbiMarkerShape,
+    PluginActionRequest, PluginCapabilities, PluginControlInbox, PluginControlSnapshot,
+    PluginControlVTable, PluginDiscontinuity, PluginEntry, PluginInput, PluginServiceReply,
+    PluginServiceRequest, PluginSourceVTable, PluginVTable, SettingKind, SettingsSchema,
     StatusEntry, PLUGIN_ABI_VERSION, PLUGIN_ENTRY_SYMBOL,
 };
 use libloading::Library;
 use serde_json::Value;
 
 use crate::{
+    camera_source::PluginCameraBatchReader,
     control_plane::rejected_service_reply,
     event_history::{AnalysisPassContext, EventStoreBridge, PluginEventFrameData},
     manifest::{find_library_file, PluginManifest, PluginSpec},
@@ -43,9 +49,11 @@ pub(crate) struct CachedStatusEntries {
 }
 
 pub struct DynPlugin {
-    pub(crate) _lib: Library,
+    pub(crate) lib: Arc<Library>,
     pub(crate) vtable: PluginVTable,
     pub(crate) control_vtable: Option<PluginControlVTable>,
+    pub(crate) source_vtable: Option<PluginSourceVTable>,
+    pub(crate) active_source_sessions: Arc<AtomicUsize>,
     pub(crate) instance: *mut c_void,
     pub(crate) manifest: PluginManifest,
     pub(crate) cached_name: String,
@@ -63,22 +71,28 @@ impl DynPlugin {
     pub(crate) fn load(spec: &PluginSpec) -> Result<Self, String> {
         let manifest = spec.manifest()?;
         let library_path = find_library_file(&spec.entry_dir, manifest)?;
-        let lib = unsafe { Library::new(&library_path) }
-            .map_err(|err| format!("loading {} failed: {err}", library_path.display()))?;
+        let lib = Arc::new(
+            unsafe { Library::new(&library_path) }
+                .map_err(|err| format!("loading {} failed: {err}", library_path.display()))?,
+        );
         let entry = unsafe { lib.get::<PluginEntry>(b"augur_plugin_vtable\0") }
             .map_err(|err| format!("loading symbol {PLUGIN_ENTRY_SYMBOL} failed: {err}"))?;
         let vtable = validate_plugin_vtable(unsafe { entry() })?;
         let control_vtable =
             (!vtable.control_vtable.is_null()).then(|| unsafe { *vtable.control_vtable });
+        let source_vtable =
+            (!vtable.source_vtable.is_null()).then(|| unsafe { *vtable.source_vtable });
         let instance = unsafe { (vtable.create)() };
         if instance.is_null() {
             return Err("plugin create() returned a null instance".into());
         }
 
         let mut plugin = Self {
-            _lib: lib,
+            lib,
             vtable,
             control_vtable,
+            source_vtable,
+            active_source_sessions: Arc::new(AtomicUsize::new(0)),
             instance,
             manifest: manifest.clone(),
             cached_name: String::new(),
@@ -186,6 +200,69 @@ impl DynPlugin {
 
     pub fn has_control_extension(&self) -> bool {
         self.control_vtable.is_some()
+    }
+
+    pub fn has_source_extension(&self) -> bool {
+        self.source_vtable.is_some()
+    }
+
+    pub fn active_source_sessions(&self) -> usize {
+        self.active_source_sessions.load(Ordering::Acquire)
+    }
+
+    pub fn source_descriptor(&self) -> Result<CameraSourceDescriptorV1, String> {
+        let source = self
+            .source_vtable
+            .ok_or_else(|| "plugin has no camera source extension".to_owned())?;
+        self.read_json(source.descriptor)
+    }
+
+    pub fn source_capabilities(&self) -> Result<CameraSourceCapabilitiesV1, String> {
+        let source = self
+            .source_vtable
+            .ok_or_else(|| "plugin has no camera source extension".to_owned())?;
+        self.read_json(source.capabilities)
+    }
+
+    pub fn source_devices(&self) -> Result<Vec<CameraSourceDeviceV1>, String> {
+        let source = self
+            .source_vtable
+            .ok_or_else(|| "plugin has no camera source extension".to_owned())?;
+        self.read_json(source.list_devices)
+    }
+
+    pub(crate) fn open_camera_source(
+        &mut self,
+        device_id: &str,
+    ) -> Result<PluginCameraBatchReader, String> {
+        let source = self
+            .source_vtable
+            .ok_or_else(|| "plugin has no camera source extension".to_owned())?;
+        let mut err_ptr = std::ptr::null();
+        let mut err_len = 0;
+        let session = unsafe {
+            (source.open_session)(
+                self.instance,
+                FfiString::from(device_id),
+                &mut err_ptr,
+                &mut err_len,
+            )
+        };
+        if session.is_null() {
+            let message = String::from_utf8_lossy(unsafe { bytes_from_out_ptr(err_ptr, err_len) });
+            return Err(if message.is_empty() {
+                format!("opening camera source device '{device_id}' failed")
+            } else {
+                message.into_owned()
+            });
+        }
+        self.active_source_sessions.fetch_add(1, Ordering::AcqRel);
+        Ok(PluginCameraBatchReader::new(
+            session,
+            source,
+            Arc::clone(&self.active_source_sessions),
+            Arc::clone(&self.lib),
+        ))
     }
 
     pub fn dependencies(&self) -> &[String] {
@@ -470,6 +547,7 @@ impl DynPlugin {
             inbox_json: FfiSlice::from_slice(&inbox_json),
             execution: execution.as_ffi(),
             emit_service_request,
+            emit_service_request_binary,
             emit_host_command,
         };
         unsafe { (control.process_control)(self.instance, &mut context) };
@@ -479,6 +557,7 @@ impl DynPlugin {
     pub(crate) fn handle_service_request(
         &mut self,
         request: &PluginServiceRequest,
+        binary_payload: &[u8],
         execution: &ExecutionContext,
     ) -> Result<PluginServiceReply, String> {
         let Some(control) = self.control_vtable.as_ref() else {
@@ -496,6 +575,7 @@ impl DynPlugin {
             (control.handle_service_request)(
                 self.instance,
                 FfiSlice::from_slice(&json),
+                FfiSlice::from_slice(binary_payload),
                 execution.as_ffi(),
                 &mut out_ptr,
                 &mut out_len,
@@ -514,9 +594,15 @@ impl DynPlugin {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct EmittedServiceRequest {
+    pub(crate) request: PluginServiceRequest,
+    pub(crate) binary_payload: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ControlEmissions {
-    pub(crate) service_requests: Vec<PluginServiceRequest>,
+    pub(crate) service_requests: Vec<EmittedServiceRequest>,
     pub(crate) host_requests: Vec<HostCommandRequest>,
 }
 
@@ -529,7 +615,32 @@ unsafe extern "C" fn emit_service_request(ctx: *mut c_void, data: FfiSlice<u8>) 
         return;
     };
     if let Ok(request) = serde_json::from_slice(unsafe { data.as_slice() }) {
-        bridge.emissions.service_requests.push(request);
+        bridge
+            .emissions
+            .service_requests
+            .push(EmittedServiceRequest {
+                request,
+                binary_payload: None,
+            });
+    }
+}
+
+unsafe extern "C" fn emit_service_request_binary(
+    ctx: *mut c_void,
+    data: FfiSlice<u8>,
+    binary: FfiSlice<u8>,
+) {
+    let Some(bridge) = (unsafe { ctx.cast::<ControlOutputBridge>().as_mut() }) else {
+        return;
+    };
+    if let Ok(request) = serde_json::from_slice(unsafe { data.as_slice() }) {
+        bridge
+            .emissions
+            .service_requests
+            .push(EmittedServiceRequest {
+                request,
+                binary_payload: Some(unsafe { binary.as_slice() }.to_vec()),
+            });
     }
 }
 
@@ -578,6 +689,9 @@ pub(crate) fn validate_plugin_vtable(
     if !vtable.control_vtable.is_null() {
         validate_plugin_control_vtable(vtable.control_vtable)?;
     }
+    if !vtable.source_vtable.is_null() {
+        validate_plugin_source_vtable(vtable.source_vtable)?;
+    }
 
     Ok(vtable)
 }
@@ -603,6 +717,32 @@ pub(crate) fn validate_plugin_control_vtable(
         );
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_plugin_source_vtable(
+    vtable_ptr: *const PluginSourceVTable,
+) -> Result<(), String> {
+    if vtable_ptr.is_null() {
+        return Err("plugin source vtable pointer is null".into());
+    }
+    let expected_size = std::mem::size_of::<PluginSourceVTable>();
+    let reported_size = unsafe { (*vtable_ptr).vtable_size };
+    if reported_size != expected_size {
+        return Err(format!(
+            "plugin source vtable size mismatch (plugin: {reported_size}, host: {expected_size}) — \
+             rebuild the plugin against the current augur-plugin-api"
+        ));
+    }
+
+    let source = unsafe { *vtable_ptr };
+    if !plugin_source_vtable_looks_plausible(&source) {
+        return Err(
+            "plugin source vtable contains invalid function pointers — rebuild the plugin against \
+             the current augur-plugin-api"
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -637,6 +777,23 @@ pub(crate) fn plugin_control_vtable_looks_plausible(vtable: &PluginControlVTable
         vtable.process_control as usize,
         vtable.handle_service_request as usize,
         vtable.control_snapshots as usize,
+    ]
+    .into_iter()
+    .all(|address| address >= MIN_PLAUSIBLE_FUNCTION_POINTER)
+}
+
+pub(crate) fn plugin_source_vtable_looks_plausible(vtable: &PluginSourceVTable) -> bool {
+    [
+        vtable.descriptor as usize,
+        vtable.capabilities as usize,
+        vtable.list_devices as usize,
+        vtable.open_session as usize,
+        vtable.destroy_session as usize,
+        vtable.start_session as usize,
+        vtable.stop_session as usize,
+        vtable.configure_session as usize,
+        vtable.read_batch as usize,
+        vtable.read_monitoring as usize,
     ]
     .into_iter()
     .all(|address| address >= MIN_PLAUSIBLE_FUNCTION_POINTER)

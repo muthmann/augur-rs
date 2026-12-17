@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque},
+    hash::{Hash, Hasher},
+};
 
 use augur_plugin_api::{
     ExecutionContext, HostCommand, HostCommandReply, HostCommandRequest, PluginControlInbox,
@@ -8,7 +11,7 @@ use augur_plugin_api::{
 
 use crate::{
     datasets::HostSnapshotCache,
-    loader::DynPlugin,
+    loader::{DynPlugin, EmittedServiceRequest},
     manager::{ManagedPlugin, PluginManager},
     worker::{collect_sequenced_live_host_snapshots, LiveControlResult},
 };
@@ -32,12 +35,31 @@ pub struct LivePluginControlStatus {
 /// oldest-first, so a replayed *recent* request is still deduped.
 pub(crate) const MAX_RETAINED_CONTROL_REQUESTS: usize = 1024;
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServiceCacheKey {
+    pub(crate) request: PluginServiceRequest,
+    pub(crate) binary_len: usize,
+    pub(crate) binary_hash: u64,
+}
+
+impl ServiceCacheKey {
+    pub(crate) fn new(request: &PluginServiceRequest, binary_payload: &[u8]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        binary_payload.hash(&mut hasher);
+        Self {
+            request: request.clone(),
+            binary_len: binary_payload.len(),
+            binary_hash: hasher.finish(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ControlPlaneState {
     pub(crate) execution: ExecutionContext,
     pub(crate) service_replies: HashMap<String, Vec<PluginServiceReply>>,
     pub(crate) host_replies: HashMap<String, Vec<HostCommandReply>>,
-    pub(crate) service_cache: HashMap<(String, u64), (PluginServiceRequest, PluginServiceReply)>,
+    pub(crate) service_cache: HashMap<(String, u64), (ServiceCacheKey, PluginServiceReply)>,
     pub(crate) host_requests:
         HashMap<(String, u64), (HostCommandRequest, Option<HostCommandReply>)>,
     /// Insertion order for `service_cache` / `host_requests`, used to evict
@@ -81,7 +103,7 @@ impl ControlPlaneState {
     pub(crate) fn cache_service_reply(
         &mut self,
         key: (String, u64),
-        request: PluginServiceRequest,
+        request: ServiceCacheKey,
         reply: PluginServiceReply,
     ) {
         if self
@@ -253,8 +275,8 @@ pub(crate) fn tick_control_plane(
         };
         match plugin.process_control(&inbox, &state.execution) {
             Ok(mut emissions) => {
-                for request in &mut emissions.service_requests {
-                    request.source_plugin_id = plugin_id.clone();
+                for emitted in &mut emissions.service_requests {
+                    emitted.request.source_plugin_id = plugin_id.clone();
                 }
                 service_requests.extend(emissions.service_requests);
                 for request in emissions.host_requests {
@@ -315,10 +337,16 @@ pub(crate) fn tick_control_plane(
         }
     }
 
-    for request in service_requests {
+    for EmittedServiceRequest {
+        request,
+        binary_payload,
+    } in service_requests
+    {
+        let binary_payload = binary_payload.as_deref().unwrap_or(&[]);
+        let fingerprint = ServiceCacheKey::new(&request, binary_payload);
         let key = (request.source_plugin_id.clone(), request.request_id);
         let reply = if let Some((previous, reply)) = state.service_cache.get(&key) {
-            if previous == &request {
+            if previous == &fingerprint {
                 reply.clone()
             } else {
                 rejected_service_reply(
@@ -336,7 +364,7 @@ pub(crate) fn tick_control_plane(
                 .find(|plugin| plugin.id() == Some(request.target_plugin_id.as_str()));
             let reply = match target {
                 Some(target) => target
-                    .handle_service_request(&request, &state.execution)
+                    .handle_service_request(&request, binary_payload, &state.execution)
                     .unwrap_or_else(|err| rejected_service_reply(&request, "target_error", err)),
                 None => rejected_service_reply(
                     &request,
@@ -356,7 +384,9 @@ pub(crate) fn tick_control_plane(
                 service: request.service.clone(),
                 outcome: reply.outcome,
             };
-            state.cache_service_reply(key, request.clone(), reply.clone());
+            // The dedupe key retains only a length/hash fingerprint. Bulk binary
+            // payloads are dropped after this routing pass instead of accumulating.
+            state.cache_service_reply(key, fingerprint, reply.clone());
             reply
         };
         state
@@ -392,6 +422,7 @@ pub(crate) fn tick_control_plane(
         })
         .collect();
     let ui_descriptors = manager.ui_descriptors(&mut warnings);
+    let camera_sources = manager.camera_source_summaries(&mut warnings);
 
     let (host_snapshot_sequence, host_snapshots) =
         collect_sequenced_live_host_snapshots(manager, host_snapshot_cache, host_snapshot_sequence);
@@ -400,6 +431,7 @@ pub(crate) fn tick_control_plane(
         execution: state.execution.clone(),
         ui_descriptors,
         plugins,
+        camera_sources,
         host_snapshot_sequence,
         host_snapshots,
         host_requests: routed_host_requests,

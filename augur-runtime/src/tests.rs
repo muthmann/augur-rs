@@ -1,11 +1,11 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::c_void,
     fs,
     path::PathBuf,
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
@@ -14,15 +14,24 @@ use std::{
 
 use augur_core::{
     analysis::AnalysisOutput,
-    pipeline::{CdEvent, LiveEventFrameBatch, LiveEventSource, PreviewFrame},
+    camera::{CameraDriver, CameraStream},
+    config::CameraConfig,
+    pipeline::{
+        spawn_batch_pipeline, CdEvent, LiveEventFrameBatch, LiveEventSource, PipelineOptions,
+        PreviewFrame,
+    },
 };
-use augur_event_types::{BackpressureBehavior, CursorPolicy};
+use augur_event_types::{BackpressureBehavior, CursorPolicy, ExternalTriggerEvent};
 use augur_plugin_api::{
-    ExecutionContext, FfiCdEvent, FfiEventFrame, FfiEventStoreHandle, FfiOutputCallbacks,
-    FfiPluginContext, FfiPluginControlContext, FfiPreviewFrame, FfiSlice, FfiString, HostCommand,
-    HostCommandReply, HostCommandRequest, HostDatasetDescriptor, HostDatasetKind,
-    PluginActionRequest, PluginCapabilities, PluginControlVTable, PluginDiscontinuity, PluginInput,
-    PluginVTable, SettingsSchema, PLUGIN_ABI_VERSION,
+    BiasCodeReadbackV1, CameraConfigurationSnapshotV1, CameraSourceCapabilitiesV1,
+    CameraSourceDescriptorV1, CameraSourceDeviceInfoV1, CameraSourceDeviceV1, EventBatchSink,
+    ExecutionContext, FfiBatchReadStatus, FfiCdEvent, FfiEventBatchSink, FfiEventFrame,
+    FfiEventStoreHandle, FfiOutputCallbacks, FfiPluginContext, FfiPluginControlContext,
+    FfiPreviewFrame, FfiSlice, FfiString, HostCommand, HostCommandReply, HostCommandRequest,
+    HostDatasetDescriptor, HostDatasetKind, MonitoringSelectionV1, PluginActionRequest,
+    PluginCapabilities, PluginControlVTable, PluginDiscontinuity, PluginInput,
+    PluginServiceOutcome, PluginServiceReply, PluginServiceRequest, PluginSourceVTable,
+    PluginVTable, SensorBiasReadbackV1, SensorMonitoringV1, SettingsSchema, PLUGIN_ABI_VERSION,
 };
 
 use crate::{
@@ -321,6 +330,7 @@ version = "1.0.0"
     .expect("manifest without update metadata is valid");
 
     assert_eq!(manifest.update, None);
+    assert!(!manifest.provides_camera_source);
 }
 
 #[test]
@@ -1099,6 +1109,7 @@ pub(super) fn test_vtable() -> PluginVTable {
         host_view_dataset: stub_host_view_dataset,
         host_view_dataset_generation: stub_host_view_dataset_generation,
         control_vtable: std::ptr::null(),
+        source_vtable: std::ptr::null(),
     }
 }
 
@@ -1212,6 +1223,7 @@ fn replacing_control_display_preserves_host_requests_across_epochs() {
                 execution: ExecutionContext::fail_closed(),
                 ui_descriptors: Vec::new(),
                 plugins: Vec::new(),
+                camera_sources: Vec::new(),
                 host_snapshot_sequence: epoch,
                 host_snapshots: Vec::new(),
                 host_requests: vec![RoutedHostCommandRequest {
@@ -1464,6 +1476,7 @@ pub(super) fn test_fixture_plugin(
         domain: None,
         library: None,
         host_commands: Vec::new(),
+        provides_camera_source: false,
         update: None,
     };
     ManagedPlugin {
@@ -1475,9 +1488,11 @@ pub(super) fn test_fixture_plugin(
         load_error: None,
         enabled: false,
         plugin: Some(DynPlugin {
-            _lib: library,
+            lib: Arc::new(library),
             vtable,
             control_vtable: None,
+            source_vtable: None,
+            active_source_sessions: Arc::new(AtomicUsize::new(0)),
             instance,
             manifest,
             cached_name: name.into(),
@@ -2071,8 +2086,743 @@ unsafe extern "C" fn stub_process_control(_: *mut c_void, _: *mut FfiPluginContr
 unsafe extern "C" fn stub_handle_service_request(
     _: *mut c_void,
     _: FfiSlice<u8>,
+    _: FfiSlice<u8>,
     _: augur_plugin_api::FfiExecutionContext,
     _: *mut *const u8,
     _: *mut usize,
 ) {
+}
+
+#[derive(Default)]
+struct SourceFixtureState {
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+    destroys: AtomicUsize,
+    configurations: Mutex<Vec<CameraConfigurationSnapshotV1>>,
+    monitoring_selections: Mutex<Vec<MonitoringSelectionV1>>,
+}
+
+struct SourcePluginFixture {
+    state: Arc<SourceFixtureState>,
+    device_id: String,
+    descriptor_json: Vec<u8>,
+    capabilities_json: Vec<u8>,
+    devices_json: Vec<u8>,
+}
+
+struct SourceSessionFixture {
+    state: Arc<SourceFixtureState>,
+    reads: usize,
+    monitoring_json: Vec<u8>,
+}
+
+unsafe fn fixture_out_bytes(bytes: &[u8], out_ptr: *mut *const u8, out_len: *mut usize) {
+    unsafe {
+        *out_ptr = bytes.as_ptr();
+        *out_len = bytes.len();
+    }
+}
+
+unsafe extern "C" fn fixture_source_descriptor(
+    instance: *const c_void,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    let fixture = unsafe { &*instance.cast::<SourcePluginFixture>() };
+    unsafe { fixture_out_bytes(&fixture.descriptor_json, out_ptr, out_len) };
+}
+
+unsafe extern "C" fn fixture_source_capabilities(
+    instance: *const c_void,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    let fixture = unsafe { &*instance.cast::<SourcePluginFixture>() };
+    unsafe { fixture_out_bytes(&fixture.capabilities_json, out_ptr, out_len) };
+}
+
+unsafe extern "C" fn fixture_source_devices(
+    instance: *const c_void,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    let fixture = unsafe { &*instance.cast::<SourcePluginFixture>() };
+    unsafe { fixture_out_bytes(&fixture.devices_json, out_ptr, out_len) };
+}
+
+unsafe extern "C" fn fixture_source_open_session(
+    instance: *mut c_void,
+    device_id: FfiString,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> *mut c_void {
+    let fixture = unsafe { &*instance.cast::<SourcePluginFixture>() };
+    if unsafe { device_id.as_str() }.ok() != Some(fixture.device_id.as_str()) {
+        unsafe { fixture_out_bytes(b"unknown fixture device", out_ptr, out_len) };
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(SourceSessionFixture {
+        state: Arc::clone(&fixture.state),
+        reads: 0,
+        monitoring_json: Vec::new(),
+    }))
+    .cast()
+}
+
+unsafe extern "C" fn fixture_source_destroy_session(session: *mut c_void) {
+    let session = unsafe { Box::from_raw(session.cast::<SourceSessionFixture>()) };
+    session.state.destroys.fetch_add(1, Ordering::AcqRel);
+}
+
+unsafe extern "C" fn fixture_source_start_session(
+    session: *mut c_void,
+    _: *mut *const u8,
+    _: *mut usize,
+) -> bool {
+    let session = unsafe { &*session.cast::<SourceSessionFixture>() };
+    session.state.starts.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+unsafe extern "C" fn fixture_source_stop_session(
+    session: *mut c_void,
+    _: *mut *const u8,
+    _: *mut usize,
+) -> bool {
+    let session = unsafe { &*session.cast::<SourceSessionFixture>() };
+    session.state.stops.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+unsafe extern "C" fn fixture_source_configure_session(
+    session: *mut c_void,
+    config_json: FfiSlice<u8>,
+    _: *mut *const u8,
+    _: *mut usize,
+) -> bool {
+    let session = unsafe { &*session.cast::<SourceSessionFixture>() };
+    let config = serde_json::from_slice(unsafe { config_json.as_slice() })
+        .expect("fixture receives a valid camera configuration");
+    session.state.configurations.lock().unwrap().push(config);
+    true
+}
+
+unsafe extern "C" fn fixture_source_read_batch(
+    session: *mut c_void,
+    _: u32,
+    sink: *mut FfiEventBatchSink,
+    _: *mut *const u8,
+    _: *mut usize,
+) -> FfiBatchReadStatus {
+    let session = unsafe { &mut *session.cast::<SourceSessionFixture>() };
+    if session.reads == 0 {
+        session.reads += 1;
+        let cd_events = [
+            FfiCdEvent::new(1, 1, 1_000, 1),
+            FfiCdEvent::new(2, 2, 2_000, 0),
+        ];
+        let triggers = [ExternalTriggerEvent::new(1_500, 3, true)];
+        let mut sink = EventBatchSink::new(unsafe { &mut *sink });
+        sink.emit(&cd_events, &triggers);
+        return FfiBatchReadStatus::Ready;
+    }
+    let configured_twice = session.state.configurations.lock().unwrap().len() >= 2;
+    let monitored_twice = session.state.monitoring_selections.lock().unwrap().len() >= 2;
+    if configured_twice && monitored_twice {
+        FfiBatchReadStatus::Eof
+    } else {
+        FfiBatchReadStatus::Timeout
+    }
+}
+
+unsafe extern "C" fn fixture_source_read_monitoring(
+    session: *mut c_void,
+    selection_json: FfiSlice<u8>,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> bool {
+    let session = unsafe { &mut *session.cast::<SourceSessionFixture>() };
+    let selection: MonitoringSelectionV1 =
+        serde_json::from_slice(unsafe { selection_json.as_slice() })
+            .expect("fixture receives a valid monitoring selection");
+    session
+        .state
+        .monitoring_selections
+        .lock()
+        .unwrap()
+        .push(selection);
+    let monitoring = SensorMonitoringV1 {
+        pixel_dead_time_us: Some(12.5),
+        illumination_lux: Some(345.0),
+        temperature_c: Some(41.25),
+        bias_codes: Some(SensorBiasReadbackV1 {
+            biases: BTreeMap::from([
+                (
+                    "diff_on".into(),
+                    BiasCodeReadbackV1 {
+                        current: 11,
+                        factory_default: 1,
+                    },
+                ),
+                (
+                    "diff_off".into(),
+                    BiasCodeReadbackV1 {
+                        current: 12,
+                        factory_default: 2,
+                    },
+                ),
+                (
+                    "fo".into(),
+                    BiasCodeReadbackV1 {
+                        current: 13,
+                        factory_default: 3,
+                    },
+                ),
+                (
+                    "hpf".into(),
+                    BiasCodeReadbackV1 {
+                        current: 14,
+                        factory_default: 4,
+                    },
+                ),
+                (
+                    "refr".into(),
+                    BiasCodeReadbackV1 {
+                        current: 15,
+                        factory_default: 5,
+                    },
+                ),
+            ]),
+        }),
+        age_s: 0.0,
+    };
+    session.monitoring_json = serde_json::to_vec(&monitoring).unwrap();
+    unsafe { fixture_out_bytes(&session.monitoring_json, out_ptr, out_len) };
+    true
+}
+
+unsafe extern "C" fn fixture_source_destroy_plugin(instance: *mut c_void) {
+    drop(unsafe { Box::from_raw(instance.cast::<SourcePluginFixture>()) });
+}
+
+fn test_source_vtable() -> PluginSourceVTable {
+    PluginSourceVTable {
+        vtable_size: std::mem::size_of::<PluginSourceVTable>(),
+        descriptor: fixture_source_descriptor,
+        capabilities: fixture_source_capabilities,
+        list_devices: fixture_source_devices,
+        open_session: fixture_source_open_session,
+        destroy_session: fixture_source_destroy_session,
+        start_session: fixture_source_start_session,
+        stop_session: fixture_source_stop_session,
+        configure_session: fixture_source_configure_session,
+        read_batch: fixture_source_read_batch,
+        read_monitoring: fixture_source_read_monitoring,
+    }
+}
+
+fn source_fixture_record_with_state(
+    state: Arc<SourceFixtureState>,
+) -> (ManagedPlugin, Arc<AtomicUsize>) {
+    source_fixture_record_with_identity(state, "fixture-source", "fixture-0")
+}
+
+fn source_fixture_record_with_identity(
+    state: Arc<SourceFixtureState>,
+    driver_id: &str,
+    device_id: &str,
+) -> (ManagedPlugin, Arc<AtomicUsize>) {
+    let descriptor = CameraSourceDescriptorV1 {
+        driver_id: driver_id.into(),
+        display_name: format!("Fixture Source {driver_id}"),
+        is_virtual: true,
+    };
+    let capabilities = CameraSourceCapabilitiesV1 {
+        monitoring: augur_plugin_api::SensorMonitoringCapabilitiesV1 {
+            pixel_dead_time: true,
+            illumination: true,
+            temperature: true,
+            bias_codes: true,
+        },
+        ..CameraSourceCapabilitiesV1::generic_unknown(4, 4)
+    };
+    let devices = vec![CameraSourceDeviceV1 {
+        device_id: device_id.into(),
+        display_name: Some(format!("Fixture Device {device_id}")),
+        info: CameraSourceDeviceInfoV1 {
+            vendor: "Test Vendor".into(),
+            model: "Test Model".into(),
+            serial: Some("serial-0".into()),
+            firmware: Some("firmware-1".into()),
+            compatible: None,
+        },
+        capabilities: None,
+    }];
+    let fixture = SourcePluginFixture {
+        state: Arc::clone(&state),
+        device_id: device_id.into(),
+        descriptor_json: serde_json::to_vec(&descriptor).unwrap(),
+        capabilities_json: serde_json::to_vec(&capabilities).unwrap(),
+        devices_json: serde_json::to_vec(&devices).unwrap(),
+    };
+    let mut vtable = test_vtable();
+    vtable.destroy = fixture_source_destroy_plugin;
+    let mut record = test_fixture_plugin(
+        "Source Fixture",
+        Box::into_raw(Box::new(fixture)).cast(),
+        vtable,
+        PluginInput::FrameOnly,
+        PluginCapabilities::default(),
+    );
+    record
+        .spec
+        .manifest
+        .as_mut()
+        .unwrap()
+        .provides_camera_source = true;
+    let plugin = record.plugin_mut().unwrap();
+    plugin.manifest.provides_camera_source = true;
+    plugin.source_vtable = Some(test_source_vtable());
+    let active = Arc::clone(&plugin.active_source_sessions);
+    (record, active)
+}
+
+fn source_fixture_record() -> (ManagedPlugin, Arc<SourceFixtureState>, Arc<AtomicUsize>) {
+    let state = Arc::new(SourceFixtureState::default());
+    let (record, active) = source_fixture_record_with_state(Arc::clone(&state));
+    (record, state, active)
+}
+
+fn two_source_fixture_manager() -> (
+    PluginManager,
+    crate::camera_source::PluginCameraSourceSummary,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
+    let (first, first_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "fixture-a",
+        "fixture-a-0",
+    );
+    let (second, second_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "fixture-b",
+        "fixture-b-0",
+    );
+    let mut manager = PluginManager::new(unique_temp_dir("stale-camera-driver"));
+    manager.records.push(first);
+    manager.records.push(second);
+    let summary = manager
+        .camera_source_summaries(&mut Vec::new())
+        .into_iter()
+        .find(|summary| summary.driver_id() == "fixture-a")
+        .expect("first source summary");
+    (manager, summary, first_active, second_active)
+}
+
+#[test]
+fn source_vtable_validation_rejects_bad_size_and_function_pointers() {
+    let bad_size = PluginSourceVTable {
+        vtable_size: std::mem::size_of::<PluginSourceVTable>() - 1,
+        ..test_source_vtable()
+    };
+    let mut main = test_vtable();
+    main.source_vtable = &bad_size;
+    let err = match validate_plugin_vtable(&main) {
+        Ok(_) => panic!("source size mismatch must fail"),
+        Err(err) => err,
+    };
+    assert!(err.contains("source vtable size mismatch"), "{err}");
+
+    let mut bad_pointer = test_source_vtable();
+    bad_pointer.descriptor = unsafe {
+        std::mem::transmute::<usize, unsafe extern "C" fn(*const c_void, *mut *const u8, *mut usize)>(
+            0xa0,
+        )
+    };
+    main.source_vtable = &bad_pointer;
+    let err = match validate_plugin_vtable(&main) {
+        Ok(_) => panic!("invalid source pointer must fail"),
+        Err(err) => err,
+    };
+    assert!(err.contains("source vtable contains invalid function pointers"));
+}
+
+#[test]
+#[allow(clippy::arc_with_non_send_sync)] // Direct CLI ownership stays on this test thread.
+fn stale_camera_driver_cannot_open_a_reordered_plugin_index() {
+    // Direct CLI-style opener: retain drivers discovered as [A, B], then
+    // simulate a rescan replacing the order with [B, A].
+    let (manager, _, first_active, second_active) = two_source_fixture_manager();
+    let manager = Arc::new(Mutex::new(manager));
+    let drivers = camera_drivers(Arc::clone(&manager));
+    assert_eq!(drivers[0].driver_id(), "fixture-a");
+    manager.lock().unwrap().records.reverse();
+    let Err(err) = drivers[0].open(None) else {
+        panic!("stale direct driver must not open the plugin now at its old index")
+    };
+    assert!(err.to_string().contains("expected driver 'fixture-a'"));
+    assert_eq!(first_active.load(Ordering::Acquire), 0);
+    assert_eq!(second_active.load(Ordering::Acquire), 0);
+    drop(drivers);
+    drop(manager);
+
+    // Worker opener: use the real command/reply bridge and reorder the
+    // worker-owned records after the open command was emitted.
+    let (manager, summary, first_active, second_active) = two_source_fixture_manager();
+    let plugins_dir = unique_temp_dir("stale-worker-camera-driver");
+    let mut state = WorkerState::new(plugins_dir.clone(), 1024);
+    state.manager = manager;
+    let inbox = Arc::new(SharedWorkerInbox::default());
+    let driver = crate::camera_source::PluginCameraDriver::worker(&summary, Arc::clone(&inbox));
+    let open = thread::spawn(move || driver.open(None));
+    let command = inbox
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker receives the source open command");
+    state.manager.records.reverse();
+    state.handle_command(
+        command,
+        &SnapshotMailbox::default(),
+        &WorkerNotifications::default(),
+        &mut Instant::now(),
+    );
+    let opened = open.join().expect("driver open call joins");
+    let Err(err) = opened else {
+        panic!("stale worker driver must not open the plugin now at its old index")
+    };
+    assert!(err.to_string().contains("expected driver 'fixture-a'"));
+    assert_eq!(first_active.load(Ordering::Acquire), 0);
+    assert_eq!(second_active.load(Ordering::Acquire), 0);
+    let _ = fs::remove_dir_all(plugins_dir);
+}
+
+#[test]
+fn source_sessions_block_unload_reload_and_rescan_until_reader_drop() {
+    let plugins_dir = unique_temp_dir("source-session-lifecycle-guard");
+    let (record, _, active) = source_fixture_record();
+    let mut manager = PluginManager::new(plugins_dir.clone());
+    manager.records.push(record);
+    let reader = manager.records_mut()[0]
+        .plugin_mut()
+        .unwrap()
+        .open_camera_source("fixture-0")
+        .expect("fixture source opens");
+    assert_eq!(active.load(Ordering::Acquire), 1);
+
+    let unload_err = manager
+        .unload_plugin(0)
+        .expect_err("open session blocks unload");
+    assert!(unload_err.contains("active") || unload_err.contains("open"));
+    let reload_err = manager
+        .reload_plugin(0)
+        .expect_err("open session blocks reload");
+    assert!(reload_err.contains("camera source session"));
+    let scan_err = manager
+        .scan_and_load()
+        .expect_err("open session blocks rescan");
+    assert!(scan_err.contains("active camera source session"));
+    assert_eq!(
+        manager.records().len(),
+        1,
+        "failed rescan preserves records"
+    );
+
+    drop(reader);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    manager
+        .reload_plugin_using(0, |_| source_fixture_record().0)
+        .expect("reload succeeds after the reader drops");
+    manager
+        .unload_plugin(0)
+        .expect("unload succeeds after the reader drops");
+    manager.records.push(source_fixture_record().0);
+    manager
+        .scan_and_load()
+        .expect("rescan succeeds without active source sessions");
+    assert!(manager.records().is_empty());
+
+    let _ = fs::remove_dir_all(plugins_dir);
+}
+
+#[test]
+fn worker_camera_driver_streams_configures_monitors_and_releases_session() {
+    let plugins_dir = unique_temp_dir("worker-camera-source");
+    let summary = {
+        let mut manager = PluginManager::new(plugins_dir.clone());
+        let (record, _, _) = source_fixture_record();
+        manager.records.push(record);
+        manager.camera_source_summaries(&mut Vec::new()).remove(0)
+    };
+    let source_state = Arc::new(SourceFixtureState::default());
+    let worker_state = Arc::clone(&source_state);
+    let (active_tx, active_rx) = mpsc::sync_channel(1);
+
+    let inbox = Arc::new(SharedWorkerInbox::default());
+    let worker_inbox = Arc::clone(&inbox);
+    let worker_plugins_dir = plugins_dir.clone();
+    let join = thread::spawn(move || {
+        let mut state = WorkerState::new(worker_plugins_dir, 1024 * 1024);
+        let (record, active) = source_fixture_record_with_state(worker_state);
+        assert!(
+            !record.enabled(),
+            "camera opening must not require analysis enablement"
+        );
+        active_tx.send(active).unwrap();
+        state.manager.records.push(record);
+        run_live_analysis_loop(
+            state,
+            &worker_inbox,
+            &SnapshotMailbox::default(),
+            &SnapshotMailbox::default(),
+            &WorkerNotifications::default(),
+            &AtomicBool::new(false),
+        );
+    });
+    let active = active_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let worker = LiveAnalysisWorker::from_inbox_for_test(inbox, join);
+    let driver = worker.make_camera_driver(&summary);
+    assert_eq!(driver.driver_id(), "fixture-source");
+    assert!(driver.is_virtual());
+    assert_eq!(driver.enumerate().unwrap()[0].device_id, "fixture-0");
+
+    let opened = driver.open(None).expect("disabled source plugin opens");
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    let mut initial = CameraConfig::for_capabilities(opened.capabilities());
+    initial.global.acq_time_ms = 1;
+    let reader = match opened.stream {
+        CameraStream::DecodedBatches { reader, .. } => reader,
+        CameraStream::NativePackets { .. } => panic!("plugin source must use decoded batches"),
+    };
+    let controller =
+        spawn_batch_pipeline(reader, initial.clone(), PipelineOptions::preview_only(4, 4))
+            .expect("batch pipeline starts");
+    controller
+        .sensor_monitoring_needed
+        .store(true, Ordering::Relaxed);
+
+    let frame = controller
+        .frame_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("source emits a CD/trigger frame");
+    assert_eq!((frame.on_count, frame.off_count), (1, 1));
+    assert_eq!(frame.external_triggers.len(), 1);
+    assert_eq!(frame.external_triggers[0].id, 3);
+
+    let mut updated = initial;
+    updated.biases.set("diff_on", 7);
+    controller
+        .try_apply_settings(updated)
+        .expect("live reconfiguration is queued");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while source_state.destroys.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "source did not reach EOF");
+        thread::yield_now();
+    }
+    let monitoring = controller
+        .sensor_monitoring()
+        .expect("monitoring was read through the plugin session");
+    assert_eq!(monitoring.values.pixel_dead_time_us, Some(12.5));
+    assert_eq!(monitoring.values.illumination_lux, Some(345.0));
+    assert_eq!(monitoring.values.temperature_c, Some(41.25));
+    let biases = monitoring.values.biases.expect("bias readback");
+    assert_eq!(biases.code_by_key("diff_on"), Some((11, 1)));
+    assert_eq!(biases.code_by_key("refr"), Some((15, 5)));
+
+    controller
+        .shutdown()
+        .expect("EOF pipeline shuts down cleanly");
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(source_state.starts.load(Ordering::Acquire), 1);
+    assert_eq!(source_state.stops.load(Ordering::Acquire), 1);
+    let configurations = source_state.configurations.lock().unwrap();
+    assert_eq!(configurations.len(), 2);
+    assert_eq!(configurations[1].biases.get("diff_on"), Some(&7));
+    let selections = source_state.monitoring_selections.lock().unwrap();
+    assert!(selections.len() >= 2);
+    assert!(selections.iter().all(|selection| *selection
+        == MonitoringSelectionV1 {
+            pixel_dead_time: true,
+            illumination: true,
+            temperature: true,
+            biases: true,
+        }));
+    drop((configurations, selections));
+    drop(driver);
+    drop(worker);
+    let _ = fs::remove_dir_all(plugins_dir);
+}
+
+enum ControlFixtureRole {
+    Source {
+        request: PluginServiceRequest,
+        binary: Arc<Mutex<Vec<u8>>>,
+    },
+    Target,
+}
+
+struct ControlFixture {
+    role: ControlFixtureRole,
+    received: Arc<Mutex<Vec<Vec<u8>>>>,
+    reply_json: Vec<u8>,
+}
+
+unsafe extern "C" fn control_fixture_process(
+    instance: *mut c_void,
+    context: *mut FfiPluginControlContext,
+) {
+    let fixture = unsafe { &*instance.cast::<ControlFixture>() };
+    let ControlFixtureRole::Source { request, binary } = &fixture.role else {
+        return;
+    };
+    let context = unsafe { &mut *context };
+    let json = serde_json::to_vec(request).unwrap();
+    let binary = binary.lock().unwrap();
+    unsafe {
+        (context.emit_service_request_binary)(
+            context.ctx,
+            FfiSlice::from_slice(&json),
+            FfiSlice::from_slice(&binary),
+        );
+    }
+}
+
+unsafe extern "C" fn control_fixture_handle(
+    instance: *mut c_void,
+    request_json: FfiSlice<u8>,
+    binary: FfiSlice<u8>,
+    _: augur_plugin_api::FfiExecutionContext,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    let fixture = unsafe { &mut *instance.cast::<ControlFixture>() };
+    let request: PluginServiceRequest =
+        serde_json::from_slice(unsafe { request_json.as_slice() }).unwrap();
+    let bytes = unsafe { binary.as_slice() }.to_vec();
+    fixture.received.lock().unwrap().push(bytes.clone());
+    let reply = PluginServiceReply {
+        request_id: request.request_id,
+        source_plugin_id: request.source_plugin_id,
+        target_plugin_id: request.target_plugin_id,
+        service: request.service,
+        outcome: PluginServiceOutcome::Accepted {
+            payload: serde_json::json!({ "received": bytes.len() }),
+        },
+    };
+    fixture.reply_json = serde_json::to_vec(&reply).unwrap();
+    unsafe { fixture_out_bytes(&fixture.reply_json, out_ptr, out_len) };
+}
+
+unsafe extern "C" fn control_fixture_snapshots(
+    _: *const c_void,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    unsafe { fixture_out_bytes(b"[]", out_ptr, out_len) };
+}
+
+unsafe extern "C" fn control_fixture_destroy(instance: *mut c_void) {
+    drop(unsafe { Box::from_raw(instance.cast::<ControlFixture>()) });
+}
+
+fn control_fixture_record(
+    id: &str,
+    role: ControlFixtureRole,
+    received: Arc<Mutex<Vec<Vec<u8>>>>,
+) -> ManagedPlugin {
+    let fixture = ControlFixture {
+        role,
+        received,
+        reply_json: Vec::new(),
+    };
+    let mut vtable = test_vtable();
+    vtable.destroy = control_fixture_destroy;
+    let mut record = test_fixture_plugin(
+        id,
+        Box::into_raw(Box::new(fixture)).cast(),
+        vtable,
+        PluginInput::FrameOnly,
+        PluginCapabilities::default(),
+    );
+    record.spec.manifest.as_mut().unwrap().id = Some(id.into());
+    let plugin = record.plugin_mut().unwrap();
+    plugin.manifest.id = Some(id.into());
+    plugin.control_vtable = Some(PluginControlVTable {
+        vtable_size: std::mem::size_of::<PluginControlVTable>(),
+        process_control: control_fixture_process,
+        handle_service_request: control_fixture_handle,
+        control_snapshots: control_fixture_snapshots,
+    });
+    record.set_enabled(true);
+    record
+}
+
+#[test]
+fn binary_service_payloads_route_exactly_without_raw_cache_retention() {
+    let binary = Arc::new(Mutex::new(vec![0, 255, 1, 128, 42, 0, 254]));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let request = PluginServiceRequest {
+        request_id: 42,
+        source_plugin_id: String::new(),
+        target_plugin_id: "target".into(),
+        service: "fixture.binary.v1".into(),
+        payload: serde_json::json!({ "frame": 7 }),
+    };
+    let source = control_fixture_record(
+        "source",
+        ControlFixtureRole::Source {
+            request,
+            binary: Arc::clone(&binary),
+        },
+        Arc::clone(&received),
+    );
+    let target =
+        control_fixture_record("target", ControlFixtureRole::Target, Arc::clone(&received));
+    let plugins_dir = unique_temp_dir("binary-service-routing");
+    let mut manager = PluginManager::new(plugins_dir.clone());
+    manager.records.push(source);
+    manager.records.push(target);
+    let mut state = ControlPlaneState::default();
+    let mut snapshots = HostSnapshotCache::default();
+    let mut sequence = 0;
+
+    tick_control_plane(&mut manager, &mut state, &mut snapshots, &mut sequence);
+    assert_eq!(
+        &*received.lock().unwrap(),
+        &[vec![0, 255, 1, 128, 42, 0, 254]]
+    );
+    let reply = state.service_replies["source"].last().unwrap();
+    assert!(matches!(
+        reply.outcome,
+        PluginServiceOutcome::Accepted { .. }
+    ));
+    let cached = &state.service_cache[&("source".into(), 42)].0;
+    assert_eq!(cached.binary_len, 7);
+    assert_eq!(
+        cached.binary_hash,
+        ServiceCacheKey::new(&cached.request, &[0, 255, 1, 128, 42, 0, 254]).binary_hash
+    );
+
+    tick_control_plane(&mut manager, &mut state, &mut snapshots, &mut sequence);
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "exact retry uses cached reply"
+    );
+
+    *binary.lock().unwrap() = vec![9, 8, 7];
+    tick_control_plane(&mut manager, &mut state, &mut snapshots, &mut sequence);
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "changed bytes never reach target as a retry"
+    );
+    let reply = state.service_replies["source"].last().unwrap();
+    assert!(matches!(
+        &reply.outcome,
+        PluginServiceOutcome::Rejected { code, .. } if code == "request_id_conflict"
+    ));
+
+    let _ = fs::remove_dir_all(plugins_dir);
 }
