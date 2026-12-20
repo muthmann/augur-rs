@@ -35,6 +35,21 @@ fn camera_app_for_test() -> (CameraApp, PathBuf) {
     (app, directory)
 }
 
+fn assert_replay_provenance(
+    app: &mut CameraApp,
+    info: &ReplayFileInfo,
+    expected_driver_id: &str,
+    expected_virtual: bool,
+) {
+    app.mode = AppMode::Replaying;
+    app.active_driver_id = Some("previous-live-driver".into());
+    app.active_source_is_virtual = expected_driver_id.is_empty();
+    app.replay_file_info = Some(info.clone());
+    let metadata = app.current_stream_metadata();
+    assert_eq!(metadata.driver_id, expected_driver_id);
+    assert_eq!(metadata.source_is_virtual, expected_virtual);
+}
+
 struct NonVirtualDecodedDriver(augur_core::simulated_camera::SimulatedCameraDriver);
 
 impl augur_core::camera::CameraDriver for NonVirtualDecodedDriver {
@@ -66,6 +81,124 @@ impl augur_core::camera::CameraDriver for NonVirtualDecodedDriver {
     }
 }
 
+struct FiniteDecodedDriver;
+
+impl FiniteDecodedDriver {
+    fn capabilities() -> augur_core::camera::CameraCapabilities {
+        augur_core::camera::CameraCapabilities::generic_unknown(
+            augur_core::camera::SensorGeometry::new(64, 48),
+        )
+    }
+}
+
+impl augur_core::camera::CameraDriver for FiniteDecodedDriver {
+    fn driver_id(&self) -> &str {
+        "finite-decoded"
+    }
+
+    fn display_name(&self) -> &str {
+        "Finite decoded test source"
+    }
+
+    fn default_capabilities(&self) -> augur_core::camera::CameraCapabilities {
+        Self::capabilities()
+    }
+
+    fn enumerate(&self) -> augur_core::Result<Vec<augur_core::camera::CameraDescriptor>> {
+        Ok(vec![augur_core::camera::CameraDescriptor {
+            driver_id: self.driver_id().into(),
+            display_name: self.display_name().into(),
+            device_id: "finite-0".into(),
+            info: augur_core::camera::DeviceInfo {
+                model: "Finite decoded test source".into(),
+                ..Default::default()
+            },
+            capabilities: Self::capabilities(),
+        }])
+    }
+
+    fn open(
+        &self,
+        _device_id: Option<&str>,
+    ) -> augur_core::Result<augur_core::camera::OpenedCamera> {
+        struct FiniteReader(usize);
+
+        impl augur_core::pipeline::EventBatchReader for FiniteReader {
+            fn read_batch(
+                &mut self,
+                out: &mut augur_event_types::EventBatch,
+            ) -> augur_core::Result<bool> {
+                let timestamp = match self.0 {
+                    0 => 1_000,
+                    1 => 3_000_000,
+                    _ => return Ok(false),
+                };
+                self.0 += 1;
+                *out = augur_event_types::EventBatch {
+                    events: vec![augur_event_types::CompactEvent::new(1, 1, timestamp, 1)],
+                    triggers: Vec::new(),
+                };
+                Ok(true)
+            }
+        }
+
+        Ok(augur_core::camera::OpenedCamera {
+            descriptor: self.enumerate()?.remove(0),
+            stream: augur_core::camera::CameraStream::DecodedBatches {
+                reader: Box::new(FiniteReader(0)),
+                geometry: augur_core::camera::SensorGeometry::new(64, 48),
+            },
+        })
+    }
+}
+
+fn live_control_result(
+    epoch: u64,
+    ui_descriptors: Vec<augur_runtime::PluginUiDescriptor>,
+    camera_sources: Vec<augur_runtime::PluginCameraSourceSummary>,
+) -> augur_runtime::LiveControlResult {
+    augur_runtime::LiveControlResult {
+        epoch,
+        execution: augur_plugin_api::ExecutionContext::fail_closed(),
+        ui_descriptors,
+        plugins: Vec::new(),
+        camera_sources,
+        host_snapshot_sequence: 0,
+        host_snapshots: Vec::new(),
+        host_requests: Vec::new(),
+        action_outcomes: Vec::new(),
+        warnings: Vec::new(),
+        event_store_usage_bytes: 123,
+        event_store_frame_count: 45,
+    }
+}
+
+fn plugin_ui_descriptor(name: &str) -> augur_runtime::PluginUiDescriptor {
+    augur_runtime::PluginUiDescriptor {
+        index: 0,
+        entry_dir: PathBuf::from(name),
+        update: None,
+        name: name.into(),
+        id: Some(format!("org.example.{name}")),
+        description: String::new(),
+        domain: String::new(),
+        version: "1.0.0".into(),
+        phase_label: "test",
+        status_label: "loaded",
+        load_error: None,
+        enabled: true,
+        input_kind: augur_plugin_api::PluginInput::RawEvents,
+        capabilities: augur_plugin_api::PluginCapabilities::default(),
+        dependencies: Vec::new(),
+        declared_host_commands: Vec::new(),
+        settings_schema: augur_plugin_api::SettingsSchema::default(),
+        setting_values: HashMap::new(),
+        status_entries: Vec::new(),
+        has_control_extension: false,
+        has_source_extension: false,
+    }
+}
+
 fn plugin_camera_source(
     driver_id: &str,
     is_virtual: bool,
@@ -82,6 +215,7 @@ fn plugin_camera_source(
         capabilities: augur_core::camera::CameraCapabilities::default(),
         devices: Vec::new(),
         is_virtual,
+        source_generation: 0,
     }
 }
 
@@ -186,29 +320,46 @@ fn plugin_camera_source_sync_rebuilds_registry_and_retires_missing_selection() {
 }
 
 #[test]
-fn initial_control_catalog_registers_sources_despite_stale_analysis_epoch() {
+fn initial_control_catalog_registers_sources_and_descriptors_despite_stale_analysis_epoch() {
     let (mut app, directory) = camera_app_for_test();
     let source = plugin_camera_source("org.example.initial-source", true);
     assert_eq!(app.current_analysis_epoch(), 1);
 
-    app.apply_live_control_result(augur_runtime::LiveControlResult {
-        epoch: 0,
-        execution: augur_plugin_api::ExecutionContext::fail_closed(),
-        ui_descriptors: Vec::new(),
-        plugins: Vec::new(),
-        camera_sources: vec![source.clone()],
-        host_snapshot_sequence: 0,
-        host_snapshots: Vec::new(),
-        host_requests: Vec::new(),
-        action_outcomes: Vec::new(),
-        warnings: Vec::new(),
-        event_store_usage_bytes: 123,
-        event_store_frame_count: 45,
-    });
+    app.apply_live_control_result(live_control_result(
+        0,
+        vec![plugin_ui_descriptor("initial-plugin")],
+        vec![source.clone()],
+    ));
 
     assert!(app.camera_registry.driver(source.driver_id()).is_some());
+    assert_eq!(app.plugin_ui_descriptors.len(), 1);
+    assert_eq!(app.plugin_ui_descriptors[0].name, "initial-plugin");
     assert_eq!(app.event_store_usage_bytes, 0);
     assert_eq!(app.event_store_frame_count, 0);
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn stale_control_result_does_not_roll_back_applied_registry_descriptors() {
+    let (mut app, directory) = camera_app_for_test();
+    app.apply_live_control_result(live_control_result(
+        0,
+        vec![plugin_ui_descriptor("initial-plugin")],
+        Vec::new(),
+    ));
+    app.bump_analysis_epoch();
+
+    app.apply_live_control_result(live_control_result(
+        0,
+        vec![plugin_ui_descriptor("stale-plugin")],
+        Vec::new(),
+    ));
+
+    assert_eq!(app.plugin_ui_descriptors.len(), 1);
+    assert_eq!(app.plugin_ui_descriptors[0].name, "initial-plugin");
+    assert_eq!(app.event_store_usage_bytes, 0);
 
     drop(app);
     let _ = fs::remove_dir_all(directory);
@@ -224,11 +375,13 @@ fn stream_metadata_reports_selected_driver_provenance() {
     assert!(!metadata.source_is_virtual);
 
     app.active_driver_id = Some("simulated".into());
+    app.active_source_is_virtual = true;
     let metadata = app.current_stream_metadata();
     assert_eq!(metadata.driver_id, "simulated");
     assert!(metadata.source_is_virtual);
 
     app.active_driver_id = Some("prophesee-evk4".into());
+    app.active_source_is_virtual = false;
     let metadata = app.current_stream_metadata();
     assert_eq!(metadata.driver_id, "prophesee-evk4");
     assert!(!metadata.source_is_virtual);
@@ -236,9 +389,39 @@ fn stream_metadata_reports_selected_driver_provenance() {
     let source = plugin_camera_source("org.example.virtual-source", true);
     app.sync_plugin_camera_sources(vec![source.clone()]);
     app.active_driver_id = Some(source.driver_id().to_owned());
+    app.active_source_is_virtual = true;
     let metadata = app.current_stream_metadata();
     assert_eq!(metadata.driver_id, source.driver_id());
     assert!(metadata.source_is_virtual);
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn virtual_source_removal_preserves_preview_provenance_until_stop_revalidates_idle() {
+    let (mut app, directory) = camera_app_for_test();
+    let source = plugin_camera_source("org.example.removed-virtual", true);
+    app.sync_plugin_camera_sources(vec![source.clone()]);
+    app.active_driver_id = Some(source.driver_id().to_owned());
+    app.active_source_is_virtual = true;
+    app.active_source_decoded_recording = true;
+    app.camera_info = Some(augur_core::camera::DeviceInfo::default());
+    app.mode = AppMode::Previewing;
+
+    app.sync_plugin_camera_sources(Vec::new());
+    let preview_metadata = app.current_stream_metadata();
+    assert_eq!(preview_metadata.driver_id, source.driver_id());
+    assert!(preview_metadata.source_is_virtual);
+    assert_eq!(app.active_driver_id.as_deref(), Some(source.driver_id()));
+
+    app.stop_pipeline();
+    assert_eq!(app.mode, AppMode::Idle);
+    assert_eq!(app.active_driver_id, None);
+    assert!(app.camera_info.is_none());
+    let idle_metadata = app.current_stream_metadata();
+    assert_eq!(idle_metadata.driver_id, "");
+    assert!(!idle_metadata.source_is_virtual);
 
     drop(app);
     let _ = fs::remove_dir_all(directory);
@@ -253,12 +436,14 @@ fn replay_close_revalidates_saved_driver_and_does_not_restore_removed_source() {
         config: app.config.clone(),
         mask_file: app.mask_file.clone(),
         active_driver_id: Some(source.driver_id().to_owned()),
+        active_source_is_virtual: true,
+        active_source_decoded_recording: true,
         camera_info: Some(augur_core::camera::DeviceInfo::default()),
     });
 
     // Entering replay clears live-driver provenance. The saved selection is
     // restored only if its driver still exists when replay closes.
-    app.active_driver_id = None;
+    app.clear_active_source_provenance();
     app.mode = AppMode::Replaying;
     let metadata = app.current_stream_metadata();
     assert_eq!(metadata.driver_id, "");
@@ -273,6 +458,8 @@ fn replay_close_revalidates_saved_driver_and_does_not_restore_removed_source() {
         config: app.config.clone(),
         mask_file: app.mask_file.clone(),
         active_driver_id: Some("simulated".into()),
+        active_source_is_virtual: true,
+        active_source_decoded_recording: true,
         camera_info: Some(augur_core::camera::DeviceInfo::default()),
     });
     app.restore_saved_live_state();
@@ -284,11 +471,82 @@ fn replay_close_revalidates_saved_driver_and_does_not_restore_removed_source() {
 }
 
 #[test]
+fn raw_replay_uses_recorded_header_provenance_and_legacy_unknown() {
+    let (mut app, directory) = camera_app_for_test();
+    for (name, provenance, expected_driver, expected_virtual) in [
+        ("virtual.raw", Some(("simulated", true)), "simulated", true),
+        ("legacy.raw", None, "", false),
+    ] {
+        let path = directory.join(name);
+        let metadata =
+            provenance.map_or_else(RecordingMetadata::default, |(driver, is_virtual)| {
+                RecordingMetadata::default().with_driver_provenance(driver, is_virtual)
+            });
+        let mut bytes = b"% format EVT3;width=64;height=48\n% geometry 64x48\n% evt 3.0\n".to_vec();
+        for line in metadata.to_header_lines() {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(b"% end\n");
+        for word in [0x8000_u16, 0x6000 | 100, 5, 0x2000 | (1 << 11) | 7] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        fs::write(&path, bytes).expect("RAW replay fixture is written");
+        let reader = augur_core::io::EventFormatRegistry::default_registry()
+            .open_reader(&path, None)
+            .expect("RAW replay header is readable");
+        assert_replay_provenance(&mut app, reader.info(), expected_driver, expected_virtual);
+    }
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn decoded_replay_uses_sidecar_provenance_and_legacy_unknown() {
+    let (mut app, directory) = camera_app_for_test();
+    for (name, provenance, expected_driver, expected_virtual) in [
+        (
+            "virtual.es",
+            Some(("org.example.virtual", true)),
+            "org.example.virtual",
+            true,
+        ),
+        ("legacy.es", None, "", false),
+    ] {
+        let path = directory.join(name);
+        let mut bytes = b"Event Stream".to_vec();
+        bytes.extend_from_slice(&[2, 0, 0, 1]);
+        bytes.extend_from_slice(&64_u16.to_le_bytes());
+        bytes.extend_from_slice(&48_u16.to_le_bytes());
+        bytes.extend_from_slice(&[3, 1, 0, 1, 0]);
+        fs::write(&path, bytes).expect("decoded replay fixture is written");
+        if let Some((driver, is_virtual)) = provenance {
+            let sidecar = augur_core::metadata::RecordingSidecar::new(
+                app.config.clone(),
+                RecordingMetadata::default().with_driver_provenance(driver, is_virtual),
+            );
+            sidecar
+                .save_to_path(path.with_extension("toml"))
+                .expect("decoded replay sidecar is written");
+        }
+        let reader = augur_core::io::EventFormatRegistry::default_registry()
+            .open_reader(&path, None)
+            .expect("decoded replay is readable");
+        assert_replay_provenance(&mut app, reader.info(), expected_driver, expected_virtual);
+    }
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn recording_paths_follow_decoded_and_packet_driver_formats() {
     let (mut app, directory) = camera_app_for_test();
     let root = directory.join("captures");
 
     app.active_driver_id = Some("simulated".into());
+    app.active_source_decoded_recording = true;
     for (requested, expected) in [
         ("manual.raw", "manual.es"),
         ("manual", "manual.es"),
@@ -306,6 +564,7 @@ fn recording_paths_follow_decoded_and_packet_driver_formats() {
     let source = plugin_camera_source("org.example.hardware-source", false);
     app.sync_plugin_camera_sources(vec![source.clone()]);
     app.active_driver_id = Some(source.driver_id().to_owned());
+    app.active_source_decoded_recording = true;
     assert!(app.active_driver_uses_decoded_recording());
 
     let configured = root.join("configured.raw");
@@ -329,23 +588,53 @@ fn recording_paths_follow_decoded_and_packet_driver_formats() {
     }
 
     app.active_driver_id = Some("prophesee-evk4".into());
+    app.active_source_decoded_recording = false;
     assert!(!app.active_driver_uses_decoded_recording());
-    app.output_path = root.join("physical").display().to_string();
-    assert_eq!(
-        app.validated_output_path().unwrap(),
-        root.join("physical.raw")
-    );
-    let physical = resolve_plugin_recording_path(
-        &configured,
-        root.to_str(),
-        "physical-plugin",
-        "run",
-        false,
-        false,
-        true,
-    )
-    .unwrap();
-    assert_eq!(physical.file_name().unwrap(), "physical-plugin.raw");
+    for (requested, expected) in [
+        ("physical", "physical.raw"),
+        ("physical-es.es", "physical-es.raw"),
+        ("physical-dat.dat", "physical-dat.raw"),
+        ("physical-aedat4.aedat4", "physical-aedat4.raw"),
+        ("physical-csv.csv", "physical-csv.raw"),
+        ("physical-h5.h5", "physical-h5.raw"),
+        ("physical-custom.unknown", "physical-custom.raw"),
+        ("physical-upper.CSV", "physical-upper.raw"),
+        ("physical-raw.raw", "physical-raw.raw"),
+        ("physical-upper.RAW", "physical-upper.RAW"),
+    ] {
+        app.output_path = root.join(requested).display().to_string();
+        assert_eq!(
+            app.validated_output_path().unwrap(),
+            root.join(expected),
+            "packet output normalization failed for {requested}"
+        );
+        let plugin_path = resolve_plugin_recording_path(
+            &configured,
+            root.to_str(),
+            requested,
+            "run",
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plugin_path.file_name().unwrap(), expected);
+    }
+    fs::write(root.join("packet-collision.raw"), b"keep packets").unwrap();
+    for requested in ["packet-collision.aedat4", "packet-collision.csv"] {
+        let (code, message) = resolve_plugin_recording_path(
+            &configured,
+            root.to_str(),
+            requested,
+            "run",
+            false,
+            false,
+            true,
+        )
+        .expect_err("collision checks must use the normalized .raw path");
+        assert_eq!(code, "recording_path_exists");
+        assert!(message.contains("packet-collision.raw"));
+    }
 
     drop(app);
     let _ = fs::remove_dir_all(directory);
@@ -438,6 +727,262 @@ fn automatic_decoded_fallback_finalizes_es_paths_and_checks_final_collisions() {
         .unwrap_err();
     assert!(error.contains("collision.es"), "unexpected error: {error}");
     assert_eq!(fs::read(root.join("collision.es")).unwrap(), b"keep");
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn automatic_geometry_fallback_records_actual_header_config_and_provenance() {
+    let (mut app, directory) = camera_app_for_test();
+    let mut registry = augur_core::camera::CameraDriverRegistry::new();
+    registry.register(Box::new(NonVirtualDecodedDriver(
+        augur_core::simulated_camera::SimulatedCameraDriver,
+    )));
+    app.camera_registry = registry;
+    // Deliberately do not probe or pre-seed the fallback driver's 640x480
+    // capabilities. The previous source configuration is 1280x720.
+    app.active_driver_id = None;
+    app.sensor_width = 1280;
+    app.sensor_height = 720;
+    app.config.roi = augur_core::config::RoiConfig::full_frame_for(1280, 720);
+    let root = directory.join("geometry-fallback");
+    app.output_path = root.join("fallback.es").display().to_string();
+
+    let actual = app
+        .begin_recording(None, std::collections::BTreeMap::new(), None)
+        .expect("fallback configuration is reconciled before validation");
+    assert_eq!(app.active_driver_id.as_deref(), Some("simulated"));
+    assert!(!app.active_source_is_virtual);
+    assert_eq!((app.sensor_width, app.sensor_height), (640, 480));
+    assert_eq!(app.config.global.sensor_width, 640);
+    assert_eq!(app.config.global.sensor_height, 480);
+    assert_eq!(
+        app.config.roi,
+        augur_core::config::RoiConfig::full_frame_for(640, 480)
+    );
+    app.stop_pipeline();
+
+    let reader = augur_core::io::EventFormatRegistry::default_registry()
+        .open_reader(&actual, None)
+        .expect("recorded stream header is readable");
+    assert_eq!((reader.info().width, reader.info().height), (640, 480));
+    drop(reader);
+    let sidecar: augur_core::metadata::RecordingSidecar = toml::from_str(
+        &fs::read_to_string(actual.with_extension("toml")).expect("sidecar was written"),
+    )
+    .expect("sidecar is valid TOML");
+    assert_eq!(sidecar.config.global.sensor_width, 640);
+    assert_eq!(sidecar.config.global.sensor_height, 480);
+    assert_eq!(sidecar.config.roi.width, 640);
+    assert_eq!(sidecar.config.roi.height, 480);
+    assert_eq!(sidecar.metadata.driver_id.as_deref(), Some("simulated"));
+    assert_eq!(sidecar.metadata.source_is_virtual, Some(false));
+
+    let deliberate_roi = augur_core::config::RoiConfig {
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 80,
+    };
+    app.config.roi = deliberate_roi;
+    app.start_preview();
+    assert_eq!(app.mode, AppMode::Previewing);
+    assert_eq!(
+        app.config.roi, deliberate_roi,
+        "reopening the same driver must not overwrite deliberate ROI edits"
+    );
+    app.stop_pipeline();
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+fn poll_finite_live_source_to_idle(app: &mut CameraApp) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.mode != AppMode::Idle {
+        if let Some(controller) = &app.controller {
+            // The regular UI drains frames before polling pipeline state. Do
+            // the same here so EOF is observed only after final delivery.
+            while controller.frame_rx.try_recv().is_ok() {}
+        }
+        app.poll_pipeline_state();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "finite decoded source did not return to Idle"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.controller.is_none());
+    assert_eq!(app.last_error, None);
+}
+
+#[test]
+fn natural_decoded_eof_finalizes_recording_and_preview_without_reopening() {
+    let (mut app, directory) = camera_app_for_test();
+    let mut registry = augur_core::camera::CameraDriverRegistry::new();
+    registry.register(Box::new(FiniteDecodedDriver));
+    app.camera_registry = registry;
+    app.active_driver_id = None;
+    let root = directory.join("natural-eof");
+    app.output_path = root.join("finite.es").display().to_string();
+
+    let actual = app
+        .begin_recording(None, std::collections::BTreeMap::new(), None)
+        .expect("finite recording starts");
+    poll_finite_live_source_to_idle(&mut app);
+    assert_eq!(app.mode, AppMode::Idle);
+    assert!(app.plugin_recording_finalize_task.is_none());
+    let sidecar: augur_core::metadata::RecordingSidecar = toml::from_str(
+        &fs::read_to_string(actual.with_extension("toml")).expect("EOF finalized the sidecar"),
+    )
+    .expect("EOF sidecar is valid");
+    assert_eq!(sidecar.metadata.total_events, Some(2));
+
+    app.start_preview();
+    assert_eq!(app.mode, AppMode::Previewing);
+    poll_finite_live_source_to_idle(&mut app);
+    assert_eq!(app.mode, AppMode::Idle);
+    assert!(app.camera_status.contains("Source finished"));
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn natural_live_eof_releases_throttled_final_frame_before_stopping() {
+    let (mut app, directory) = camera_app_for_test();
+    let mut registry = augur_core::camera::CameraDriverRegistry::new();
+    registry.register(Box::new(FiniteDecodedDriver));
+    app.camera_registry = registry;
+    app.active_driver_id = None;
+    app.viewer.investigation.layout = InvestigationLayout::Inspection3dOnly;
+    app.preview_interval_ms = 60_000;
+    app.point_cloud_interval_ms = 60_000;
+    app.plugin_ui_descriptors = vec![plugin_ui_descriptor("final-analysis")];
+    app.start_preview();
+    assert_eq!(app.mode, AppMode::Previewing);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !app
+        .controller
+        .as_ref()
+        .is_some_and(PipelineController::is_stopped)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "finite decoded source did not reach EOF"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Force the real drain-to-newest/throttle path to retain the final frame.
+    app.last_preview_process_at = Some(std::time::Instant::now());
+    let ctx = egui::Context::default();
+    app.update_preview_texture(&ctx);
+    let final_window_end = app
+        .pending_preview_frame
+        .as_ref()
+        .expect("final frame is waiting for the process interval")
+        .window_end_us;
+    app.poll_pipeline_state();
+    assert_eq!(app.mode, AppMode::Previewing);
+    assert!(app.controller.is_some());
+    assert_eq!(app.live_analysis_windows_dispatched, 0);
+
+    // Once the throttle expires, normal processing dispatches the pending
+    // frame before poll_pipeline_state is allowed to finalize EOF.
+    app.last_preview_process_at = Some(
+        std::time::Instant::now()
+            .checked_sub(Duration::from_millis(60_001))
+            .expect("test clock supports the process interval"),
+    );
+    app.update_preview_texture(&ctx);
+    assert!(app.pending_preview_frame.is_none());
+    assert_eq!(
+        app.latest_frame.as_ref().map(|frame| frame.window_end_us),
+        Some(final_window_end)
+    );
+    assert_eq!(app.live_analysis_windows_dispatched, 1);
+    assert!(!app
+        .plugin_context_data
+        .contains_key(augur_plugin_api::CTX_STREAM_METADATA));
+    app.poll_pipeline_state();
+    assert_eq!(app.mode, AppMode::Previewing);
+    assert!(app.controller.is_some());
+    assert!(matches!(
+        app.natural_eof_analysis,
+        Some(NaturalEofAnalysis::AwaitingResult(_))
+    ));
+
+    let result_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.live_analysis_worker.queue_stats().pending_results == 0 {
+        assert!(
+            std::time::Instant::now() < result_deadline,
+            "final analysis result was not published"
+        );
+        thread::yield_now();
+    }
+    app.poll_live_analysis_results();
+    assert_eq!(app.natural_eof_analysis, Some(NaturalEofAnalysis::Applied));
+    assert!(app
+        .plugin_context_data
+        .contains_key(augur_plugin_api::CTX_STREAM_METADATA));
+    let final_analysis_epoch = app.current_analysis_epoch();
+
+    app.poll_pipeline_state();
+    assert_eq!(app.mode, AppMode::Idle);
+    assert!(app.controller.is_none());
+    assert_eq!(app.last_error, None);
+    assert_eq!(
+        app.latest_frame.as_ref().map(|frame| frame.window_end_us),
+        Some(final_window_end),
+        "the final visible frame must survive natural Idle finalization"
+    );
+    assert!(app
+        .plugin_context_data
+        .contains_key(augur_plugin_api::CTX_STREAM_METADATA));
+    assert_eq!(app.current_analysis_epoch(), final_analysis_epoch);
+    assert_eq!(app.natural_eof_analysis, None);
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn natural_eof_without_plugins_preserves_final_texture_for_idle_draw() {
+    let (mut app, directory) = camera_app_for_test();
+    let mut registry = augur_core::camera::CameraDriverRegistry::new();
+    registry.register(Box::new(FiniteDecodedDriver));
+    app.camera_registry = registry;
+    app.active_driver_id = None;
+    app.start_preview();
+    assert_eq!(app.mode, AppMode::Previewing);
+    let initial_epoch = app.current_analysis_epoch();
+    let ctx = egui::Context::default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+    while app.mode != AppMode::Idle {
+        app.update_preview_texture(&ctx);
+        app.poll_pipeline_state();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no-plugin finite source did not finalize"
+        );
+        thread::yield_now();
+    }
+
+    assert_eq!(
+        app.latest_frame.as_ref().map(|frame| frame.window_end_us),
+        Some(3_000_000)
+    );
+    assert!(
+        app.texture.is_some(),
+        "the rendered final texture must survive natural Idle finalization"
+    );
+    assert!(!app.canvas_cta_visible(AppMode::Idle));
+    assert_eq!(app.current_analysis_epoch(), initial_epoch);
+    assert_eq!(app.last_error, None);
 
     drop(app);
     let _ = fs::remove_dir_all(directory);
@@ -602,7 +1147,26 @@ fn readback(current_on: u8, current_off: u8) -> augur_core::camera::BiasReadback
             hpf: 0,
             refr: 138,
         },
+        ..Default::default()
     }
+}
+
+fn capabilities_with_bias_keys(keys: &[&str]) -> augur_core::camera::CameraCapabilities {
+    let mut capabilities = augur_core::camera::CameraCapabilities::default();
+    capabilities.monitoring.bias_codes = true;
+    capabilities.parameters.biases = keys
+        .iter()
+        .map(|key| augur_core::camera::BiasParameterSpec {
+            key: (*key).into(),
+            label: (*key).into(),
+            description: String::new(),
+            min: -255,
+            max: 255,
+            default_offset: 0,
+            monitored_quantity: None,
+        })
+        .collect();
+    capabilities
 }
 
 #[test]
@@ -749,6 +1313,7 @@ fn plugin_configuration_restart_decision_covers_pipeline_owned_settings() {
 
 #[test]
 fn a_complete_camera_apply_needs_a_fresh_match_for_every_bias() {
+    let capabilities = capabilities_with_bias_keys(&["diff_on", "diff_off", "fo", "hpf", "refr"]);
     let mut expected = augur_core::config::CameraConfig::default();
     expected.biases.diff_on = 12;
     expected.biases.diff_off = -8;
@@ -759,19 +1324,32 @@ fn a_complete_camera_apply_needs_a_fresh_match_for_every_bias() {
     assert_eq!(
         configuration_readback_verdict(
             &expected,
+            &capabilities,
             4,
-            Some((3, 0.1, Some(readback(114, 32)))),
+            Some((3, 3, 0.1, Some(readback(114, 32)))),
             Duration::from_secs_f64(0.5),
         ),
         ConfigurationReadbackVerdict::Waiting
+    );
+    assert_eq!(
+        configuration_readback_verdict(
+            &expected,
+            &capabilities,
+            4,
+            Some((4, 3, 0.1, Some(readback(114, 32)))),
+            Duration::from_secs_f64(0.5),
+        ),
+        ConfigurationReadbackVerdict::Waiting,
+        "matching values from a stale bias generation must not confirm"
     );
     let ConfigurationReadbackVerdict::Confirmed {
         readback: confirmed_readback,
         ..
     } = configuration_readback_verdict(
         &expected,
+        &capabilities,
         4,
-        Some((4, 0.1, Some(readback(114, 32)))),
+        Some((4, 4, 0.1, Some(readback(114, 32)))),
         Duration::from_secs_f64(0.5),
     )
     else {
@@ -783,13 +1361,79 @@ fn a_complete_camera_apply_needs_a_fresh_match_for_every_bias() {
     wrong.current.fo = 54;
     let ConfigurationReadbackVerdict::Refused { code, .. } = configuration_readback_verdict(
         &expected,
+        &capabilities,
         4,
-        Some((4, 0.1, Some(wrong))),
+        Some((4, 4, 0.1, Some(wrong))),
         Duration::from_secs_f64(0.5),
     ) else {
         panic!("one wrong auxiliary bias must reject the configuration");
     };
     assert_eq!(code, "bias_readback_mismatch");
+}
+
+#[test]
+fn custom_declared_bias_uses_its_own_readback_without_legacy_zero_readings() {
+    let capabilities = capabilities_with_bias_keys(&["gain"]);
+    let mut expected = augur_core::config::CameraConfig::default();
+    expected.biases.set("gain", 12);
+    let readback = augur_core::camera::BiasReadback {
+        additional: std::collections::BTreeMap::from([("gain".into(), (114, 102))]),
+        ..Default::default()
+    };
+
+    let ConfigurationReadbackVerdict::Confirmed {
+        readback: confirmed,
+        ..
+    } = configuration_readback_verdict(
+        &expected,
+        &capabilities,
+        7,
+        Some((7, 7, 0.2, Some(readback))),
+        Duration::from_secs_f64(0.5),
+    )
+    else {
+        panic!("matching custom gain must confirm the configuration");
+    };
+    assert_eq!(confirmed.biases.len(), 1);
+    assert_eq!(confirmed.biases["gain"].current, 114);
+    assert_eq!(confirmed.biases["gain"].factory_default, 102);
+    assert!(!confirmed.biases.contains_key("diff_on"));
+}
+
+#[test]
+fn no_bias_configuration_waits_for_applied_generation_but_not_bias_values() {
+    let mut capabilities = augur_core::camera::CameraCapabilities::default();
+    capabilities.parameters.biases.clear();
+    capabilities.monitoring.bias_codes = false;
+    let expected = augur_core::config::CameraConfig::default();
+
+    for snapshot in [None, Some((8, 0, 0.4, None))] {
+        assert_eq!(
+            configuration_readback_verdict(
+                &expected,
+                &capabilities,
+                9,
+                snapshot,
+                Duration::from_secs_f64(0.5),
+            ),
+            ConfigurationReadbackVerdict::Waiting,
+            "missing or stale generations must remain pending without bias monitoring"
+        );
+    }
+
+    let ConfigurationReadbackVerdict::Confirmed { readback, age_s } =
+        configuration_readback_verdict(
+            &expected,
+            &capabilities,
+            9,
+            Some((10, 0, 0.375, None)),
+            Duration::from_secs_f64(0.5),
+        )
+    else {
+        panic!("an applied newer generation must confirm without bias values");
+    };
+    assert!(readback.biases.is_empty());
+    assert_eq!(age_s, 0.375);
 }
 
 #[test]
@@ -1804,6 +2448,58 @@ fn split_bounds_stay_ordered_for_degenerate_widths_and_caps() {
         );
         assert!(bounds.min_ratio <= bounds.max_ratio);
     }
+}
+
+#[cfg(feature = "self-update")]
+#[test]
+fn blocked_recording_finalization_keeps_plugin_update_staged() {
+    let (mut app, directory) = camera_app_for_test();
+    let entry_dir = directory.join("demo");
+    let staging = directory.join("update-staging");
+    fs::create_dir_all(&staging).unwrap();
+    let library_path = staging.join("demo.dylib");
+    fs::write(&library_path, b"verified update").unwrap();
+    let source = augur_update::PluginUpdateSource {
+        plugin_id: "org.example.demo".into(),
+        installed_version: "1.0.0".into(),
+        github_repo: "example/demo".into(),
+        asset_prefix: "demo".into(),
+        token_env: None,
+    };
+    let staged = augur_update::StagedPluginUpdate {
+        source: source.clone(),
+        staging_dir: staging,
+        library_path,
+        library_name: "demo.dylib".into(),
+        manifest_path: None,
+        version: augur_update::Version::parse("2.0.0").unwrap(),
+    };
+    let mut descriptor = plugin_ui_descriptor("demo");
+    descriptor.entry_dir = entry_dir.clone();
+    descriptor.id = Some(source.plugin_id.clone());
+    descriptor.version = source.installed_version.clone();
+    descriptor.update = Some(augur_runtime::PluginUpdateConfig {
+        github_repo: source.github_repo,
+        asset_prefix: Some(source.asset_prefix),
+        token_env: source.token_env,
+    });
+    app.plugin_ui_descriptors = vec![descriptor];
+    app.plugin_updates.stage_for_test(entry_dir.clone(), staged);
+    // Keep the finalize sender alive: the receipt cannot be submitted until
+    // this blocked task completes, so no lifecycle command may be sent.
+    let (_finalize_tx, finalize_rx) = mpsc::channel();
+    app.plugin_recording_finalize_task = Some(PluginRecordingFinalizeTask { rx: finalize_rx });
+
+    assert_eq!(
+        app.update_blocker(),
+        Some("Recording finalization and receipt submission")
+    );
+    app.advance_plugin_update_installation();
+
+    assert_eq!(app.plugin_updates.next_ready_to_unload(), Some(entry_dir));
+    assert_eq!(app.plugin_ui_descriptors[0].status_label, "loaded");
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
 }
 
 /// Measures the real root callback with offscreen Metal resources. OS

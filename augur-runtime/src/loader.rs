@@ -48,6 +48,10 @@ pub(crate) struct CachedStatusEntries {
     pub(crate) entries: Vec<StatusEntry>,
 }
 
+/// A dynamically loaded, uniquely owned plugin instance.
+///
+/// Instances may move to their owning worker thread under the ABI v7 `Send`
+/// contract. All calls remain serialized by the manager or its mutex.
 pub struct DynPlugin {
     pub(crate) lib: Arc<Library>,
     pub(crate) vtable: PluginVTable,
@@ -66,6 +70,13 @@ pub struct DynPlugin {
     pub(crate) cached_status_entries: Option<CachedStatusEntries>,
     pub(crate) schema_fetched_at: Option<Instant>,
 }
+
+// SAFETY: ABI v7 requires exported `Plugin` implementations to be `Send`, and
+// `instance` uniquely owns one such instance. Moving `DynPlugin` transfers that
+// ownership and the loaded library together; it does not permit concurrent
+// access (`DynPlugin` remains !Sync). The manager serializes every FFI call, and
+// destruction runs after the final call on the instance's owning thread.
+unsafe impl Send for DynPlugin {}
 
 impl DynPlugin {
     pub(crate) fn load(spec: &PluginSpec) -> Result<Self, String> {

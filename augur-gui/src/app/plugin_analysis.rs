@@ -333,6 +333,8 @@ impl CameraApp {
                 config: self.config.clone(),
                 mask_file: self.mask_file.clone(),
                 active_driver_id: self.active_driver_id.clone(),
+                active_source_is_virtual: self.active_source_is_virtual,
+                active_source_decoded_recording: self.active_source_decoded_recording,
                 camera_info: self.camera_info.clone(),
             });
         }
@@ -348,7 +350,7 @@ impl CameraApp {
         self.config = config;
         let global = self.config.global.clone();
         self.apply_global_config(&global);
-        self.active_driver_id = None;
+        self.clear_active_source_provenance();
         self.camera_info = Some(DeviceInfo {
             vendor: "Python".into(),
             model: stream_label.clone(),
@@ -391,6 +393,7 @@ impl CameraApp {
     }
 
     pub(super) fn reset_analysis(&mut self) {
+        self.natural_eof_analysis = None;
         self.hotpixel_detection.reset();
         self.plugin_context_data.clear();
         self.persistent_context_data.clear();
@@ -515,13 +518,6 @@ impl CameraApp {
         self.after_live_epoch_bump();
     }
 
-    #[cfg(feature = "self-update")]
-    pub(super) fn unload_plugin(&mut self, index: usize) {
-        let epoch = self.bump_analysis_epoch();
-        self.live_analysis_worker.unload_plugin(index, epoch);
-        self.after_live_epoch_bump();
-    }
-
     pub(super) fn poll_plugin_updates(&mut self, ctx: &egui::Context) {
         self.plugin_updates.poll(ctx);
         self.plugin_updates
@@ -531,14 +527,14 @@ impl CameraApp {
         self.advance_plugin_update_installation();
     }
 
-    /// Move one staged update through unload, atomic replacement, and reload.
-    /// Worker-published descriptors are the confirmation that the dynamic
-    /// library is no longer loaded; the GUI never assumes that sending the
-    /// unload command has already released it.
+    /// Move one staged update through acknowledged unload, atomic replacement,
+    /// and acknowledged reload. A successful file write is not a successful
+    /// update until the expected replacement is loaded with its prior enabled
+    /// state restored.
     #[cfg(feature = "self-update")]
-    fn advance_plugin_update_installation(&mut self) {
+    pub(super) fn advance_plugin_update_installation(&mut self) {
         if self.mode != AppMode::Idle
-            || self.analysis_runs.any_running()
+            || self.update_blocker().is_some()
             || self.camera_configuration_workflow_active()
         {
             return;
@@ -553,24 +549,33 @@ impl CameraApp {
                 self.plugin_updates.discard(&entry_dir);
                 return;
             };
-            let index = descriptor.index;
-            self.plugin_updates.mark_waiting_unload(&entry_dir);
-            self.unload_plugin(index);
+            if let Some((index, result)) = self.plugin_updates.begin_unload(&entry_dir, descriptor)
+            {
+                let epoch = self.bump_analysis_epoch();
+                self.live_analysis_worker
+                    .unload_plugin_with_result(index, epoch, result);
+                self.after_live_epoch_bump();
+            }
             return;
         }
 
-        for descriptor in self.plugin_ui_descriptors.clone() {
-            if descriptor.status_label != "unloaded" {
-                continue;
-            }
-            let Some(staged) = self
-                .plugin_updates
-                .take_waiting_unload_if(&descriptor.entry_dir, |_| true)
+        if let Some(entry_dir) = self.plugin_updates.next_ready_to_apply() {
+            let Some(descriptor) = self
+                .plugin_ui_descriptors
+                .iter()
+                .find(|descriptor| descriptor.entry_dir == entry_dir)
+                .cloned()
             else {
-                continue;
+                self.plugin_updates.discard(&entry_dir);
+                return;
+            };
+            let Some((staged, was_enabled)) = self
+                .plugin_updates
+                .take_ready_to_apply(&entry_dir, &descriptor)
+            else {
+                return;
             };
 
-            let version = staged.version.to_string();
             let result = existing_plugin_library_file_name(&descriptor.entry_dir).and_then(
                 |existing_library| {
                     augur_update::apply_staged_plugin(
@@ -584,25 +589,63 @@ impl CameraApp {
             // `apply_staged_plugin` already discards on both success and error;
             // this also covers a failure to inspect the installed directory.
             augur_update::discard_staged_plugin(&staged);
-            self.reload_plugin(descriptor.index);
-
+            let epoch = self.bump_analysis_epoch();
             match result {
                 Ok(()) => {
-                    self.plugin_updates.finish_apply(&descriptor.entry_dir);
-                    self.toast_queue.push(
-                        format!("{} updated to v{version}.", descriptor.name),
-                        crate::toast::ToastTone::Success,
+                    let reload_result =
+                        self.plugin_updates
+                            .begin_reload(&entry_dir, &staged, was_enabled);
+                    self.live_analysis_worker.reload_plugin_with_result(
+                        descriptor.index,
+                        was_enabled,
+                        epoch,
+                        reload_result,
                     );
                 }
                 Err(error) => {
                     let message = format!("Plugin update for {} failed: {error}", descriptor.name);
                     self.last_error = Some(message.clone());
-                    self.plugin_updates.fail_apply(&descriptor.entry_dir, error);
+                    self.plugin_updates.fail_apply(&entry_dir, error);
+                    self.toast_queue
+                        .push(message, crate::toast::ToastTone::Error);
+                    // The updater rolls back both installed files on failure.
+                    // Best-effort reload returns the original plugin to service.
+                    self.live_analysis_worker.reload_plugin_restoring_enabled(
+                        descriptor.index,
+                        was_enabled,
+                        epoch,
+                    );
+                }
+            }
+            self.after_live_epoch_bump();
+            return;
+        }
+
+        if let Some(entry_dir) = self.plugin_updates.next_ready_to_finish() {
+            let Some(descriptor) = self
+                .plugin_ui_descriptors
+                .iter()
+                .find(|descriptor| descriptor.entry_dir == entry_dir)
+                .cloned()
+            else {
+                self.plugin_updates.discard(&entry_dir);
+                return;
+            };
+            match self.plugin_updates.finish_reload(&entry_dir, &descriptor) {
+                Ok(Some(version)) => {
+                    self.last_error = None;
+                    self.toast_queue.push(
+                        format!("{} updated to v{version}.", descriptor.name),
+                        crate::toast::ToastTone::Success,
+                    );
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    self.last_error = Some(message.clone());
                     self.toast_queue
                         .push(message, crate::toast::ToastTone::Error);
                 }
             }
-            return;
         }
     }
 
@@ -643,6 +686,7 @@ impl CameraApp {
         let Some(result) = latest else {
             return;
         };
+        let result_epoch = result.epoch;
         let mut output = result.output;
         if self.hotpixel_detection.enabled() {
             if let Some(frame) = &self.latest_frame {
@@ -666,6 +710,9 @@ impl CameraApp {
             }
         }
         self.apply_live_worker_host_snapshots(result.host_snapshot_sequence, result.host_snapshots);
+        if self.natural_eof_analysis == Some(NaturalEofAnalysis::AwaitingResult(result_epoch)) {
+            self.natural_eof_analysis = Some(NaturalEofAnalysis::Applied);
+        }
     }
 
     pub(super) fn sync_live_control_execution(&mut self) {
@@ -693,15 +740,7 @@ impl CameraApp {
         }
         self.camera_registry = camera_registry;
 
-        if self.mode == AppMode::Idle
-            && self
-                .active_driver_id
-                .as_deref()
-                .is_some_and(|driver_id| self.camera_registry.driver(driver_id).is_none())
-        {
-            self.active_driver_id = None;
-            self.camera_info = None;
-        }
+        self.revalidate_idle_driver_selection();
     }
 
     pub(super) fn apply_live_control_result(&mut self, result: augur_runtime::LiveControlResult) {
@@ -731,17 +770,25 @@ impl CameraApp {
         for warning in result.warnings {
             eprintln!("plugin control warning: {warning}");
         }
-        // Camera-source catalogs are independent of analysis epochs: the
-        // worker's initial catalog uses epoch 0, while the GUI starts at 1.
-        // Control results are ordered and carry complete catalogs, so every
-        // catalog is applied before stale analysis snapshots are filtered.
+        // Camera-source catalogs are independent of analysis epochs: control
+        // results are ordered and carry complete catalogs, so every catalog is
+        // applied before stale analysis snapshots are filtered.
         self.sync_plugin_camera_sources(result.camera_sources);
+        // The worker's first registry catalog uses epoch 0 while the GUI starts
+        // at 1. Accept that first catalog, then apply the same staleness rule as
+        // analysis results so a delayed epoch-0 result cannot erase newer UI
+        // descriptors. Registry/catalog state is otherwise independent of the
+        // analysis event-store and host snapshots below.
+        let current_epoch = self.current_analysis_epoch();
+        if !self.plugin_registry_catalog_received || result.epoch >= current_epoch {
+            self.plugin_ui_descriptors = result.ui_descriptors;
+            self.plugin_registry_catalog_received = true;
+        }
         // Analysis snapshots and status describe worker state computed
         // against a superseded epoch, so they are dropped.
-        if result.epoch < self.current_analysis_epoch() {
+        if result.epoch < current_epoch {
             return;
         }
-        self.plugin_ui_descriptors = result.ui_descriptors;
         self.event_store_usage_bytes = result.event_store_usage_bytes;
         self.event_store_frame_count = result.event_store_frame_count;
         // A deliberately selected finished analysis run owns the workspace
@@ -949,13 +996,30 @@ impl CameraApp {
                     let Some(run) = self.analysis_runs.run(id) else {
                         continue;
                     };
+                    let warning_count = match &run.state {
+                        AnalysisRunState::Completed { warnings, .. } => warnings.len(),
+                        _ => 0,
+                    };
+                    let completion = if warning_count == 0 {
+                        format!("Analysis run '{}' completed.", run.name)
+                    } else {
+                        format!(
+                            "Analysis run '{}' completed with {warning_count} warning(s); results were kept.",
+                            run.name
+                        )
+                    };
+                    self.analysis_notice = Some(completion);
                     self.toast_queue.push(
                         format!(
                             "Analysis run '{}' complete: {}",
                             run.name,
                             run.output_dir.display()
                         ),
-                        crate::toast::ToastTone::Success,
+                        if warning_count == 0 {
+                            crate::toast::ToastTone::Success
+                        } else {
+                            crate::toast::ToastTone::Warn
+                        },
                     );
                     // Only take over the workspace when nothing is actively
                     // streaming into it; otherwise the next live result would
@@ -989,10 +1053,16 @@ impl CameraApp {
         let Some(run) = self.analysis_runs.run(id) else {
             return;
         };
-        let AnalysisRunState::Completed { host_snapshots, .. } = &run.state else {
+        let AnalysisRunState::Completed {
+            host_snapshots,
+            warnings,
+            ..
+        } = &run.state
+        else {
             return;
         };
         let snapshots = host_snapshots.clone();
+        let warning_count = warnings.len();
         let name = run.name.clone();
         // Pausing bumps the analysis epoch and clears runtime snapshots, so
         // it must happen before the run's snapshots are published.
@@ -1004,7 +1074,13 @@ impl CameraApp {
         self.host_view_registry_dirty = true;
         self.clear_host_view_dataset_cache();
         self.refresh_host_view_registry_if_dirty();
-        self.analysis_notice = Some(format!("Showing results of analysis run '{name}'."));
+        self.analysis_notice = Some(if warning_count == 0 {
+            format!("Showing results of analysis run '{name}'.")
+        } else {
+            format!(
+                "Showing results of analysis run '{name}' ({warning_count} warning(s); exports completed)."
+            )
+        });
     }
 
     /// Draw the Analysis Runs panel and the New Analysis dialog, and apply

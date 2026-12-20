@@ -351,13 +351,29 @@ impl CameraApp {
     }
 
     pub(super) fn active_driver_uses_decoded_recording(&self) -> bool {
-        self.active_driver_id.as_deref().is_some_and(|driver_id| {
-            driver_id == "simulated"
-                || self
-                    .plugin_camera_sources
-                    .iter()
-                    .any(|summary| summary.driver_id() == driver_id)
-        })
+        self.active_driver_id.is_some() && self.active_source_decoded_recording
+    }
+
+    pub(super) fn clear_active_source_provenance(&mut self) {
+        self.active_driver_id = None;
+        self.active_source_is_virtual = false;
+        self.active_source_decoded_recording = false;
+    }
+
+    /// A catalog can change while an opened session is running. Keep that
+    /// session's provenance intact, but never carry a removed selection into
+    /// the next Idle recording where `open_first` could silently substitute a
+    /// different driver.
+    pub(super) fn revalidate_idle_driver_selection(&mut self) {
+        if self.mode == AppMode::Idle
+            && self
+                .active_driver_id
+                .as_deref()
+                .is_some_and(|driver_id| self.camera_registry.driver(driver_id).is_none())
+        {
+            self.clear_active_source_provenance();
+            self.camera_info = None;
+        }
     }
 
     pub(super) fn validated_output_path(&self) -> Result<PathBuf, String> {
@@ -636,7 +652,13 @@ impl CameraApp {
             Ok(opened) => {
                 let info = opened.device_info().clone();
                 let capabilities = opened.capabilities().clone();
-                let driver_id = opened.descriptor.driver_id;
+                let driver_id = opened.descriptor.driver_id.clone();
+                let source_is_virtual = self
+                    .camera_registry
+                    .driver(&driver_id)
+                    .is_some_and(|driver| driver.is_virtual());
+                let decoded_recording =
+                    matches!(&opened.stream, CameraStream::DecodedBatches { .. });
                 self.camera_status = format!(
                     "Ready: {} {}",
                     info.model,
@@ -649,13 +671,15 @@ impl CameraApp {
                 .to_string();
                 self.camera_info = Some(info);
                 self.active_driver_id = Some(driver_id);
+                self.active_source_is_virtual = source_is_virtual;
+                self.active_source_decoded_recording = decoded_recording;
                 self.apply_discovered_capabilities(capabilities, true);
                 self.last_error = None;
             }
             Err(e) => {
                 self.camera_status = format!("Probe failed: {e}");
                 self.camera_info = None;
-                self.active_driver_id = None;
+                self.clear_active_source_provenance();
                 let msg = format!("camera probe failed: {e}");
                 self.last_error = Some(msg.clone());
                 self.toast_queue.push(msg, crate::toast::ToastTone::Error);
@@ -775,6 +799,8 @@ impl CameraApp {
             config: self.config.clone(),
             mask_file: self.mask_file.clone(),
             active_driver_id: self.active_driver_id.clone(),
+            active_source_is_virtual: self.active_source_is_virtual,
+            active_source_decoded_recording: self.active_source_decoded_recording,
             camera_info: self.camera_info.clone(),
         };
 
@@ -842,7 +868,7 @@ impl CameraApp {
         self.mode = AppMode::Replaying;
         self.sync_live_control_execution();
         self.with_active_viewer_mut(ViewerState::clear_session_state);
-        self.active_driver_id = None;
+        self.clear_active_source_provenance();
         self.camera_info = Some(replay_info);
         self.config = display_config;
         let global = self.config.global.clone();
@@ -1063,11 +1089,10 @@ impl CameraApp {
     ) -> Result<(PipelineController, Option<PathBuf>), String> {
         self.sync_config_global_from_runtime();
 
+        let previously_selected_driver_id = self.active_driver_id.clone();
         let opened = match self.active_driver_id.as_deref() {
-            Some(id) if self.camera_registry.driver(id).is_some() => {
-                self.camera_registry.open(id, None)
-            }
-            _ => self.camera_registry.open_first(),
+            Some(id) => self.camera_registry.open(id, None),
+            None => self.camera_registry.open_first(),
         }
         .map_err(|e| {
             let message = format!("open camera failed: {e}");
@@ -1077,21 +1102,33 @@ impl CameraApp {
         let camera_info = opened.device_info().clone();
         let capabilities = opened.capabilities().clone();
         let driver_id = opened.descriptor.driver_id.clone();
-        if let Err(e) = capabilities.validate_config_with_geometry(
-            &self.config,
-            self.sensor_width,
-            self.sensor_height,
-        ) {
+        let opened_width = capabilities.geometry.width.max(1);
+        let opened_height = capabilities.geometry.height.max(1);
+        let decoded_recording = matches!(&opened.stream, CameraStream::DecodedBatches { .. });
+        let source_is_virtual = self
+            .camera_registry
+            .driver(&driver_id)
+            .is_some_and(|driver| driver.is_virtual());
+        let driver_changed = previously_selected_driver_id.as_deref() != Some(driver_id.as_str());
+
+        // Automatic fallback may open a different sensor than the configuration
+        // was built for. Reconcile full-frame ROI and other capabilities only
+        // for that transition; reopening the same driver must not overwrite
+        // deliberate local edits.
+        self.apply_discovered_capabilities(capabilities.clone(), driver_changed);
+        if let Err(e) =
+            capabilities.validate_config_with_geometry(&self.config, opened_width, opened_height)
+        {
             return Err(format!("settings invalid for {}: {e}", camera_info.model));
         }
         self.camera_info = Some(camera_info.clone());
-        self.camera_capabilities = capabilities;
-        self.active_driver_id = Some(driver_id);
-        let decoded_recording = matches!(&opened.stream, CameraStream::DecodedBatches { .. });
+        self.active_driver_id = Some(driver_id.clone());
+        self.active_source_is_virtual = source_is_virtual;
+        self.active_source_decoded_recording = decoded_recording;
 
         let (mut options, recording_path) = if preview_only {
             (
-                PipelineOptions::preview_only(self.sensor_width, self.sensor_height),
+                PipelineOptions::preview_only(opened_width, opened_height),
                 None,
             )
         } else {
@@ -1114,8 +1151,8 @@ impl CameraApp {
                 })?;
             }
             let mut opts = PipelineOptions::new(output_path.clone());
-            opts.sensor_width = self.sensor_width;
-            opts.sensor_height = self.sensor_height;
+            opts.sensor_width = opened_width;
+            opts.sensor_height = opened_height;
             opts.disk_writer_buffer_bytes = mib_to_bytes(self.disk_writer_buffer_mib);
             if self.record_sensor_telemetry {
                 opts.sensor_telemetry = Some(SensorTelemetryOptions::default());
@@ -1125,6 +1162,7 @@ impl CameraApp {
         options.plugin_event_history = false;
         if !preview_only {
             let mut metadata = RecordingMetadata::from_context(&camera_info, &self.config)
+                .with_driver_provenance(&driver_id, source_is_virtual)
                 .with_annotations(RecordingAnnotations::default());
             metadata.extra.extend(recording_metadata);
             options.metadata = Some(metadata);
@@ -1582,11 +1620,14 @@ impl CameraApp {
             self.active_driver_id = saved
                 .active_driver_id
                 .filter(|driver_id| self.camera_registry.driver(driver_id).is_some());
-            self.camera_info = if self.active_driver_id.is_some() {
-                saved.camera_info
+            if self.active_driver_id.is_some() {
+                self.active_source_is_virtual = saved.active_source_is_virtual;
+                self.active_source_decoded_recording = saved.active_source_decoded_recording;
+                self.camera_info = saved.camera_info;
             } else {
-                None
-            };
+                self.clear_active_source_provenance();
+                self.camera_info = None;
+            }
             let global = self.config.global.clone();
             self.apply_global_config(&global);
         }
@@ -1615,7 +1656,19 @@ impl CameraApp {
         self.stop_pipeline_with_failure(None);
     }
 
-    pub(super) fn stop_pipeline_with_failure(&mut self, mut pipeline_failure: Option<String>) {
+    pub(super) fn stop_pipeline_with_failure(&mut self, pipeline_failure: Option<String>) {
+        self.stop_pipeline_with_failure_and_natural_finish(pipeline_failure, false);
+    }
+
+    fn stop_pipeline_after_natural_finish(&mut self) {
+        self.stop_pipeline_with_failure_and_natural_finish(None, true);
+    }
+
+    fn stop_pipeline_with_failure_and_natural_finish(
+        &mut self,
+        mut pipeline_failure: Option<String>,
+        natural_finish: bool,
+    ) {
         let was_replaying = self.mode == AppMode::Replaying;
         if let Some(pending) = self.pending_camera_configuration.take() {
             self.reject_plugin_host_command(
@@ -1644,24 +1697,30 @@ impl CameraApp {
             self.clear_replay_state();
         }
         self.python_stream_name = None;
-        self.texture = None;
-        self.preview_renderer.reset();
-        self.preview_perf.reset();
-        self.latest_frame = None;
         self.pending_preview_frame = None;
-        self.clear_replay_frame_history();
-        self.preview_renderer.reset();
-        self.investigation_scene_cache = None;
-        reset_preview_render_cache();
         self.last_preview_process_at = None;
-        self.with_active_viewer_mut(|viewer| {
-            viewer.clear_session_state();
-            viewer.line_profile_tool.clear();
-            viewer.ruler_tool.clear();
-            viewer.annotation_manager = Default::default();
-        });
-        self.reset_analysis();
+        if !natural_finish {
+            self.texture = None;
+            self.preview_renderer.reset();
+            self.preview_perf.reset();
+            self.latest_frame = None;
+            self.clear_replay_frame_history();
+            self.preview_renderer.reset();
+            self.investigation_scene_cache = None;
+            reset_preview_render_cache();
+            self.with_active_viewer_mut(|viewer| {
+                viewer.clear_session_state();
+                viewer.line_profile_tool.clear();
+                viewer.ruler_tool.clear();
+                viewer.annotation_manager = Default::default();
+            });
+            self.reset_analysis();
+        }
+        // Natural EOF deliberately retains the final texture/frame, viewer
+        // scene, analysis output and current epoch for the Idle draw.
+        self.natural_eof_analysis = None;
         self.mode = AppMode::Idle;
+        self.revalidate_idle_driver_selection();
         let finished_recording = self.active_recording_path.take();
         self.sync_live_control_execution();
         self.camera_status = match &finished_recording {
@@ -1679,7 +1738,12 @@ impl CameraApp {
                 format!("Plugin recording '{}' is being finalized", session.run_id),
                 crate::toast::ToastTone::Warn,
             );
-            self.start_plugin_recording_finalize(session, recording_duration_us, pipeline_failure);
+            self.start_plugin_recording_finalize(
+                session,
+                recording_duration_us,
+                pipeline_failure,
+                natural_finish,
+            );
         }
     }
 
@@ -1688,15 +1752,17 @@ impl CameraApp {
         session: PluginRecordingSession,
         duration_us: u64,
         pipeline_failure: Option<String>,
+        natural_finish: bool,
     ) {
         let (tx, rx) = mpsc::channel();
         // Configuration owners need no intermediate preview. They can open
         // the next recording directly or request a confirmed configuration update.
-        let auto_restart_preview = should_resume_plugin_preview(
-            session.stop_request_id.is_some(),
-            pipeline_failure.is_some(),
-            self.camera_configuration_workflow_active(),
-        );
+        let auto_restart_preview = !natural_finish
+            && should_resume_plugin_preview(
+                session.stop_request_id.is_some(),
+                pipeline_failure.is_some(),
+                self.camera_configuration_workflow_active(),
+            );
         let request_id = session.receipt_request_id();
         thread::spawn(move || {
             let outcome =
@@ -1764,6 +1830,40 @@ impl CameraApp {
             return;
         }
 
+        let live_source_finished = matches!(self.mode, AppMode::Previewing | AppMode::Recording)
+            && self.python_stream_name.is_none()
+            // A throttled final frame still owns analysis and display delivery.
+            // Let update_preview_texture release it before tearing down the
+            // session and finalizing the recording.
+            && self.pending_preview_frame.is_none()
+            && self
+                .controller
+                .as_ref()
+                .is_some_and(|ctrl| ctrl.is_stopped() && ctrl.frame_rx.is_empty());
+        if live_source_finished {
+            if matches!(
+                self.natural_eof_analysis,
+                Some(NaturalEofAnalysis::AwaitingResult(_))
+            ) {
+                self.camera_status = "Source finished. Applying final analysis…".into();
+                return;
+            }
+            let finished_recording = self.active_recording_path.clone();
+            self.stop_pipeline_after_natural_finish();
+            if self.last_error.is_none() {
+                self.camera_status = match finished_recording {
+                    Some(path) => format!(
+                        "Source finished. Recording finalized at {}.",
+                        path.display()
+                    ),
+                    None => "Source finished. Camera idle.".into(),
+                };
+                self.toast_queue
+                    .push("Source finished", crate::toast::ToastTone::Info);
+            }
+            return;
+        }
+
         let python_finished = self.mode == AppMode::Previewing
             && self.python_stream_name.is_some()
             && self
@@ -1822,6 +1922,9 @@ impl CameraApp {
         }
         if self.analysis_runs.any_running() {
             return Some("An analysis run");
+        }
+        if self.plugin_recording_finalize_task.is_some() {
+            return Some("Recording finalization and receipt submission");
         }
         None
     }
@@ -2073,6 +2176,22 @@ impl CameraApp {
             triggers.sort_unstable_by_key(|t| (t.timestamp_us, t.id, t.level));
             triggers.dedup();
             frame.external_triggers = triggers;
+        }
+
+        let final_live_analysis_frame = dispatch_live_analysis
+            && matches!(self.mode, AppMode::Previewing | AppMode::Recording)
+            && self.python_stream_name.is_none()
+            && frame_rx.is_empty()
+            && self
+                .controller
+                .as_ref()
+                .is_some_and(PipelineController::is_stopped);
+        if final_live_analysis_frame {
+            // Give the final job its own epoch before dispatch. Older in-flight
+            // results are then stale, and only this exact result can release
+            // natural EOF finalization. No visible state is cleared here.
+            let epoch = self.bump_analysis_epoch();
+            self.natural_eof_analysis = Some(NaturalEofAnalysis::AwaitingResult(epoch));
         }
 
         let frame_total_started = Instant::now();

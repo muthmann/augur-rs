@@ -16,6 +16,7 @@ use std::{
     thread,
 };
 
+use augur_core::analysis::AnalysisWarning;
 use augur_runtime::{
     probe_replay_file, run_offline_analysis, LivePluginHostSnapshot, OfflineAnalysisConfig,
     OfflineAnalysisOptions, OfflineAnalysisSummary, OfflineProgress, ReplayFileProbe,
@@ -58,6 +59,7 @@ pub(crate) enum AnalysisRunState {
         processed_windows: u64,
         exported_files: usize,
         host_snapshots: Vec<LivePluginHostSnapshot>,
+        warnings: Vec<AnalysisWarning>,
     },
     Failed(String),
     Cancelled,
@@ -285,10 +287,14 @@ impl AnalysisRunsState {
             run.state = match outcome {
                 Ok(summary) => {
                     events.push(AnalysisRunEvent::Finished { id: run.id });
+                    for warning in &summary.warnings {
+                        eprintln!("offline analysis warning: {}", warning.message);
+                    }
                     AnalysisRunState::Completed {
                         processed_windows: summary.processed_windows,
                         exported_files: summary.exported_files.len(),
                         host_snapshots: summary.host_snapshots,
+                        warnings: summary.warnings,
                     }
                 }
                 Err(_) if cancelled => AnalysisRunState::Cancelled,
@@ -836,6 +842,7 @@ fn draw_run_card(
             AnalysisRunState::Completed {
                 processed_windows,
                 exported_files,
+                warnings,
                 ..
             } => {
                 ui.horizontal(|ui| {
@@ -849,6 +856,18 @@ fn draw_run_card(
                         "{processed_windows} window(s), {exported_files} file(s)"
                     ));
                 });
+                if !warnings.is_empty() {
+                    let details = warnings
+                        .iter()
+                        .map(|warning| warning.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Completed with {} warning(s)", warnings.len()),
+                    )
+                    .on_hover_text(details);
+                }
             }
             AnalysisRunState::Failed(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, truncate(error, 120))

@@ -174,6 +174,47 @@ mod tests {
     }
 
     #[derive(Default)]
+    struct ServiceCallProbe {
+        calls: usize,
+    }
+
+    impl Plugin for ServiceCallProbe {
+        fn name(&self) -> &'static str {
+            "service-call-probe"
+        }
+
+        fn reset(&mut self) {}
+
+        fn process_frame(
+            &mut self,
+            _frame: &PluginFrame<'_>,
+            _output: &mut HostOutput<'_>,
+            _context: &mut HostContext<'_>,
+            _event_store: &EventStoreHandle<'_>,
+        ) {
+        }
+    }
+
+    impl ControlPlugin for ServiceCallProbe {
+        fn handle_service_request(
+            &mut self,
+            request: &PluginServiceRequest,
+            _execution: &ExecutionContext,
+        ) -> PluginServiceReply {
+            self.calls += 1;
+            PluginServiceReply {
+                request_id: request.request_id,
+                source_plugin_id: request.source_plugin_id.clone(),
+                target_plugin_id: request.target_plugin_id.clone(),
+                service: request.service.clone(),
+                outcome: PluginServiceOutcome::Accepted {
+                    payload: serde_json::Value::Null,
+                },
+            }
+        }
+    }
+
+    #[derive(Default)]
     struct DummyCombinedPlugin;
 
     impl Plugin for DummyCombinedPlugin {
@@ -245,6 +286,18 @@ mod tests {
         fn open_source(&mut self, device_id: &str) -> Result<Box<dyn CameraSourceSession>, String> {
             match device_id {
                 "device-1" => Ok(Box::<DummySourceSession>::default()),
+                "start-panic" | "stop-panic" | "configure-panic" => {
+                    let panic_operation = match device_id {
+                        "start-panic" => "start-panic",
+                        "stop-panic" => "stop-panic",
+                        "configure-panic" => "configure-panic",
+                        _ => unreachable!(),
+                    };
+                    Ok(Box::new(DummySourceSession {
+                        panic_operation: Some(panic_operation),
+                        ..Default::default()
+                    }))
+                }
                 "open-error" => Err("device unavailable".into()),
                 "open-panic" => panic!("open panic"),
                 _ => Err(format!("unknown device: {device_id}")),
@@ -257,20 +310,30 @@ mod tests {
         batch_index: u8,
         started: bool,
         configured: bool,
+        panic_operation: Option<&'static str>,
     }
 
     impl CameraSourceSession for DummySourceSession {
         fn start(&mut self) -> Result<(), String> {
+            if self.panic_operation == Some("start-panic") {
+                panic!("start panic");
+            }
             self.started = true;
             Ok(())
         }
 
         fn stop(&mut self) -> Result<(), String> {
+            if self.panic_operation == Some("stop-panic") {
+                panic!("stop panic");
+            }
             assert!(self.started);
             Ok(())
         }
 
         fn configure(&mut self, config: &CameraConfigurationSnapshotV1) -> Result<(), String> {
+            if self.panic_operation == Some("configure-panic") {
+                panic!("configure panic");
+            }
             assert_eq!(config.schema_version, 1);
             assert_eq!(config.roi.width, 640);
             self.configured = true;
@@ -516,6 +579,52 @@ mod tests {
     }
 
     #[test]
+    fn service_request_rejects_invalid_execution_utf8_without_invoking_plugin() {
+        let control_vt = build_control_vtable::<ServiceCallProbe>();
+        let vt = build_vtable::<ServiceCallProbe>(&control_vt, std::ptr::null());
+        let instance = unsafe { (vt.create)() };
+        assert!(!instance.is_null());
+        let request = serde_json::to_vec(&PluginServiceRequest {
+            request_id: 10,
+            source_plugin_id: "caller".into(),
+            target_plugin_id: "service-call-probe".into(),
+            service: "effects".into(),
+            payload: serde_json::Value::Null,
+        })
+        .unwrap();
+        let invalid_utf8 = [0xf0, 0x28, 0x8c, 0x28];
+        let stale_output = [1_u8];
+        let mut out_ptr = stale_output.as_ptr();
+        let mut out_len = stale_output.len();
+
+        unsafe {
+            (control_vt.handle_service_request)(
+                instance,
+                FfiSlice::from_slice(&request),
+                FfiSlice::empty(),
+                FfiExecutionContext {
+                    mode: ExecutionMode::LiveCapture,
+                    effects_allowed: 1,
+                    _reserved: [0; 7],
+                    session_id: FfiString {
+                        ptr: invalid_utf8.as_ptr(),
+                        len: invalid_utf8.len(),
+                    },
+                },
+                &mut out_ptr,
+                &mut out_len,
+            );
+        }
+
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+        let exported =
+            unsafe { &*instance.cast::<crate::__private::ExportedPlugin<ServiceCallProbe>>() };
+        assert_eq!(exported.plugin.calls, 0);
+        unsafe { (vt.destroy)(instance) };
+    }
+
+    #[test]
     fn combined_source_vtable_covers_the_full_session_lifecycle() {
         let source_vt = build_source_vtable::<DummyCombinedPlugin>();
         let control_vt = build_control_vtable::<DummyCombinedPlugin>();
@@ -752,6 +861,64 @@ mod tests {
         assert!(unsafe { output_string(out_ptr, out_len) }.contains("invalid"));
 
         assert!(unsafe { (source_vt.stop_session)(session, &mut out_ptr, &mut out_len) });
+        unsafe {
+            (source_vt.destroy_session)(session);
+            (vt.destroy)(instance);
+        }
+    }
+
+    #[test]
+    fn source_ffi_contains_start_stop_and_configure_panics() {
+        let source_vt = build_source_vtable::<DummyCombinedPlugin>();
+        let vt = build_vtable::<DummyCombinedPlugin>(std::ptr::null(), &source_vt);
+        let instance = unsafe { (vt.create)() };
+        let mut out_ptr: *const u8 = std::ptr::null();
+        let mut out_len = 0usize;
+
+        for (device_id, start, expected) in [
+            ("start-panic", true, "start_session panicked"),
+            ("stop-panic", false, "stop_session panicked"),
+        ] {
+            let session = unsafe {
+                (source_vt.open_session)(
+                    instance,
+                    FfiString::from(device_id),
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            };
+            assert!(!session.is_null());
+            let ok = unsafe {
+                if start {
+                    (source_vt.start_session)(session, &mut out_ptr, &mut out_len)
+                } else {
+                    (source_vt.stop_session)(session, &mut out_ptr, &mut out_len)
+                }
+            };
+            assert!(!ok);
+            assert!(unsafe { output_string(out_ptr, out_len) }.contains(expected));
+            unsafe { (source_vt.destroy_session)(session) };
+        }
+
+        let session = unsafe {
+            (source_vt.open_session)(
+                instance,
+                FfiString::from("configure-panic"),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        assert!(!session.is_null());
+        let config_json = serde_json::to_vec(&camera_configuration()).unwrap();
+        assert!(!unsafe {
+            (source_vt.configure_session)(
+                session,
+                FfiSlice::from_slice(&config_json),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        });
+        assert!(unsafe { output_string(out_ptr, out_len) }.contains("configure_session panicked"));
         unsafe {
             (source_vt.destroy_session)(session);
             (vt.destroy)(instance);

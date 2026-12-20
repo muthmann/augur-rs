@@ -56,7 +56,7 @@ pub fn draw_settings(
     // current. The Sensor Readout section below explains why it went missing.
     let fresh_monitoring =
         sensor_monitoring.filter(|snapshot| snapshot.age_s <= MONITORING_STALE_AFTER_S);
-    let bias_codes = fresh_monitoring.and_then(|snapshot| snapshot.values.biases);
+    let bias_codes = fresh_monitoring.and_then(|snapshot| snapshot.values.biases.as_ref());
 
     if !capabilities.parameters.biases.is_empty() {
         drew_section = true;
@@ -644,6 +644,7 @@ mod tests {
                 hpf: 94,
                 refr: 95,
             },
+            ..Default::default()
         };
 
         assert_eq!(readback.code_by_key("diff_on"), Some((101, 91)));

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::c_void,
     fs,
     path::PathBuf,
@@ -1359,6 +1359,9 @@ fn analysis_results_are_replaced_without_blocking_a_paused_consumer() {
     }
     assert!(worker.queue_stats().replaced_results > 0);
     drop(worker);
+    // Mailbox closure does not discard the latest already-published result.
+    // Drain that value before checking the separate disconnected semantics.
+    while receiver.try_recv().is_ok() {}
     assert!(matches!(
         receiver.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
@@ -1950,6 +1953,150 @@ fn unload_plugin_releases_the_plugin_and_marks_it_unloaded() {
 }
 
 #[test]
+fn update_reload_restores_requested_enabled_state_only_after_success() {
+    for enabled in [true, false] {
+        let (record, _, _) = make_dag_record(
+            Some("test.update-enabled"),
+            "Update enabled",
+            PluginInput::FrameOnly,
+            &[],
+            Arc::new(Mutex::new(Vec::new())),
+            !enabled,
+        );
+        let mut manager = PluginManager::new(unique_temp_dir("update-enabled"));
+        manager.records.push(record);
+        manager.unload_plugin(0).expect("fixture unloads");
+
+        manager
+            .reload_plugin_using_with_enabled(0, Some(enabled), |_| {
+                make_dag_record(
+                    Some("test.update-enabled"),
+                    "Update enabled",
+                    PluginInput::FrameOnly,
+                    &[],
+                    Arc::new(Mutex::new(Vec::new())),
+                    false,
+                )
+                .0
+            })
+            .expect("replacement loads");
+
+        assert_eq!(manager.records()[0].enabled(), enabled);
+        let (order, _) = manager.resolve_execution_order();
+        assert_eq!(order, if enabled { vec![0] } else { Vec::new() });
+    }
+
+    let (record, _, _) = make_dag_record(
+        Some("test.update-reload-failure"),
+        "Update reload failure",
+        PluginInput::FrameOnly,
+        &[],
+        Arc::new(Mutex::new(Vec::new())),
+        true,
+    );
+    let mut manager = PluginManager::new(unique_temp_dir("update-reload-failure"));
+    manager.records.push(record);
+    manager.unload_plugin(0).expect("fixture unloads");
+    let error = manager
+        .reload_plugin_using_with_enabled(0, Some(true), |_| {
+            let (mut failed, _, _) = make_dag_record(
+                Some("test.update-reload-failure"),
+                "Update reload failure",
+                PluginInput::FrameOnly,
+                &[],
+                Arc::new(Mutex::new(Vec::new())),
+                true,
+            );
+            failed.plugin = None;
+            failed.load_error = Some("injected reload failure".into());
+            failed
+        })
+        .expect_err("load failure is returned");
+    assert_eq!(error, "injected reload failure");
+    assert!(!manager.records()[0].enabled());
+    assert!(manager.records()[0].plugin().is_none());
+}
+
+#[test]
+fn update_unload_acknowledges_success_and_active_source_failure() {
+    let plugins_dir = unique_temp_dir("update-unload-ack");
+    let mut state = WorkerState::new(plugins_dir.clone(), 1024 * 1024);
+    let (record, _, _) = make_dag_record(
+        Some("test.update-unload"),
+        "Update unload",
+        PluginInput::FrameOnly,
+        &[],
+        Arc::new(Mutex::new(Vec::new())),
+        true,
+    );
+    state.manager.records.push(record);
+    let control = SnapshotMailbox::default();
+    let notifications = WorkerNotifications::default();
+    let mut tick = Instant::now();
+    let (result_tx, result_rx) = mpsc::channel();
+    state.handle_command(
+        LiveAnalysisCommand::UnloadPlugin {
+            epoch: 1,
+            index: 0,
+            result: Some(result_tx),
+        },
+        &control,
+        &notifications,
+        &mut tick,
+    );
+    assert_eq!(result_rx.recv().unwrap(), Ok(()));
+    assert!(state.manager.records()[0].plugin().is_none());
+    assert_eq!(
+        control.try_recv().unwrap().ui_descriptors[0].status_label,
+        "unloaded"
+    );
+
+    let (record, _, _) = source_fixture_record();
+    state.manager.records.clear();
+    state.manager.records.push(record);
+    let reader = state.manager.records_mut()[0]
+        .plugin_mut()
+        .unwrap()
+        .open_camera_source("fixture-0")
+        .expect("fixture source opens");
+    let (result_tx, result_rx) = mpsc::channel();
+    state.handle_command(
+        LiveAnalysisCommand::UnloadPlugin {
+            epoch: 2,
+            index: 0,
+            result: Some(result_tx),
+        },
+        &control,
+        &notifications,
+        &mut tick,
+    );
+    let error = result_rx
+        .recv()
+        .unwrap()
+        .expect_err("active source blocks unload");
+    assert!(error.contains("camera source session"));
+    assert!(state.manager.records()[0].plugin().is_some());
+    drop(reader);
+    let _ = fs::remove_dir_all(plugins_dir);
+}
+
+#[test]
+fn stopped_worker_acknowledges_update_lifecycle_failure() {
+    let inbox = Arc::new(SharedWorkerInbox::default());
+    inbox.close();
+    let worker = LiveAnalysisWorker::from_inbox_for_test(inbox, thread::spawn(|| {}));
+    let (result_tx, result_rx) = mpsc::channel();
+    worker.unload_plugin_with_result(0, 1, result_tx);
+    let error = result_rx.recv().unwrap().expect_err("stopped worker fails");
+    assert!(error.contains("worker is stopped"));
+
+    let (result_tx, result_rx) = mpsc::channel();
+    worker.reload_plugin_with_result(0, true, 2, result_tx);
+    let error = result_rx.recv().unwrap().expect_err("stopped worker fails");
+    assert!(error.contains("worker is stopped"));
+}
+
+#[test]
 fn execute_pass_respects_dag_dependencies_and_raw_event_gating() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut manager = PluginManager::new(unique_temp_dir("dag-order"));
@@ -2374,17 +2521,21 @@ fn source_fixture_record_with_identity(
         PluginInput::FrameOnly,
         PluginCapabilities::default(),
     );
-    record
-        .spec
-        .manifest
-        .as_mut()
-        .unwrap()
-        .provides_camera_source = true;
+    let plugin_id = format!("fixture.{driver_id}");
+    let manifest = record.spec.manifest.as_mut().unwrap();
+    manifest.provides_camera_source = true;
+    manifest.id = Some(plugin_id.clone());
     let plugin = record.plugin_mut().unwrap();
     plugin.manifest.provides_camera_source = true;
+    plugin.manifest.id = Some(plugin_id);
     plugin.source_vtable = Some(test_source_vtable());
     let active = Arc::clone(&plugin.active_source_sessions);
     (record, active)
+}
+
+fn set_source_fixture_plugin_id(record: &mut ManagedPlugin, plugin_id: &str) {
+    record.spec.manifest.as_mut().unwrap().id = Some(plugin_id.into());
+    record.plugin_mut().unwrap().manifest.id = Some(plugin_id.into());
 }
 
 fn source_fixture_record() -> (ManagedPlugin, Arc<SourceFixtureState>, Arc<AtomicUsize>) {
@@ -2421,6 +2572,92 @@ fn two_source_fixture_manager() -> (
 }
 
 #[test]
+fn monitoring_conversion_preserves_known_and_generic_bias_keys() {
+    let readback = |current, factory_default| BiasCodeReadbackV1 {
+        current,
+        factory_default,
+    };
+    let monitoring = SensorMonitoringV1 {
+        bias_codes: Some(SensorBiasReadbackV1 {
+            biases: BTreeMap::from([
+                ("diff_on".into(), readback(11, 1)),
+                ("gain".into(), readback(42, 7)),
+                ("vendor_offset".into(), readback(200, 100)),
+            ]),
+        }),
+        ..Default::default()
+    };
+
+    let converted = crate::camera_source::monitoring_from_api(&monitoring);
+    let biases = converted.biases.expect("bias readback");
+    assert_eq!(biases.code_by_key("diff_on"), Some((11, 1)));
+    assert_eq!(biases.code_by_key("gain"), Some((42, 7)));
+    assert_eq!(biases.code_by_key("vendor_offset"), Some((200, 100)));
+    assert_eq!(biases.code_by_key("refr"), None);
+    assert_eq!(
+        biases.reported,
+        BTreeSet::from(["diff_on".into(), "gain".into(), "vendor_offset".into(),])
+    );
+    assert_eq!(
+        biases.additional,
+        BTreeMap::from([
+            ("gain".into(), (42, 7)),
+            ("vendor_offset".into(), (200, 100)),
+        ])
+    );
+
+    let unknown_only = SensorMonitoringV1 {
+        bias_codes: Some(SensorBiasReadbackV1 {
+            biases: BTreeMap::from([("gain".into(), readback(99, 9))]),
+        }),
+        ..Default::default()
+    };
+    let converted = crate::camera_source::monitoring_from_api(&unknown_only);
+    let biases = converted.biases.expect("unknown-only bias readback");
+    assert_eq!(
+        biases.additional,
+        BTreeMap::from([("gain".into(), (99, 9))])
+    );
+    assert_eq!(biases.reported, BTreeSet::from(["gain".into()]));
+    assert_eq!(biases.code_by_key("gain"), Some((99, 9)));
+    assert_eq!(biases.code_by_key("diff_on"), None);
+}
+
+#[test]
+fn monitoring_conversion_does_not_fabricate_missing_or_empty_standard_keys() {
+    let monitoring = SensorMonitoringV1 {
+        bias_codes: Some(SensorBiasReadbackV1 {
+            biases: BTreeMap::from([(
+                "diff_on".into(),
+                BiasCodeReadbackV1 {
+                    current: 11,
+                    factory_default: 1,
+                },
+            )]),
+        }),
+        ..Default::default()
+    };
+    let converted = crate::camera_source::monitoring_from_api(&monitoring);
+    let biases = converted.biases.expect("partial legacy readback");
+    assert_eq!(biases.code_by_key("diff_on"), Some((11, 1)));
+    for missing in ["diff_off", "fo", "hpf", "refr"] {
+        assert_eq!(biases.code_by_key(missing), None, "missing key: {missing}");
+    }
+
+    let empty = SensorMonitoringV1 {
+        bias_codes: Some(SensorBiasReadbackV1 {
+            biases: BTreeMap::new(),
+        }),
+        ..Default::default()
+    };
+    let converted = crate::camera_source::monitoring_from_api(&empty);
+    assert!(
+        converted.biases.is_none(),
+        "an empty dynamic map contains no bias readings"
+    );
+}
+
+#[test]
 fn source_vtable_validation_rejects_bad_size_and_function_pointers() {
     let bad_size = PluginSourceVTable {
         vtable_size: std::mem::size_of::<PluginSourceVTable>() - 1,
@@ -2449,7 +2686,14 @@ fn source_vtable_validation_rejects_bad_size_and_function_pointers() {
 }
 
 #[test]
-#[allow(clippy::arc_with_non_send_sync)] // Direct CLI ownership stays on this test thread.
+fn plugin_manager_and_camera_driver_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<Arc<Mutex<PluginManager>>>();
+    assert_send_sync::<crate::camera_source::PluginCameraDriver>();
+}
+
+#[test]
 fn stale_camera_driver_cannot_open_a_reordered_plugin_index() {
     // Direct CLI-style opener: retain drivers discovered as [A, B], then
     // simulate a rescan replacing the order with [B, A].
@@ -2461,7 +2705,9 @@ fn stale_camera_driver_cannot_open_a_reordered_plugin_index() {
     let Err(err) = drivers[0].open(None) else {
         panic!("stale direct driver must not open the plugin now at its old index")
     };
-    assert!(err.to_string().contains("expected driver 'fixture-a'"));
+    assert!(err
+        .to_string()
+        .contains("expected plugin ID 'fixture.fixture-a'"));
     assert_eq!(first_active.load(Ordering::Acquire), 0);
     assert_eq!(second_active.load(Ordering::Acquire), 0);
     drop(drivers);
@@ -2490,10 +2736,233 @@ fn stale_camera_driver_cannot_open_a_reordered_plugin_index() {
     let Err(err) = opened else {
         panic!("stale worker driver must not open the plugin now at its old index")
     };
-    assert!(err.to_string().contains("expected driver 'fixture-a'"));
+    assert!(err
+        .to_string()
+        .contains("expected plugin ID 'fixture.fixture-a'"));
     assert_eq!(first_active.load(Ordering::Acquire), 0);
     assert_eq!(second_active.load(Ordering::Acquire), 0);
     let _ = fs::remove_dir_all(plugins_dir);
+}
+
+#[test]
+fn direct_camera_driver_rejects_same_index_same_driver_different_plugin() {
+    let (record, original_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "original-device",
+    );
+    let mut manager = PluginManager::new(unique_temp_dir("direct-source-plugin-identity"));
+    manager.records.push(record);
+    let manager = Arc::new(Mutex::new(manager));
+    let drivers = camera_drivers(Arc::clone(&manager));
+    assert_eq!(drivers.len(), 1);
+    assert_eq!(drivers[0].driver_id(), "shared-driver");
+
+    let (mut replacement, replacement_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "replacement-device",
+    );
+    set_source_fixture_plugin_id(&mut replacement, "fixture.replacement");
+    manager.lock().unwrap().records[0] = replacement;
+
+    let Err(err) = drivers[0].open(None) else {
+        panic!("a different plugin with the same driver ID must not open");
+    };
+    assert!(err
+        .to_string()
+        .contains("expected plugin ID 'fixture.shared-driver', found 'fixture.replacement'"));
+    assert_eq!(original_active.load(Ordering::Acquire), 0);
+    assert_eq!(replacement_active.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn worker_camera_driver_rejects_same_index_same_driver_different_plugin() {
+    let (record, original_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "original-device",
+    );
+    let plugins_dir = unique_temp_dir("worker-source-plugin-identity");
+    let mut state = WorkerState::new(plugins_dir.clone(), 1024);
+    state.manager.records.push(record);
+    let summary = state
+        .manager
+        .camera_source_summaries(&mut Vec::new())
+        .remove(0);
+    assert_eq!(summary.driver_id(), "shared-driver");
+
+    let inbox = Arc::new(SharedWorkerInbox::default());
+    let driver = crate::camera_source::PluginCameraDriver::worker(&summary, Arc::clone(&inbox));
+    let open = thread::spawn(move || driver.open(None));
+    let command = inbox
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker receives the source open command");
+    let (mut replacement, replacement_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "replacement-device",
+    );
+    set_source_fixture_plugin_id(&mut replacement, "fixture.replacement");
+    state.manager.records[0] = replacement;
+    state.handle_command(
+        command,
+        &SnapshotMailbox::default(),
+        &WorkerNotifications::default(),
+        &mut Instant::now(),
+    );
+
+    let opened = open.join().expect("driver open call joins");
+    let Err(err) = opened else {
+        panic!("a different plugin with the same driver ID must not open");
+    };
+    assert!(err
+        .to_string()
+        .contains("expected plugin ID 'fixture.shared-driver', found 'fixture.replacement'"));
+    assert_eq!(original_active.load(Ordering::Acquire), 0);
+    assert_eq!(replacement_active.load(Ordering::Acquire), 0);
+    let _ = fs::remove_dir_all(plugins_dir);
+}
+
+#[test]
+fn direct_camera_driver_rejects_same_identity_from_an_older_generation() {
+    let (record, original_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "original-device",
+    );
+    let mut manager = PluginManager::new(unique_temp_dir("direct-source-generation"));
+    manager.records.push(record);
+    let manager = Arc::new(Mutex::new(manager));
+    let drivers = camera_drivers(Arc::clone(&manager));
+    assert_eq!(manager.lock().unwrap().source_generation, 0);
+
+    let (replacement, replacement_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "replacement-device",
+    );
+    manager
+        .lock()
+        .unwrap()
+        .reload_plugin_using(0, move |_| replacement)
+        .expect("same-ID/same-driver replacement loads");
+    assert_eq!(manager.lock().unwrap().source_generation, 1);
+
+    let Err(err) = drivers[0].open(None) else {
+        panic!("a stale generation must not open the replacement device mapping");
+    };
+    assert!(err
+        .to_string()
+        .contains("expected source generation 0, found 1"));
+    assert_eq!(original_active.load(Ordering::Acquire), 0);
+    assert_eq!(replacement_active.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn worker_camera_driver_rejects_same_identity_from_an_older_generation() {
+    let (record, original_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "original-device",
+    );
+    let plugins_dir = unique_temp_dir("worker-source-generation");
+    let mut state = WorkerState::new(plugins_dir.clone(), 1024);
+    state.manager.records.push(record);
+    let summary = state
+        .manager
+        .camera_source_summaries(&mut Vec::new())
+        .remove(0);
+    let expected_generation = summary.source_generation;
+
+    let inbox = Arc::new(SharedWorkerInbox::default());
+    let driver = crate::camera_source::PluginCameraDriver::worker(&summary, Arc::clone(&inbox));
+    let open = thread::spawn(move || driver.open(None));
+    let command = inbox
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker receives the source open command");
+    let (replacement, replacement_active) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "shared-driver",
+        "replacement-device",
+    );
+    state
+        .manager
+        .reload_plugin_using(0, move |_| replacement)
+        .expect("same-ID/same-driver replacement loads");
+    assert_eq!(state.manager.source_generation, expected_generation + 1);
+    let refreshed_summary = state
+        .manager
+        .camera_source_summaries(&mut Vec::new())
+        .remove(0);
+    assert_ne!(summary, refreshed_summary);
+    state.handle_command(
+        command,
+        &SnapshotMailbox::default(),
+        &WorkerNotifications::default(),
+        &mut Instant::now(),
+    );
+
+    let opened = open.join().expect("driver open call joins");
+    let Err(err) = opened else {
+        panic!("a stale generation must not open the replacement device mapping");
+    };
+    let expected_error = format!(
+        "expected source generation {expected_generation}, found {}",
+        expected_generation + 1
+    );
+    assert!(err.to_string().contains(&expected_error));
+    assert_eq!(original_active.load(Ordering::Acquire), 0);
+    assert_eq!(replacement_active.load(Ordering::Acquire), 0);
+    let _ = fs::remove_dir_all(plugins_dir);
+}
+
+#[test]
+fn camera_source_discovery_rejects_empty_and_duplicate_driver_ids() {
+    let mut manager = PluginManager::new(unique_temp_dir("source-driver-id-validation"));
+    let (empty, _) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "   ",
+        "empty-device",
+    );
+    manager.records.push(empty);
+    let (first, _) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "duplicate-driver",
+        "first-device",
+    );
+    let (mut second, _) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "duplicate-driver",
+        "second-device",
+    );
+    set_source_fixture_plugin_id(&mut second, "fixture.second");
+    manager.records.push(first);
+    manager.records.push(second);
+    let (unique, _) = source_fixture_record_with_identity(
+        Arc::new(SourceFixtureState::default()),
+        "unique-driver",
+        "unique-device",
+    );
+    manager.records.push(unique);
+
+    let mut warnings = Vec::new();
+    let summaries = manager.camera_source_summaries(&mut warnings);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].driver_id(), "unique-driver");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("driver ID must not be empty")),
+        "missing empty-ID warning: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.contains("duplicate driver ID 'duplicate-driver'")
+                && warning.contains("every source with this ID is ignored")
+        }),
+        "missing duplicate-ID warning: {warnings:?}"
+    );
 }
 
 #[test]
@@ -2508,6 +2977,7 @@ fn source_sessions_block_unload_reload_and_rescan_until_reader_drop() {
         .open_camera_source("fixture-0")
         .expect("fixture source opens");
     assert_eq!(active.load(Ordering::Acquire), 1);
+    assert_eq!(manager.source_generation, 0);
 
     let unload_err = manager
         .unload_plugin(0)
@@ -2526,6 +2996,10 @@ fn source_sessions_block_unload_reload_and_rescan_until_reader_drop() {
         1,
         "failed rescan preserves records"
     );
+    assert_eq!(
+        manager.source_generation, 0,
+        "blocked operations do not change the source generation"
+    );
 
     drop(reader);
     assert_eq!(active.load(Ordering::Acquire), 0);
@@ -2533,30 +3007,55 @@ fn source_sessions_block_unload_reload_and_rescan_until_reader_drop() {
     manager
         .reload_plugin_using(0, |_| source_fixture_record().0)
         .expect("reload succeeds after the reader drops");
+    assert_eq!(manager.source_generation, 1);
     manager
         .unload_plugin(0)
         .expect("unload succeeds after the reader drops");
+    assert_eq!(manager.source_generation, 2);
+    manager
+        .unload_plugin(0)
+        .expect("unloading an already unloaded plugin is idempotent");
+    assert_eq!(
+        manager.source_generation, 2,
+        "a no-op unload does not churn the source generation"
+    );
     manager.records.push(source_fixture_record().0);
     manager
         .scan_and_load()
         .expect("rescan succeeds without active source sessions");
     assert!(manager.records().is_empty());
+    assert_eq!(manager.source_generation, 3);
 
     let _ = fs::remove_dir_all(plugins_dir);
 }
 
 #[test]
+fn failed_reload_advances_generation_when_it_replaces_the_record() {
+    let (record, _, _) = source_fixture_record();
+    let mut manager = PluginManager::new(unique_temp_dir("failed-reload-generation"));
+    manager.records.push(record);
+    let (mut failed, _, _) = source_fixture_record();
+    failed.plugin = None;
+    failed.enabled = false;
+    failed.load_error = Some("replacement failed to load".into());
+
+    let err = manager
+        .reload_plugin_using(0, move |_| failed)
+        .expect_err("the replacement's load error is returned");
+    assert!(err.contains("replacement failed to load"));
+    assert_eq!(manager.source_generation, 1);
+    assert_eq!(
+        manager.records()[0].load_error(),
+        Some("replacement failed to load")
+    );
+}
+
+#[test]
 fn worker_camera_driver_streams_configures_monitors_and_releases_session() {
     let plugins_dir = unique_temp_dir("worker-camera-source");
-    let summary = {
-        let mut manager = PluginManager::new(plugins_dir.clone());
-        let (record, _, _) = source_fixture_record();
-        manager.records.push(record);
-        manager.camera_source_summaries(&mut Vec::new()).remove(0)
-    };
     let source_state = Arc::new(SourceFixtureState::default());
     let worker_state = Arc::clone(&source_state);
-    let (active_tx, active_rx) = mpsc::sync_channel(1);
+    let (source_tx, source_rx) = mpsc::sync_channel(1);
 
     let inbox = Arc::new(SharedWorkerInbox::default());
     let worker_inbox = Arc::clone(&inbox);
@@ -2568,8 +3067,12 @@ fn worker_camera_driver_streams_configures_monitors_and_releases_session() {
             !record.enabled(),
             "camera opening must not require analysis enablement"
         );
-        active_tx.send(active).unwrap();
         state.manager.records.push(record);
+        let summary = state
+            .manager
+            .camera_source_summaries(&mut Vec::new())
+            .remove(0);
+        source_tx.send((active, summary)).unwrap();
         run_live_analysis_loop(
             state,
             &worker_inbox,
@@ -2579,7 +3082,7 @@ fn worker_camera_driver_streams_configures_monitors_and_releases_session() {
             &AtomicBool::new(false),
         );
     });
-    let active = active_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (active, summary) = source_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let worker = LiveAnalysisWorker::from_inbox_for_test(inbox, join);
     let driver = worker.make_camera_driver(&summary);
     assert_eq!(driver.driver_id(), "fixture-source");

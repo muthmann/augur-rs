@@ -169,8 +169,16 @@ pub(crate) fn monitoring_selection_to_api(
 }
 
 pub(crate) fn monitoring_from_api(monitoring: &SensorMonitoringV1) -> SensorMonitoring {
-    let biases = monitoring.bias_codes.as_ref().map(|readback| {
+    let biases = monitoring.bias_codes.as_ref().and_then(|readback| {
+        // `BiasReadback::default()` uses an empty `reported` set for the native
+        // legacy contract (all five fields available). An empty dynamic map has
+        // no readings at all, so represent it as `None` rather than fabricating
+        // zero-valued legacy measurements.
+        if readback.biases.is_empty() {
+            return None;
+        }
         let mut biases = BiasReadback::default();
+        biases.reported = readback.biases.keys().cloned().collect();
         for (key, value) in &readback.biases {
             let target = match key.as_str() {
                 "diff_on" => Some((
@@ -189,9 +197,13 @@ pub(crate) fn monitoring_from_api(monitoring: &SensorMonitoringV1) -> SensorMoni
             if let Some((current, factory_default)) = target {
                 *current = value.current;
                 *factory_default = value.factory_default;
+            } else {
+                biases
+                    .additional
+                    .insert(key.clone(), (value.current, value.factory_default));
             }
         }
-        biases
+        Some(biases)
     });
     SensorMonitoring {
         pixel_dead_time_us: monitoring.pixel_dead_time_us,
@@ -204,6 +216,9 @@ pub(crate) fn monitoring_from_api(monitoring: &SensorMonitoringV1) -> SensorMoni
 #[derive(Debug, Clone)]
 pub struct PluginCameraSourceSummary {
     pub plugin_index: usize,
+    /// Manager generation in which this source's identity and device metadata
+    /// were discovered. Opening a stale generation is rejected.
+    pub source_generation: u64,
     pub plugin_id: Option<String>,
     pub plugin_name: String,
     pub descriptor: CameraSourceDescriptorV1,
@@ -221,6 +236,7 @@ impl PluginCameraSourceSummary {
 impl PartialEq for PluginCameraSourceSummary {
     fn eq(&self, other: &Self) -> bool {
         self.plugin_index == other.plugin_index
+            && self.source_generation == other.source_generation
             && self.plugin_id == other.plugin_id
             && self.plugin_name == other.plugin_name
             && self.descriptor == other.descriptor
@@ -440,6 +456,12 @@ pub(crate) enum CameraSourceOpener {
     Direct(Arc<Mutex<PluginManager>>),
 }
 
+/// Camera driver backed by a worker-owned or directly managed plugin instance.
+///
+/// Worker-backed opens transfer the session request to the analysis worker.
+/// Direct opens serialize manager access through a mutex; ABI v7 plugin
+/// instances are `Send`, so the manager and its instances may move to the
+/// calling camera thread.
 pub struct PluginCameraDriver {
     summary: PluginCameraSourceSummary,
     opener: CameraSourceOpener,
@@ -466,12 +488,6 @@ impl PluginCameraDriver {
         }
     }
 }
-
-// SAFETY: the direct opener serializes every PluginManager/plugin-instance access through its
-// mutex. The worker opener only sends owned commands. Opened sessions are Send as documented on
-// PluginCameraBatchReader, and no driver method exposes shared mutable plugin state.
-unsafe impl Send for PluginCameraDriver {}
-unsafe impl Sync for PluginCameraDriver {}
 
 impl CameraDriver for PluginCameraDriver {
     fn driver_id(&self) -> &str {
@@ -500,6 +516,8 @@ impl CameraDriver for PluginCameraDriver {
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 if !inbox.send(LiveAnalysisCommand::OpenCameraSource {
                     plugin_index: self.summary.plugin_index,
+                    expected_source_generation: self.summary.source_generation,
+                    expected_plugin_id: self.summary.plugin_id.clone(),
                     expected_driver_id: self.summary.driver_id().to_owned(),
                     device_id: device_id.map(str::to_owned),
                     reply_tx,
@@ -523,6 +541,8 @@ impl CameraDriver for PluginCameraDriver {
                 open_camera_source_from_manager(
                     &mut manager,
                     self.summary.plugin_index,
+                    self.summary.source_generation,
+                    self.summary.plugin_id.as_deref(),
                     self.summary.driver_id(),
                     device_id,
                 )
@@ -534,9 +554,17 @@ impl CameraDriver for PluginCameraDriver {
 pub(crate) fn open_camera_source_from_manager(
     manager: &mut PluginManager,
     plugin_index: usize,
+    expected_source_generation: u64,
+    expected_plugin_id: Option<&str>,
     expected_driver_id: &str,
     device_id: Option<&str>,
 ) -> Result<OpenedCamera> {
+    if manager.source_generation != expected_source_generation {
+        return Err(CameraError::Config(format!(
+            "camera source catalog changed after discovery (expected source generation {expected_source_generation}, found {}); refresh the camera driver list before opening",
+            manager.source_generation
+        )));
+    }
     let record = manager.records_mut().get_mut(plugin_index).ok_or_else(|| {
         CameraError::Config(format!("plugin index {plugin_index} is out of range"))
     })?;
@@ -547,6 +575,14 @@ pub(crate) fn open_camera_source_from_manager(
         return Err(CameraError::Config(format!(
             "plugin '{}' has no camera source extension",
             plugin.name()
+        )));
+    }
+    let actual_plugin_id = plugin.id();
+    if actual_plugin_id != expected_plugin_id {
+        return Err(CameraError::Config(format!(
+            "camera source at plugin index {plugin_index} changed after discovery (expected plugin ID '{}', found '{}'); refresh the camera driver list before opening",
+            expected_plugin_id.unwrap_or("<none>"),
+            actual_plugin_id.unwrap_or("<none>")
         )));
     }
 

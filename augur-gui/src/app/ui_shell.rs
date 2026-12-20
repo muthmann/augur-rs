@@ -1841,7 +1841,7 @@ impl eframe::App for CameraApp {
         let mut open_dir_requested = false;
         let mut manager_toggle: Option<(usize, bool)> = None;
         let mut plugin_update_check_requested = false;
-        let mut plugin_download_requested: Option<(PathBuf, Option<String>)> = None;
+        let mut plugin_download_requested: Option<PathBuf> = None;
         let manager_descriptors = self.plugin_ui_descriptors.clone();
         let plugins_dir_display = self.plugins_dir.display().to_string();
         let plugin_updates_enabled = self.plugin_updates.is_enabled();
@@ -1984,13 +1984,8 @@ impl eframe::App for CameraApp {
                                             )
                                             .clicked()
                                         {
-                                            plugin_download_requested = Some((
-                                                descriptor.entry_dir.clone(),
-                                                descriptor
-                                                    .update
-                                                    .as_ref()
-                                                    .and_then(|config| config.token_env.clone()),
-                                            ));
+                                            plugin_download_requested =
+                                                Some(descriptor.entry_dir.clone());
                                         }
                                     });
                                 }
@@ -2027,9 +2022,8 @@ impl eframe::App for CameraApp {
         if plugin_update_check_requested {
             self.plugin_updates.check_all(&self.plugin_ui_descriptors);
         }
-        if let Some((entry_dir, token_env)) = plugin_download_requested {
-            self.plugin_updates
-                .start_available_download(entry_dir, token_env);
+        if let Some(entry_dir) = plugin_download_requested {
+            self.plugin_updates.start_available_download(entry_dir);
         }
 
         if let Some((index, enabled)) = manager_toggle {

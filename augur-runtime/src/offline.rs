@@ -10,6 +10,7 @@ use std::{
 };
 
 use augur_core::{
+    analysis::AnalysisWarning,
     io::{EventFormatRegistry, EventReader},
     pipeline::accumulate_compact_analysis_frame,
     replay::{RawReplayReadStats, ReplayFileInfo},
@@ -164,6 +165,9 @@ pub struct OfflineAnalysisSummary {
     pub processed_windows: u64,
     pub exported_files: Vec<PathBuf>,
     pub host_snapshots: Vec<LivePluginHostSnapshot>,
+    /// Dependency-graph warnings retained for the caller. They are resolved
+    /// once after applying plugin enablement, rather than repeated per window.
+    pub warnings: Vec<AnalysisWarning>,
     /// RAW payload traversal; excludes metadata probing and plugin range requests.
     pub raw_read_stats: Option<RawReplayReadStats>,
 }
@@ -260,7 +264,21 @@ pub fn probe_replay_file(path: &Path) -> Result<ReplayFileProbe, String> {
 
 pub fn run_offline_analysis(
     options: OfflineAnalysisOptions,
+    progress: impl FnMut(OfflineProgress),
+) -> Result<OfflineAnalysisSummary, String> {
+    let plugins_dir = options.plugins_dir.clone();
+    run_offline_analysis_with_plugin_manager(options, progress, move || {
+        let mut manager =
+            PluginManager::new(plugins_dir.unwrap_or_else(crate::default_plugins_dir));
+        manager.scan_and_load()?;
+        Ok(manager)
+    })
+}
+
+fn run_offline_analysis_with_plugin_manager(
+    options: OfflineAnalysisOptions,
     mut progress: impl FnMut(OfflineProgress),
+    create_plugin_manager: impl FnOnce() -> Result<PluginManager, String>,
 ) -> Result<OfflineAnalysisSummary, String> {
     let mut input = OfflineInput::open_with_stop(&options.input_path, options.stop.as_deref())?;
     let info = input.info().clone();
@@ -286,12 +304,7 @@ pub fn run_offline_analysis(
     let total_windows =
         TimestampWindower::new(t_start_us, acq_time_us, last_event_ts_us).count() as u64;
 
-    let mut plugin_manager = PluginManager::new(
-        options
-            .plugins_dir
-            .unwrap_or_else(crate::default_plugins_dir),
-    );
-    plugin_manager.scan_and_load()?;
+    let mut plugin_manager = create_plugin_manager()?;
     validate_configured_offline_plugins(&plugin_manager, &options.config)?;
     apply_offline_plugin_config(&mut plugin_manager, &options.config)?;
     for record in plugin_manager.records_mut() {
@@ -299,6 +312,10 @@ pub fn run_offline_analysis(
             plugin.reset();
         }
     }
+    // Dependency declarations and enablement are fixed for the run. Validate
+    // once so missing, disabled, and cyclic dependencies remain visible in the
+    // summary without multiplying the same warning across analysis windows.
+    let (_, warnings) = plugin_manager.resolve_execution_order();
 
     let retained_history_needed = plugin_manager.records().iter().any(|record| {
         record.enabled()
@@ -345,8 +362,8 @@ pub fn run_offline_analysis(
             StreamMetadata {
                 sensor_width: info.width,
                 sensor_height: info.height,
-                driver_id: String::new(),
-                source_is_virtual: false,
+                driver_id: info.metadata.driver_id.clone().unwrap_or_default(),
+                source_is_virtual: info.metadata.source_is_virtual.unwrap_or(false),
                 pixel_pitch_nm: info.metadata.pixel_pitch_nm.unwrap_or(1.0),
                 pixel_scale_calibrated: info.metadata.pixel_pitch_nm.is_some(),
                 acq_time_ms: acq_time_us.div_ceil(1_000),
@@ -399,6 +416,7 @@ pub fn run_offline_analysis(
         processed_windows,
         exported_files,
         host_snapshots,
+        warnings,
         raw_read_stats: input.raw_read_stats(),
     })
 }
@@ -778,7 +796,7 @@ mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
-        sync::{atomic::AtomicBool, Arc},
+        sync::{atomic::AtomicBool, Arc, Mutex},
         time::SystemTime,
     };
 
@@ -906,6 +924,115 @@ mod tests {
             y: total as f64,
         });
         probe.dataset = serde_json::to_vec(&probe.series).unwrap();
+    }
+
+    unsafe extern "C" fn empty_host_views(
+        _: *const std::ffi::c_void,
+        ptr: *mut *const u8,
+        len: *mut usize,
+    ) {
+        const JSON: &[u8] = br#"{"datasets":[],"views":[]}"#;
+        unsafe {
+            *ptr = JSON.as_ptr();
+            *len = JSON.len();
+        }
+    }
+
+    struct StreamMetadataProbe {
+        seen: Arc<Mutex<Vec<StreamMetadata>>>,
+    }
+
+    unsafe extern "C" fn stream_metadata_probe_process(
+        instance: *mut std::ffi::c_void,
+        _: *const augur_plugin_api::FfiPreviewFrame,
+        _: *mut augur_plugin_api::FfiOutputCallbacks,
+        context: *mut augur_plugin_api::FfiPluginContext,
+        _: *const augur_plugin_api::FfiEventStoreHandle,
+    ) {
+        let probe = unsafe { &*instance.cast::<StreamMetadataProbe>() };
+        let metadata = augur_plugin_api::HostContext::new(unsafe { &mut *context })
+            .stream_metadata()
+            .expect("offline pass publishes stream metadata");
+        probe.seen.lock().unwrap().push(metadata);
+    }
+
+    unsafe extern "C" fn stream_metadata_probe_destroy(instance: *mut std::ffi::c_void) {
+        drop(unsafe { Box::from_raw(instance.cast::<StreamMetadataProbe>()) });
+    }
+
+    fn stream_metadata_probe(seen: Arc<Mutex<Vec<StreamMetadata>>>) -> crate::ManagedPlugin {
+        let mut vtable = crate::tests::test_vtable();
+        vtable.process_frame = stream_metadata_probe_process;
+        vtable.destroy = stream_metadata_probe_destroy;
+        vtable.host_views = empty_host_views;
+        let mut record = crate::tests::test_fixture_plugin(
+            "stream-metadata-probe",
+            Box::into_raw(Box::new(StreamMetadataProbe { seen })).cast(),
+            vtable,
+            augur_plugin_api::PluginInput::FrameOnly,
+            Default::default(),
+        );
+        record.set_enabled(true);
+        record
+    }
+
+    #[test]
+    fn offline_stream_metadata_uses_recorded_provenance_or_legacy_unknowns() {
+        use augur_core::{
+            config::CameraConfig,
+            metadata::{RecordingMetadata, RecordingSidecar},
+        };
+
+        let root = unique_temp_dir("offline-stream-provenance");
+        fs::create_dir_all(&root).unwrap();
+        for (label, provenance) in [
+            ("virtual", Some(("recorded.virtual", true))),
+            ("legacy", None),
+        ] {
+            let input = root.join(format!("{label}.csv"));
+            fs::write(&input, "%geometry:8,8\n1,1,1,10\n").unwrap();
+            if let Some((driver_id, source_is_virtual)) = provenance {
+                RecordingSidecar::new(
+                    CameraConfig::default(),
+                    RecordingMetadata::default()
+                        .with_driver_provenance(driver_id, source_is_virtual),
+                )
+                .save_to_path(input.with_extension("toml"))
+                .expect("recorded provenance sidecar");
+            }
+
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut manager = PluginManager::new(root.join("plugins"));
+            manager
+                .records
+                .push(stream_metadata_probe(Arc::clone(&seen)));
+            let summary = run_offline_analysis_with_plugin_manager(
+                OfflineAnalysisOptions {
+                    input_path: input,
+                    output_dir: root.join(format!("out-{label}")),
+                    plugins_dir: None,
+                    config: OfflineAnalysisConfig::default(),
+                    stop: None,
+                    session_id: None,
+                },
+                |_| {},
+                move || Ok(manager),
+            )
+            .expect("offline metadata probe run");
+            assert_eq!(summary.processed_windows, 1);
+            assert!(summary.warnings.is_empty());
+
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            if let Some((driver_id, source_is_virtual)) = provenance {
+                assert_eq!(seen[0].driver_id, driver_id);
+                assert_eq!(seen[0].source_is_virtual, source_is_virtual);
+            } else {
+                assert_eq!(seen[0].driver_id, "");
+                assert!(!seen[0].source_is_virtual);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     unsafe extern "C" fn export_probe_registry(
@@ -1128,6 +1255,55 @@ mod tests {
 
         assert_eq!(summary.processed_windows, 2);
         assert_eq!(windows, vec![(10, 15), (15, 20)]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn offline_summary_retains_one_missing_dependency_warning_across_windows() {
+        let root = unique_temp_dir("offline-dependency-warnings");
+        fs::create_dir_all(&root).expect("temp root");
+        let input = root.join("events.csv");
+        fs::write(&input, "%geometry:8,8\n1,1,1,10\n2,1,0,11\n3,1,1,12\n")
+            .expect("write csv replay");
+
+        let mut vtable = crate::tests::test_vtable();
+        vtable.host_views = empty_host_views;
+        let mut record = crate::tests::test_fixture_plugin(
+            "dependency-consumer",
+            std::ptr::null_mut(),
+            vtable,
+            augur_plugin_api::PluginInput::FrameOnly,
+            Default::default(),
+        );
+        record.spec.manifest.as_mut().unwrap().id = Some("consumer".into());
+        let plugin = record.plugin_mut().unwrap();
+        plugin.manifest.id = Some("consumer".into());
+        plugin.cached_dependencies = vec!["missing.dependency".into()];
+        record.set_enabled(true);
+        let mut manager = PluginManager::new(root.join("plugins"));
+        manager.records.push(record);
+
+        let summary = run_offline_analysis_with_plugin_manager(
+            OfflineAnalysisOptions {
+                input_path: input,
+                output_dir: root.join("out"),
+                plugins_dir: None,
+                config: OfflineAnalysisConfig {
+                    acq_time_us: Some(1),
+                    ..Default::default()
+                },
+                stop: None,
+                session_id: None,
+            },
+            |_| {},
+            move || Ok(manager),
+        )
+        .expect("dependency warnings do not reject offline analysis");
+
+        assert!(summary.processed_windows > 1);
+        assert_eq!(summary.warnings.len(), 1);
+        assert!(summary.warnings[0].message.contains("missing.dependency"));
+        assert!(summary.warnings[0].message.contains("not loaded"));
         let _ = fs::remove_dir_all(root);
     }
 

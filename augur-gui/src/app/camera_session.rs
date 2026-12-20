@@ -29,17 +29,18 @@ use crate::{
 
 use super::*;
 
-pub(super) const STANDARD_BIAS_KEYS: [&str; 5] = ["diff_on", "diff_off", "fo", "hpf", "refr"];
-
-/// Maps core sensor bias readback onto the vendor-neutral plugin-facing type.
+/// Maps only the active camera's declared bias readback onto the
+/// vendor-neutral plugin-facing type. Unknown legacy fields must not appear as
+/// plausible zero readings for a source that never declared them.
 pub(super) fn sensor_bias_readback_v1(
     readback: &augur_core::camera::BiasReadback,
+    capabilities: &augur_core::camera::CameraCapabilities,
 ) -> SensorBiasReadbackV1 {
     let mut biases = BTreeMap::new();
-    for key in STANDARD_BIAS_KEYS {
-        if let Some((current, factory_default)) = readback.code_by_key(key) {
+    for spec in &capabilities.parameters.biases {
+        if let Some((current, factory_default)) = readback.code_by_key(&spec.key) {
             biases.insert(
-                key.to_owned(),
+                spec.key.clone(),
                 BiasCodeReadbackV1 {
                     current,
                     factory_default,
@@ -346,43 +347,99 @@ pub(super) enum ConfigurationReadbackVerdict {
 
 pub(super) fn configuration_readback_verdict(
     expected: &CameraConfig,
+    capabilities: &augur_core::camera::CameraCapabilities,
     required_generation: u64,
-    snapshot: Option<(u64, f64, Option<augur_core::camera::BiasReadback>)>,
+    snapshot: Option<(u64, u64, f64, Option<augur_core::camera::BiasReadback>)>,
     since_submit: Duration,
 ) -> ConfigurationReadbackVerdict {
-    let confirmed = snapshot
-        .filter(|(generation, _, _)| *generation == required_generation)
-        .and_then(|(_, age_s, biases)| biases.map(|biases| (biases, age_s)));
-    let Some((biases, age_s)) = confirmed else {
+    // Every source must acknowledge that the queued configuration was applied.
+    // Bias-free sources skip only the value comparison below, never this
+    // generation check, and their reported age comes from the actual snapshot.
+    let Some((applied_generation, bias_generation, age_s, biases)) = snapshot else {
+        if since_submit < CAMERA_CONFIGURATION_READBACK_TIMEOUT {
+            return ConfigurationReadbackVerdict::Waiting;
+        }
+        return ConfigurationReadbackVerdict::Refused {
+            code: "configuration_readback_unavailable",
+            message: "the source did not confirm the applied configuration generation".into(),
+        };
+    };
+    if applied_generation < required_generation {
+        if since_submit < CAMERA_CONFIGURATION_READBACK_TIMEOUT {
+            return ConfigurationReadbackVerdict::Waiting;
+        }
+        return ConfigurationReadbackVerdict::Refused {
+            code: "configuration_readback_unavailable",
+            message: format!(
+                "the source configuration is still at generation {applied_generation}; waiting for {required_generation}"
+            ),
+        };
+    }
+
+    if !capabilities.monitoring.bias_codes || capabilities.parameters.biases.is_empty() {
+        return ConfigurationReadbackVerdict::Confirmed {
+            readback: SensorBiasReadbackV1::default(),
+            age_s,
+        };
+    }
+
+    let Some(biases) = biases else {
         if since_submit < CAMERA_CONFIGURATION_READBACK_TIMEOUT {
             return ConfigurationReadbackVerdict::Waiting;
         }
         return ConfigurationReadbackVerdict::Refused {
             code: "bias_readback_unavailable",
             message:
-                "the sensor did not report its bias codes after the camera configuration change"
+                "the sensor did not report its declared bias codes after the camera configuration change"
                     .to_owned(),
         };
     };
-    let offsets = &expected.biases;
-    let expected_codes = augur_core::camera::BiasCodes {
-        diff_on: expected_bias_code(biases.factory_default.diff_on, offsets.diff_on),
-        diff_off: expected_bias_code(biases.factory_default.diff_off, offsets.diff_off),
-        fo: expected_bias_code(biases.factory_default.fo, offsets.fo),
-        hpf: expected_bias_code(biases.factory_default.hpf, offsets.hpf),
-        refr: expected_bias_code(biases.factory_default.refr, offsets.refr),
-    };
-    if biases.current != expected_codes {
+    if bias_generation < required_generation {
+        if since_submit < CAMERA_CONFIGURATION_READBACK_TIMEOUT {
+            return ConfigurationReadbackVerdict::Waiting;
+        }
+        return ConfigurationReadbackVerdict::Refused {
+            code: "bias_readback_unavailable",
+            message: format!(
+                "the sensor bias readback is still at generation {bias_generation}; waiting for {required_generation}"
+            ),
+        };
+    }
+
+    let mut mismatches = Vec::new();
+    for spec in &capabilities.parameters.biases {
+        let Some((actual, factory_default)) = biases.code_by_key(&spec.key) else {
+            return ConfigurationReadbackVerdict::Refused {
+                code: "bias_readback_unavailable",
+                message: format!(
+                    "the sensor did not report its declared '{}' bias code",
+                    spec.key
+                ),
+            };
+        };
+        let offset = expected
+            .biases
+            .get(&spec.key)
+            .unwrap_or(spec.default_offset);
+        let expected_code = expected_bias_code(factory_default, offset);
+        if actual != expected_code {
+            mismatches.push(format!(
+                "{}: read {actual}, expected {expected_code}",
+                spec.key
+            ));
+        }
+    }
+    if !mismatches.is_empty() {
         return ConfigurationReadbackVerdict::Refused {
             code: "bias_readback_mismatch",
             message: format!(
-                "sensor bias codes {:?} do not match expected {:?}",
-                biases.current, expected_codes
+                "sensor bias codes do not match the applied configuration ({})",
+                mismatches.join(", ")
             ),
         };
     }
     ConfigurationReadbackVerdict::Confirmed {
-        readback: sensor_bias_readback_v1(&biases),
+        readback: sensor_bias_readback_v1(&biases, capabilities),
         age_s,
     }
 }
@@ -425,12 +482,18 @@ pub(super) fn normalize_recording_output_path(
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_owned);
-    if extension.is_none()
-        || (decoded_recording
-            && extension
-                .as_deref()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("raw")))
-    {
+    let replace_extension = extension.is_none()
+        || extension.as_deref().is_some_and(|extension| {
+            if decoded_recording {
+                extension.eq_ignore_ascii_case("raw")
+            } else {
+                // Native packet bytes are RAW regardless of the suffix asked
+                // for before the actual stream was opened. Never label them as
+                // a decoded/container format or an unknown extension.
+                !extension.eq_ignore_ascii_case("raw")
+            }
+        });
+    if replace_extension {
         path.set_extension(if decoded_recording { "es" } else { "raw" });
     }
     path
@@ -1153,12 +1216,14 @@ impl CameraApp {
             .and_then(PipelineController::sensor_monitoring);
         let verdict = configuration_readback_verdict(
             &pending.expected,
+            &self.camera_capabilities,
             pending.required_generation,
             snapshot.as_ref().map(|snapshot| {
                 (
+                    snapshot.applied_configuration_generation,
                     snapshot.bias_configuration_generation,
                     snapshot.age_s,
-                    snapshot.values.biases,
+                    snapshot.values.biases.clone(),
                 )
             }),
             since_submit,

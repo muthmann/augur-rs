@@ -409,15 +409,78 @@ impl LiveAnalysisWorker {
     }
 
     pub fn reload_plugin(&self, index: usize, epoch: u64) {
-        let _ = self
-            .inbox
-            .send(LiveAnalysisCommand::ReloadPlugin { epoch, index });
+        let _ = self.inbox.send(LiveAnalysisCommand::ReloadPlugin {
+            epoch,
+            index,
+            enabled_after_reload: None,
+            result: None,
+        });
+    }
+
+    /// Reload after an update, restoring enablement and acknowledging the
+    /// actual worker outcome without blocking the caller.
+    pub fn reload_plugin_with_result(
+        &self,
+        index: usize,
+        enabled_after_reload: bool,
+        epoch: u64,
+        result: mpsc::Sender<Result<(), String>>,
+    ) {
+        let command = LiveAnalysisCommand::ReloadPlugin {
+            epoch,
+            index,
+            enabled_after_reload: Some(enabled_after_reload),
+            result: Some(result.clone()),
+        };
+        if !self.inbox.send(command) {
+            let _ = result.send(Err(
+                "the analysis worker is stopped, so the updated plugin was not reloaded".into(),
+            ));
+        }
+    }
+
+    /// Best-effort recovery after a failed file replacement. Errors retain the
+    /// ordinary control-warning path because the update itself already failed.
+    pub fn reload_plugin_restoring_enabled(
+        &self,
+        index: usize,
+        enabled_after_reload: bool,
+        epoch: u64,
+    ) {
+        let _ = self.inbox.send(LiveAnalysisCommand::ReloadPlugin {
+            epoch,
+            index,
+            enabled_after_reload: Some(enabled_after_reload),
+            result: None,
+        });
     }
 
     pub fn unload_plugin(&self, index: usize, epoch: u64) {
-        let _ = self
-            .inbox
-            .send(LiveAnalysisCommand::UnloadPlugin { epoch, index });
+        let _ = self.inbox.send(LiveAnalysisCommand::UnloadPlugin {
+            epoch,
+            index,
+            result: None,
+        });
+    }
+
+    /// Unload for an update and explicitly report success or failure. Sending
+    /// the command is not itself confirmation that the library was released.
+    pub fn unload_plugin_with_result(
+        &self,
+        index: usize,
+        epoch: u64,
+        result: mpsc::Sender<Result<(), String>>,
+    ) {
+        let command = LiveAnalysisCommand::UnloadPlugin {
+            epoch,
+            index,
+            result: Some(result.clone()),
+        };
+        if !self.inbox.send(command) {
+            let _ = result.send(Err(
+                "the analysis worker is stopped, so the plugin was not unloaded".into(),
+            ));
+        }
     }
 
     pub fn reset_plugin(&self, index: usize, epoch: u64) {
@@ -589,10 +652,13 @@ pub(crate) enum LiveAnalysisCommand {
     ReloadPlugin {
         epoch: u64,
         index: usize,
+        enabled_after_reload: Option<bool>,
+        result: Option<mpsc::Sender<Result<(), String>>>,
     },
     UnloadPlugin {
         epoch: u64,
         index: usize,
+        result: Option<mpsc::Sender<Result<(), String>>>,
     },
     ResetPlugin {
         epoch: u64,
@@ -617,6 +683,8 @@ pub(crate) enum LiveAnalysisCommand {
     },
     OpenCameraSource {
         plugin_index: usize,
+        expected_source_generation: u64,
+        expected_plugin_id: Option<String>,
         expected_driver_id: String,
         device_id: Option<String>,
         reply_tx: mpsc::SyncSender<augur_core::Result<OpenedCamera>>,
@@ -873,6 +941,8 @@ impl WorkerState {
             }
             LiveAnalysisCommand::OpenCameraSource {
                 plugin_index,
+                expected_source_generation,
+                expected_plugin_id,
                 expected_driver_id,
                 device_id,
                 reply_tx,
@@ -880,6 +950,8 @@ impl WorkerState {
                 let opened = open_camera_source_from_manager(
                     &mut self.manager,
                     plugin_index,
+                    expected_source_generation,
+                    expected_plugin_id.as_deref(),
                     &expected_driver_id,
                     device_id.as_deref(),
                 );
@@ -959,27 +1031,51 @@ impl WorkerState {
                 *last_control_tick = Instant::now();
                 handled
             }
-            LiveAnalysisCommand::ReloadPlugin { epoch, index } => {
+            LiveAnalysisCommand::ReloadPlugin {
+                epoch,
+                index,
+                enabled_after_reload,
+                result,
+            } => {
                 self.active_epoch = self.active_epoch.max(epoch);
-                if let Err(err) = self.manager.reload_plugin(index) {
-                    self.pending_control_warnings.push(err);
+                let outcome = match enabled_after_reload {
+                    Some(enabled) => self.manager.reload_plugin_with_enabled(index, enabled),
+                    None => self.manager.reload_plugin(index),
+                };
+                if result.is_none() {
+                    if let Err(err) = &outcome {
+                        self.pending_control_warnings.push(err.clone());
+                    }
                 }
                 self.host_snapshot_cache.clear();
                 self.event_store.clear();
                 self.control.reset_requests();
                 self.publish_control(control_results, notifications);
+                if let Some(result) = result {
+                    let _ = result.send(outcome);
+                }
                 *last_control_tick = Instant::now();
                 handled
             }
-            LiveAnalysisCommand::UnloadPlugin { epoch, index } => {
+            LiveAnalysisCommand::UnloadPlugin {
+                epoch,
+                index,
+                result,
+            } => {
                 self.active_epoch = self.active_epoch.max(epoch);
-                if let Err(err) = self.manager.unload_plugin(index) {
-                    self.pending_control_warnings.push(err);
+                let outcome = self.manager.unload_plugin(index);
+                if result.is_none() {
+                    if let Err(err) = &outcome {
+                        self.pending_control_warnings.push(err.clone());
+                    }
                 }
                 self.host_snapshot_cache.clear();
                 self.event_store.clear();
                 self.control.reset_requests();
                 self.publish_control(control_results, notifications);
+                if let Some(result) = result {
+                    let _ = result.send(outcome);
+                }
                 *last_control_tick = Instant::now();
                 handled
             }

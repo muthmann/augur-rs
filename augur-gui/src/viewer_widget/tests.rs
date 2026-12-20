@@ -11,6 +11,7 @@ mod sensor_footer_tests {
                 temperature_c: Some(41.24),
                 biases: None,
             },
+            applied_configuration_generation: 0,
             bias_configuration_generation: 0,
             age_s,
             error: error.map(str::to_owned),

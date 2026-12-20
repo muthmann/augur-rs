@@ -477,6 +477,13 @@ pub mod __private {
                 unsafe { clear_out_bytes(out_ptr, out_len) };
                 return;
             };
+            if unsafe { execution.session_id.as_str() }.is_err() {
+                // A malformed host context must fail closed, especially when it
+                // claims that live hardware effects are allowed. Do not let
+                // `from_ffi` turn this into an anonymous session and dispatch it.
+                unsafe { clear_out_bytes(out_ptr, out_len) };
+                return;
+            }
             let execution = ExecutionContext::from_ffi(&execution);
             let reply = cell.plugin.handle_service_request_binary(
                 &request,

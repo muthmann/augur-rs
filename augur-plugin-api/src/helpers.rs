@@ -401,7 +401,13 @@ impl<'a> HostContext<'a> {
     }
 }
 
-pub trait Plugin: Default {
+/// A worker-owned plugin instance.
+///
+/// Plugin instances are `Send`: after creation the host may move an instance to
+/// its owning analysis worker or camera thread before invoking it. The host
+/// serializes access to each instance, so implementations do not need to be
+/// `Sync`, but they must not rely on remaining on their creation thread.
+pub trait Plugin: Default + Send {
     fn name(&self) -> &'static str;
 
     fn description(&self) -> &'static str {

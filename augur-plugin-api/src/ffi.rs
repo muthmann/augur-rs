@@ -325,6 +325,11 @@ pub type PluginActionFn = unsafe extern "C" fn(
     *mut usize,
 ) -> bool;
 
+/// Current plugin ABI layout and invocation contract.
+///
+/// Version 7 requires plugin instances to be `Send`: the host may move an
+/// instance to its owning worker or camera thread after creation. The export
+/// macros enforce this contract at compile time without changing the FFI layout.
 pub const PLUGIN_ABI_VERSION: u64 = 7;
 
 #[repr(C)]

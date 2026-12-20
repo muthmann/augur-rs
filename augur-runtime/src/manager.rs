@@ -180,6 +180,7 @@ impl ManagedPlugin {
 pub struct PluginManager {
     pub(crate) plugins_dir: PathBuf,
     pub(crate) records: Vec<ManagedPlugin>,
+    pub(crate) source_generation: u64,
 }
 
 impl PluginManager {
@@ -187,6 +188,7 @@ impl PluginManager {
         Self {
             plugins_dir,
             records: Vec::new(),
+            source_generation: 0,
         }
     }
 
@@ -204,6 +206,13 @@ impl PluginManager {
 
     pub fn records_mut(&mut self) -> &mut [ManagedPlugin] {
         &mut self.records
+    }
+
+    fn advance_source_generation(&mut self) {
+        self.source_generation = self
+            .source_generation
+            .checked_add(1)
+            .expect("camera source generation exhausted");
     }
 
     pub fn scan_and_load(&mut self) -> Result<(), String> {
@@ -270,6 +279,7 @@ impl PluginManager {
         }
         records.sort_by_key(|record| record.name().to_ascii_lowercase());
         self.records = records;
+        self.advance_source_generation();
         Ok(())
     }
 
@@ -277,9 +287,28 @@ impl PluginManager {
         self.reload_plugin_using(index, load_record)
     }
 
+    /// Reload an uninstalled update and restore its pre-update enabled state.
+    /// The state is applied only after the replacement loads successfully.
+    pub fn reload_plugin_with_enabled(
+        &mut self,
+        index: usize,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.reload_plugin_using_with_enabled(index, Some(enabled), load_record)
+    }
+
     pub(crate) fn reload_plugin_using(
         &mut self,
         index: usize,
+        load: impl FnOnce(PathBuf) -> ManagedPlugin,
+    ) -> Result<(), String> {
+        self.reload_plugin_using_with_enabled(index, None, load)
+    }
+
+    pub(crate) fn reload_plugin_using_with_enabled(
+        &mut self,
+        index: usize,
+        enabled_after_reload: Option<bool>,
         load: impl FnOnce(PathBuf) -> ManagedPlugin,
     ) -> Result<(), String> {
         let Some(record) = self.records.get_mut(index) else {
@@ -294,7 +323,7 @@ impl PluginManager {
                 ));
             }
         }
-        let was_enabled = record.enabled();
+        let was_enabled = enabled_after_reload.unwrap_or_else(|| record.enabled());
         let mut refreshed = load(record.spec.entry_dir.clone());
         let result = match &refreshed.load_error {
             Some(err) => Err(err.clone()),
@@ -304,6 +333,9 @@ impl PluginManager {
             }
         };
         *record = refreshed;
+        // A failed load still replaces the old record with its load-error
+        // state, so stale source summaries must be invalidated in either case.
+        self.advance_source_generation();
         result
     }
 
@@ -320,12 +352,16 @@ impl PluginManager {
                 ));
             }
         }
+        let changed = record.plugin.is_some() || record.enabled || record.load_error.is_some();
         if record.enabled() {
             record.set_enabled(false);
         }
         record.plugin = None;
         record.enabled = false;
         record.load_error = None;
+        if changed {
+            self.advance_source_generation();
+        }
         Ok(())
     }
 
@@ -392,6 +428,8 @@ impl PluginManager {
         warnings: &mut Vec<String>,
     ) -> Vec<PluginCameraSourceSummary> {
         let mut summaries = Vec::new();
+        let mut driver_owners = HashMap::<String, String>::new();
+        let mut duplicate_driver_ids = HashSet::new();
         for (plugin_index, record) in self.records.iter().enumerate() {
             let Some(plugin) = record.plugin.as_ref() else {
                 continue;
@@ -402,6 +440,9 @@ impl PluginManager {
             let plugin_name = plugin.name().to_owned();
             let summary: Result<PluginCameraSourceSummary, String> = (|| {
                 let descriptor = plugin.source_descriptor()?;
+                if descriptor.driver_id.trim().is_empty() {
+                    return Err("camera source driver ID must not be empty".into());
+                }
                 let capabilities = capabilities_from_api(&plugin.source_capabilities()?);
                 let devices = plugin
                     .source_devices()?
@@ -417,6 +458,7 @@ impl PluginManager {
                     .collect();
                 Ok(PluginCameraSourceSummary {
                     plugin_index,
+                    source_generation: self.source_generation,
                     plugin_id: plugin.id().map(str::to_owned),
                     plugin_name: plugin_name.clone(),
                     is_virtual: descriptor.is_virtual,
@@ -426,12 +468,26 @@ impl PluginManager {
                 })
             })();
             match summary {
-                Ok(summary) => summaries.push(summary),
+                Ok(summary) => {
+                    let driver_id = summary.driver_id().to_owned();
+                    if let Some(first_owner) = driver_owners.get(&driver_id) {
+                        duplicate_driver_ids.insert(driver_id.clone());
+                        warnings.push(format!(
+                            "camera sources '{first_owner}' and '{plugin_name}' declare duplicate driver ID '{driver_id}'; every source with this ID is ignored until the IDs are unique"
+                        ));
+                    } else {
+                        driver_owners.insert(driver_id, plugin_name.clone());
+                    }
+                    summaries.push(summary);
+                }
                 Err(err) => warnings.push(format!(
                     "reading camera source metadata from {plugin_name} failed: {err}"
                 )),
             }
         }
+        // Never leave the first duplicate available while hiding later ones:
+        // selecting by driver ID must not silently choose an arbitrary plugin.
+        summaries.retain(|summary| !duplicate_driver_ids.contains(summary.driver_id()));
         summaries
     }
 

@@ -226,6 +226,10 @@ pub trait CameraSourcePlugin: Plugin {
 }
 
 /// A self-contained opened camera-source session.
+///
+/// The host may move the session from the opening thread to its owning camera
+/// pipeline thread before calling any session method. Calls are serialized
+/// through exclusive access, so sessions do not need to be `Sync`.
 pub trait CameraSourceSession: Send {
     fn start(&mut self) -> Result<(), String> {
         Ok(())

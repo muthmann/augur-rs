@@ -222,7 +222,19 @@ pub(super) struct SavedLiveState {
     pub(super) config: CameraConfig,
     pub(super) mask_file: String,
     pub(super) active_driver_id: Option<String>,
+    pub(super) active_source_is_virtual: bool,
+    pub(super) active_source_decoded_recording: bool,
     pub(super) camera_info: Option<DeviceInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NaturalEofAnalysis {
+    /// The final displayed frame was dispatched under this fresh epoch. Older
+    /// worker results cannot complete natural EOF finalization.
+    AwaitingResult(u64),
+    /// That exact worker result has been applied and may remain visible in
+    /// Idle; no reset/epoch bump follows it.
+    Applied,
 }
 
 pub(super) struct ReplayOpenTask {
@@ -351,6 +363,9 @@ pub struct CameraApp {
     pub(super) preview_renderer_notice: Option<String>,
     pub(super) latest_frame: Option<PreviewFrame>,
     pub(super) pending_preview_frame: Option<PreviewFrame>,
+    /// Natural live EOF is complete only after the final dispatched worker
+    /// result is visible. Explicit Stop/error never enters this state.
+    pub(super) natural_eof_analysis: Option<NaturalEofAnalysis>,
     /// EXT_TRIGGER edges from preview frames that were drained but never
     /// processed (drain-to-newest and the process-interval throttle drop whole
     /// frames). Carried into the next processed frame so plugins that consume
@@ -383,6 +398,10 @@ pub struct CameraApp {
     pub(super) plugins_dir: PathBuf,
     pub(super) plugin_camera_sources: Vec<augur_runtime::PluginCameraSourceSummary>,
     pub(super) plugin_ui_descriptors: Vec<PluginUiDescriptor>,
+    /// The initial worker catalog legitimately predates the GUI's analysis
+    /// epoch. Once one catalog has been applied, later stale snapshots must
+    /// not roll the Plugin Manager back.
+    pub(super) plugin_registry_catalog_received: bool,
     pub(super) plugin_context_data: HashMap<String, Vec<u8>>,
     pub(super) persistent_context_data: HashMap<String, Vec<u8>>,
     /// Host-authored persistent-bus upserts/removals not yet shipped to the
@@ -445,6 +464,10 @@ pub struct CameraApp {
     pub(super) camera_registry: CameraDriverRegistry,
     pub(super) camera_capabilities: CameraCapabilities,
     pub(super) active_driver_id: Option<String>,
+    /// Provenance captured from the driver and stream that were actually
+    /// opened. A catalog refresh must not rewrite an active session's origin.
+    pub(super) active_source_is_virtual: bool,
+    pub(super) active_source_decoded_recording: bool,
     pub(super) camera_info: Option<DeviceInfo>,
     pub(super) camera_status: String,
     pub(super) popup_shared: Arc<Mutex<PopupSharedData>>,
@@ -613,6 +636,7 @@ impl CameraApp {
             preview_renderer_notice,
             latest_frame: None,
             pending_preview_frame: None,
+            natural_eof_analysis: None,
             carried_external_triggers: Vec::new(),
             live_analysis_windows_seen: 0,
             live_analysis_windows_dispatched: 0,
@@ -636,6 +660,7 @@ impl CameraApp {
             plugins_dir,
             plugin_camera_sources: Vec::new(),
             plugin_ui_descriptors: Vec::new(),
+            plugin_registry_catalog_received: false,
             plugin_context_data: HashMap::new(),
             persistent_context_data: HashMap::new(),
             pending_persistent_updates: HashMap::new(),
@@ -686,6 +711,8 @@ impl CameraApp {
             camera_registry,
             camera_capabilities,
             active_driver_id: None,
+            active_source_is_virtual: false,
+            active_source_decoded_recording: false,
             camera_info: None,
             camera_status: "Camera not probed yet.".into(),
             popup_shared: Arc::new(Mutex::new(PopupSharedData::default())),
@@ -788,15 +815,33 @@ impl CameraApp {
         if self.config.digital_filter.trail_enabled {
             active_filters.push("trail".to_owned());
         }
+        let (driver_id, source_is_virtual) = if self.mode == AppMode::Replaying {
+            // Replay/offline previews describe the recording, never the live
+            // camera that happened to be selected before the file was opened.
+            // Legacy recordings have no provenance and retain the established
+            // empty/false unknown representation. Python replay metadata is
+            // intentionally empty here as well.
+            (
+                self.replay_file_info
+                    .as_ref()
+                    .and_then(|info| info.metadata.driver_id.clone())
+                    .unwrap_or_default(),
+                self.replay_file_info
+                    .as_ref()
+                    .and_then(|info| info.metadata.source_is_virtual)
+                    .unwrap_or(false),
+            )
+        } else {
+            (
+                self.active_driver_id.clone().unwrap_or_default(),
+                self.active_source_is_virtual,
+            )
+        };
         StreamMetadata {
             sensor_width: self.sensor_width,
             sensor_height: self.sensor_height,
-            driver_id: self.active_driver_id.clone().unwrap_or_default(),
-            source_is_virtual: self
-                .active_driver_id
-                .as_deref()
-                .and_then(|id| self.camera_registry.driver(id))
-                .is_some_and(|driver| driver.is_virtual()),
+            driver_id,
+            source_is_virtual,
             pixel_pitch_nm: self.nm_per_pixel,
             pixel_scale_calibrated: self.pixel_scale_calibrated,
             acq_time_ms: self.published_acq_time_ms(),
@@ -829,7 +874,11 @@ impl CameraApp {
     /// the changes, not a deduplicated value.
     pub(super) fn sensor_monitoring_json(&self) -> Option<Vec<u8>> {
         let snapshot = self.controller.as_ref()?.sensor_monitoring()?;
-        let biases = snapshot.values.biases.as_ref().map(sensor_bias_readback_v1);
+        let biases = snapshot
+            .values
+            .biases
+            .as_ref()
+            .map(|readback| sensor_bias_readback_v1(readback, &self.camera_capabilities));
         serde_json::to_vec(&SensorMonitoringV1 {
             pixel_dead_time_us: snapshot.values.pixel_dead_time_us,
             illumination_lux: snapshot.values.illumination_lux,
