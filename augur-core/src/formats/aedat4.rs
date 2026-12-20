@@ -12,6 +12,9 @@ use super::{check_cancel, infer_geometry};
 pub(crate) const AEDAT4_MAGIC: &[u8; 14] = b"#!AER-DAT4.0\r\n";
 const MAX_IO_HEADER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PACKET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ACCUMULATED_DECODED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ACCUMULATED_EVENTS: usize =
+    MAX_ACCUMULATED_DECODED_BYTES / std::mem::size_of::<CdEvent>();
 const AEDAT4_EVENT_STRUCT_BYTES: usize = 16;
 
 const LZ4_FRAME_MAGIC: u32 = 0x184D_2204;
@@ -38,6 +41,20 @@ struct EvtsStreamMetadata {
 pub(crate) fn parse_aedat4(
     path: &Path,
     cancelled: &AtomicBool,
+) -> Result<(Vec<CdEvent>, u16, u16)> {
+    parse_aedat4_with_limits(
+        path,
+        cancelled,
+        MAX_ACCUMULATED_DECODED_BYTES,
+        MAX_ACCUMULATED_EVENTS,
+    )
+}
+
+fn parse_aedat4_with_limits(
+    path: &Path,
+    cancelled: &AtomicBool,
+    max_decoded_bytes: usize,
+    max_events: usize,
 ) -> Result<(Vec<CdEvent>, u16, u16)> {
     check_cancel(cancelled)?;
     let file = File::open(path)?;
@@ -88,6 +105,7 @@ pub(crate) fn parse_aedat4(
 
     let mut events = Vec::new();
     let mut packet_buf = Vec::new();
+    let mut decoded_bytes = 0_usize;
     let mut iteration: usize = 0;
 
     loop {
@@ -129,6 +147,14 @@ pub(crate) fn parse_aedat4(
             continue;
         }
 
+        let remaining_decoded_bytes = max_decoded_bytes.saturating_sub(decoded_bytes);
+        if io_header.compression == Aedat4Compression::None && packet_size > remaining_decoded_bytes
+        {
+            return Err(CameraError::Config(format!(
+                "aedat4 replay file {} exceeds the cumulative {max_decoded_bytes}-byte decoded eager replay limit",
+                path.display()
+            )));
+        }
         packet_buf.resize(packet_size, 0);
         reader.read_exact(&mut packet_buf).map_err(|err| {
             CameraError::Config(format!(
@@ -141,10 +167,21 @@ pub(crate) fn parse_aedat4(
         let payload = match io_header.compression {
             Aedat4Compression::None => packet_buf.as_slice(),
             Aedat4Compression::Lz4 => {
-                decompressed = decompress_lz4_frame(&packet_buf, path)?;
+                decompressed = decompress_lz4_frame_with_limit(
+                    &packet_buf,
+                    path,
+                    remaining_decoded_bytes.min(MAX_PACKET_BYTES),
+                )?;
                 decompressed.as_slice()
             }
         };
+        decoded_bytes = decoded_bytes.saturating_add(payload.len());
+        if decoded_bytes > max_decoded_bytes {
+            return Err(CameraError::Config(format!(
+                "aedat4 replay file {} exceeds the cumulative {max_decoded_bytes}-byte decoded eager replay limit",
+                path.display()
+            )));
+        }
 
         let fb_slice = unwrap_packet_flatbuffer(payload);
         // When XML metadata didn't explicitly identify an EVTS stream, inspect
@@ -158,7 +195,7 @@ pub(crate) fn parse_aedat4(
             continue;
         }
 
-        decode_event_packet(fb_slice, &mut events, path)?;
+        decode_event_packet(fb_slice, &mut events, path, max_events)?;
     }
 
     let (width, height) = infer_geometry(
@@ -234,7 +271,49 @@ fn unwrap_packet_flatbuffer(payload: &[u8]) -> &[u8] {
     payload
 }
 
-fn decode_event_packet(buf: &[u8], out: &mut Vec<CdEvent>, path: &Path) -> Result<()> {
+fn reserve_exact_within<T>(
+    out: &mut Vec<T>,
+    additional: usize,
+    max: usize,
+    path: &Path,
+    what: &str,
+) -> Result<()> {
+    let required = out.len().checked_add(additional).ok_or_else(|| {
+        CameraError::Config(format!(
+            "aedat4 replay file {} overflows the {what} length",
+            path.display()
+        ))
+    })?;
+    if required > max || out.capacity() > max {
+        return Err(CameraError::Config(format!(
+            "aedat4 replay file {} {what} length/capacity exceeds the configured {max}-item limit (length {}, capacity {})",
+            path.display(),
+            out.len(),
+            out.capacity()
+        )));
+    }
+    out.try_reserve_exact(additional).map_err(|error| {
+        CameraError::Config(format!(
+            "aedat4 replay file {} could not reserve {additional} {what} items within the configured {max}-item limit: {error}",
+            path.display()
+        ))
+    })?;
+    if out.capacity() > max {
+        return Err(CameraError::Config(format!(
+            "aedat4 replay file {} allocator returned {what} capacity {} above the configured {max}-item limit",
+            path.display(),
+            out.capacity()
+        )));
+    }
+    Ok(())
+}
+
+fn decode_event_packet(
+    buf: &[u8],
+    out: &mut Vec<CdEvent>,
+    path: &Path,
+    max_events: usize,
+) -> Result<()> {
     let root = fb_table_root(buf, path, "EventPacket")?;
     let Some(vec_field) = fb_field_offset(buf, root, 0, path, "EventPacket")? else {
         return Ok(());
@@ -246,7 +325,21 @@ fn decode_event_packet(buf: &[u8], out: &mut Vec<CdEvent>, path: &Path) -> Resul
         path,
         "EventPacket.elements",
     )?;
-    out.reserve(count);
+    let event_count = out.len().checked_add(count).ok_or_else(|| {
+        CameraError::Config(format!(
+            "aedat4 replay file {} overflows the cumulative event count",
+            path.display()
+        ))
+    })?;
+    if event_count > max_events {
+        return Err(CameraError::Config(format!(
+            "aedat4 replay file {} exceeds the cumulative {max_events}-event eager replay allocation limit",
+            path.display()
+        )));
+    }
+    // The exact vector length is checked above, so the append loop cannot
+    // exceed this reservation or the cumulative allocation bound.
+    reserve_exact_within(out, count, max_events, path, "event output")?;
     for rec in data.chunks_exact(AEDAT4_EVENT_STRUCT_BYTES) {
         let raw_t = i64::from_le_bytes([
             rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
@@ -512,7 +605,16 @@ fn xml_attr<'a>(tag_body: &'a str, attr: &str) -> Option<&'a str> {
     None
 }
 
+#[cfg(test)]
 fn decompress_lz4_frame(input: &[u8], path: &Path) -> Result<Vec<u8>> {
+    decompress_lz4_frame_with_limit(input, path, MAX_PACKET_BYTES)
+}
+
+fn decompress_lz4_frame_with_limit(
+    input: &[u8],
+    path: &Path,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut pos = 0_usize;
     let mut out = Vec::new();
 
@@ -570,10 +672,19 @@ fn decompress_lz4_frame(input: &[u8], path: &Path) -> Result<Vec<u8>> {
                 size_bytes[6],
                 size_bytes[7],
             ]);
-            let reserve = usize::try_from(content_size)
-                .unwrap_or(MAX_PACKET_BYTES)
-                .min(MAX_PACKET_BYTES);
-            out.reserve(reserve);
+            let reserve = usize::try_from(content_size).map_err(|_| {
+                CameraError::Config(format!(
+                    "aedat4 replay file {} declares LZ4 content larger than this platform's decoded output limit",
+                    path.display()
+                ))
+            })?;
+            if out.len().saturating_add(reserve) > max_decoded_bytes {
+                return Err(CameraError::Config(format!(
+                    "aedat4 replay file {} declares LZ4 content exceeding the {max_decoded_bytes}-byte decoded output limit",
+                    path.display()
+                )));
+            }
+            reserve_exact_within(&mut out, reserve, max_decoded_bytes, path, "LZ4 output")?;
         }
         if has_dict_id {
             let dict_id = read_u32_le(input, &mut pos, path, "LZ4 dict ID")?;
@@ -595,16 +706,16 @@ fn decompress_lz4_frame(input: &[u8], path: &Path) -> Result<Vec<u8>> {
             let block_len = (block_raw & 0x7FFF_FFFF) as usize;
             let block = read_slice(input, &mut pos, block_len, path, "LZ4 block data")?;
             if uncompressed {
-                if out.len().saturating_add(block.len()) > MAX_PACKET_BYTES {
+                if out.len().saturating_add(block.len()) > max_decoded_bytes {
                     return Err(CameraError::Config(format!(
-                        "aedat4 replay file {} decompressed packet exceeds {} byte limit",
-                        path.display(),
-                        MAX_PACKET_BYTES
+                        "aedat4 replay file {} decompressed data exceeds the {max_decoded_bytes}-byte decoded output limit",
+                        path.display()
                     )));
                 }
+                reserve_exact_within(&mut out, block.len(), max_decoded_bytes, path, "LZ4 output")?;
                 out.extend_from_slice(block);
             } else {
-                decompress_lz4_block(block, &mut out, path)?;
+                decompress_lz4_block(block, &mut out, path, max_decoded_bytes)?;
             }
             if block_checksum {
                 let _ = read_slice(input, &mut pos, 4, path, "LZ4 block checksum")?;
@@ -619,7 +730,12 @@ fn decompress_lz4_frame(input: &[u8], path: &Path) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decompress_lz4_block(block: &[u8], out: &mut Vec<u8>, path: &Path) -> Result<()> {
+fn decompress_lz4_block(
+    block: &[u8],
+    out: &mut Vec<u8>,
+    path: &Path,
+    max_decoded_bytes: usize,
+) -> Result<()> {
     let mut bpos = 0_usize;
     while bpos < block.len() {
         let token = block[bpos];
@@ -649,13 +765,13 @@ fn decompress_lz4_block(block: &[u8], out: &mut Vec<u8>, path: &Path) -> Result<
             ))
         })?;
         bpos += lit_len;
-        if out.len().saturating_add(literals.len()) > MAX_PACKET_BYTES {
+        if out.len().saturating_add(literals.len()) > max_decoded_bytes {
             return Err(CameraError::Config(format!(
-                "aedat4 replay file {} decompressed packet exceeds {} byte limit",
-                path.display(),
-                MAX_PACKET_BYTES
+                "aedat4 replay file {} decompressed data exceeds the {max_decoded_bytes}-byte decoded output limit",
+                path.display()
             )));
         }
+        reserve_exact_within(out, literals.len(), max_decoded_bytes, path, "LZ4 output")?;
         out.extend_from_slice(literals);
 
         if bpos == block.len() {
@@ -695,13 +811,13 @@ fn decompress_lz4_block(block: &[u8], out: &mut Vec<u8>, path: &Path) -> Result<
             }
         }
 
-        if out.len().saturating_add(match_len) > MAX_PACKET_BYTES {
+        if out.len().saturating_add(match_len) > max_decoded_bytes {
             return Err(CameraError::Config(format!(
-                "aedat4 replay file {} decompressed packet exceeds {} byte limit",
-                path.display(),
-                MAX_PACKET_BYTES
+                "aedat4 replay file {} decompressed data exceeds the {max_decoded_bytes}-byte decoded output limit",
+                path.display()
             )));
         }
+        reserve_exact_within(out, match_len, max_decoded_bytes, path, "LZ4 output")?;
         let copy_start = out.len() - offset;
         for i in 0..match_len {
             let byte = out[copy_start + i];
@@ -859,6 +975,29 @@ mod tests {
         frame
     }
 
+    fn wrap_lz4_literal_block_frame(payload: &[u8]) -> Vec<u8> {
+        let mut block = Vec::new();
+        let literal_len = payload.len();
+        block.push((literal_len.min(15) as u8) << 4);
+        if literal_len >= 15 {
+            let mut remaining = literal_len - 15;
+            while remaining >= 255 {
+                block.push(255);
+                remaining -= 255;
+            }
+            block.push(remaining as u8);
+        }
+        block.extend_from_slice(payload);
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
+        frame.extend_from_slice(&[0x60, 0x40, 0x00]);
+        frame.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&block);
+        frame.extend_from_slice(&0_u32.to_le_bytes());
+        frame
+    }
+
     fn build_lz4_compressed_frame(payload: &[u8]) -> Vec<u8> {
         // Compress using literal-only LZ4 block + optional repeat block if len >= 16,
         // or verify LZ4 match decompression separately.
@@ -956,6 +1095,70 @@ mod tests {
                 polarity: true,
                 timestamp: 42,
             }]
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn multiple_lz4_packets_respect_cumulative_decoded_and_event_limits() {
+        let path = temp_aedat4("cumulative-limits");
+        let first = build_event_packet_fb(&[(42, 3, 4, true)], true);
+        let second = build_event_packet_fb(&[(43, 5, 6, false)], true);
+        assert_eq!(first.len(), second.len());
+        let compressed = [
+            wrap_lz4_literal_block_frame(&first),
+            wrap_lz4_literal_block_frame(&second),
+        ];
+        let xml = r#"<dv><node name="0"><attr key="typeIdentifier" type="string">EVTS</attr><attr key="sizeX" type="int">240</attr><attr key="sizeY" type="int">180</attr></node></dv>"#;
+        let io_header = build_io_header_fb(1, -1, xml);
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(AEDAT4_MAGIC);
+        file_bytes.extend_from_slice(&(io_header.len() as u32).to_le_bytes());
+        file_bytes.extend_from_slice(&io_header);
+        for packet in &compressed {
+            file_bytes.extend_from_slice(&0_i32.to_le_bytes());
+            file_bytes.extend_from_slice(&(packet.len() as i32).to_le_bytes());
+            file_bytes.extend_from_slice(packet);
+        }
+        fs::write(&path, file_bytes).unwrap();
+
+        let decoded = decompress_lz4_frame_with_limit(&compressed[0], &path, first.len()).unwrap();
+        assert_eq!(decoded, first);
+        assert!(decoded.capacity() <= first.len());
+
+        let error = parse_aedat4_with_limits(
+            &path,
+            &AtomicBool::new(false),
+            first.len(),
+            MAX_ACCUMULATED_EVENTS,
+        )
+        .expect_err("the second packet must stop before growing decoded output");
+        assert!(
+            error.to_string().contains("decoded output limit"),
+            "{error}"
+        );
+
+        let error = parse_aedat4_with_limits(
+            &path,
+            &AtomicBool::new(false),
+            first.len() + second.len(),
+            1,
+        )
+        .expect_err("the second packet must fail before reserving a second event");
+        assert!(error.to_string().contains("1-event"), "{error}");
+
+        let (events, _, _) = parse_aedat4_with_limits(
+            &path,
+            &AtomicBool::new(false),
+            first.len() + second.len(),
+            2,
+        )
+        .expect("ordinary packets within both limits still decode");
+        assert_eq!(events.len(), 2);
+        assert!(
+            events.capacity() <= 2,
+            "multi-packet reservations must respect the event capacity cap: {}",
+            events.capacity()
         );
         fs::remove_file(path).unwrap();
     }

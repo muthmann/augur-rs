@@ -138,7 +138,9 @@ impl Default for GlobalSettingsConfig {
 impl GlobalSettingsConfig {
     /// Return the effective host-safe values used by the runtime.
     pub fn normalized(mut self) -> Self {
-        self.nm_per_pixel = self.nm_per_pixel.max(1.0);
+        if !self.nm_per_pixel.is_finite() || self.nm_per_pixel <= 0.0 {
+            self.nm_per_pixel = 1.0;
+        }
         self.sensor_width = self.sensor_width.max(1);
         self.sensor_height = self.sensor_height.max(1);
         self.acq_time_ms = self.acq_time_ms.max(1);
@@ -204,7 +206,7 @@ impl BiasConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoiConfig {
     pub x: u16,
     pub y: u16,
@@ -582,6 +584,26 @@ mod tests {
         assert_eq!(normalized.preview_interval_ms, 10);
         assert_eq!(normalized.point_cloud_interval_ms, 20);
         assert_eq!(normalized.disk_writer_buffer_mib, 1);
+    }
+
+    #[test]
+    fn global_settings_normalization_preserves_positive_fractional_pixel_scales() {
+        for value in [0.1, 0.25, 42.5] {
+            let normalized = GlobalSettingsConfig {
+                nm_per_pixel: value,
+                ..GlobalSettingsConfig::default()
+            }
+            .normalized();
+            assert_eq!(normalized.nm_per_pixel, value);
+        }
+        for value in [0.0, -0.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let normalized = GlobalSettingsConfig {
+                nm_per_pixel: value,
+                ..GlobalSettingsConfig::default()
+            }
+            .normalized();
+            assert_eq!(normalized.nm_per_pixel, 1.0);
+        }
     }
 
     #[test]

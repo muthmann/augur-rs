@@ -16,6 +16,8 @@ const HEADER_KEYS: &[&str] = &[
     "system_id",
     "firmware_version",
     "sensor_compatible",
+    "driver_id",
+    "source_is_virtual",
     "augur_version",
     "recording_date",
     "recording_hostname",
@@ -62,6 +64,13 @@ pub struct RecordingMetadata {
     pub firmware_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensor_compatible: Option<String>,
+    /// Stable ID of the driver that actually opened the recording source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_id: Option<String>,
+    /// Whether that driver represents a virtual/simulated source. `None` is
+    /// retained for sidecars written before provenance was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_is_virtual: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub augur_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +128,16 @@ impl RecordingMetadata {
         self
     }
 
+    pub fn with_driver_provenance(
+        mut self,
+        driver_id: impl Into<String>,
+        source_is_virtual: bool,
+    ) -> Self {
+        self.driver_id = normalize_optional(Some(driver_id.into()));
+        self.source_is_virtual = Some(source_is_virtual);
+        self
+    }
+
     pub fn to_header_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         push_header_line(&mut lines, "serial_number", self.serial_number.as_deref());
@@ -133,6 +152,10 @@ impl RecordingMetadata {
             "sensor_compatible",
             self.sensor_compatible.as_deref(),
         );
+        push_header_line(&mut lines, "driver_id", self.driver_id.as_deref());
+        if let Some(source_is_virtual) = self.source_is_virtual {
+            lines.push(format!("% source_is_virtual {source_is_virtual}"));
+        }
         push_header_line(&mut lines, "augur_version", self.augur_version.as_deref());
         push_header_line(&mut lines, "recording_date", self.recording_date.as_deref());
         push_header_line(
@@ -174,6 +197,16 @@ impl RecordingMetadata {
                 metadata.firmware_version = normalize_optional(Some(value));
             } else if key.eq_ignore_ascii_case("sensor_compatible") {
                 metadata.sensor_compatible = normalize_optional(Some(value));
+            } else if key.eq_ignore_ascii_case("driver_id") {
+                metadata.driver_id = normalize_optional(Some(value));
+            } else if key.eq_ignore_ascii_case("source_is_virtual") {
+                if value.trim().eq_ignore_ascii_case("true") {
+                    metadata.source_is_virtual = Some(true);
+                } else if value.trim().eq_ignore_ascii_case("false") {
+                    metadata.source_is_virtual = Some(false);
+                } else {
+                    metadata.extra.insert(key, value);
+                }
             } else if key.eq_ignore_ascii_case("augur_version") {
                 metadata.augur_version = normalize_optional(Some(value));
             } else if key.eq_ignore_ascii_case("recording_date") || key.eq_ignore_ascii_case("date")
@@ -304,6 +337,8 @@ mod tests {
             system_id: Some("Prophesee EVK4".into()),
             firmware_version: Some("0x040200".into()),
             sensor_compatible: Some("imx636,ccam5_gen42".into()),
+            driver_id: Some("prophesee-evk4".into()),
+            source_is_virtual: Some(false),
             augur_version: Some("0.2.0".into()),
             recording_date: Some("2026-04-01T14:30:00Z".into()),
             recording_hostname: Some("lab-workstation-03".into()),
@@ -321,6 +356,8 @@ mod tests {
 
         let header_lines = metadata.to_header_lines();
         assert!(header_lines.contains(&"% beamline B03".to_owned()));
+        assert!(header_lines.contains(&"% driver_id prophesee-evk4".to_owned()));
+        assert!(header_lines.contains(&"% source_is_virtual false".to_owned()));
         assert!(!header_lines
             .iter()
             .any(|line| line.contains("recording_duration_us")));
@@ -333,6 +370,8 @@ mod tests {
         assert_eq!(parsed.system_id, metadata.system_id);
         assert_eq!(parsed.firmware_version, metadata.firmware_version);
         assert_eq!(parsed.sensor_compatible, metadata.sensor_compatible);
+        assert_eq!(parsed.driver_id, metadata.driver_id);
+        assert_eq!(parsed.source_is_virtual, metadata.source_is_virtual);
         assert_eq!(parsed.augur_version, metadata.augur_version);
         assert_eq!(parsed.recording_date, metadata.recording_date);
         assert_eq!(parsed.recording_hostname, metadata.recording_hostname);
@@ -366,6 +405,35 @@ mod tests {
             Some("Prophesee")
         );
         assert!(parsed.system_id.is_none());
+    }
+
+    #[test]
+    fn driver_provenance_round_trips_and_old_sidecars_remain_compatible() {
+        let sidecar = RecordingSidecar::new(
+            CameraConfig::default(),
+            RecordingMetadata::default().with_driver_provenance("simulated", true),
+        );
+        let encoded = toml::to_string_pretty(&sidecar).expect("sidecar must encode");
+        let decoded: RecordingSidecar = toml::from_str(&encoded).expect("sidecar must decode");
+        assert_eq!(decoded.metadata.driver_id.as_deref(), Some("simulated"));
+        assert_eq!(decoded.metadata.source_is_virtual, Some(true));
+        let physical = RecordingMetadata::default().with_driver_provenance("hardware", false);
+        let encoded = toml::to_string_pretty(&physical).unwrap();
+        assert!(encoded.contains("source_is_virtual = false"));
+        let decoded: RecordingMetadata = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.source_is_virtual, Some(false));
+
+        let legacy = toml::to_string_pretty(&RecordingSidecar::new(
+            CameraConfig::default(),
+            RecordingMetadata::default(),
+        ))
+        .expect("legacy-shaped sidecar must encode");
+        assert!(!legacy.contains("driver_id"));
+        assert!(!legacy.contains("source_is_virtual"));
+        let decoded: RecordingSidecar =
+            toml::from_str(&legacy).expect("missing provenance fields must default");
+        assert_eq!(decoded.metadata.driver_id, None);
+        assert_eq!(decoded.metadata.source_is_virtual, None);
     }
 
     #[test]

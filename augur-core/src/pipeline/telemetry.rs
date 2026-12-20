@@ -48,6 +48,10 @@ impl Default for SensorTelemetryOptions {
 #[derive(Debug, Clone, Default)]
 pub struct SensorMonitoringSnapshot {
     pub values: SensorMonitoring,
+    /// Generation acknowledged immediately after a successful reader/camera
+    /// configuration. Generation 0 is the initial configuration. This is
+    /// independent of monitoring support and of `values.biases`.
+    pub applied_configuration_generation: u64,
     /// Generation of the last camera configuration that was fully applied
     /// before `values.biases` was read. Generation 0 is the pipeline's initial
     /// configuration. Polls that do not include biases never advance it.
@@ -62,6 +66,7 @@ pub struct SensorMonitoringSnapshot {
 #[derive(Debug)]
 pub(super) struct SensorMonitoringState {
     pub(super) values: SensorMonitoring,
+    pub(super) applied_configuration_generation: u64,
     pub(super) bias_configuration_generation: u64,
     pub(super) at: Instant,
     pub(super) error: Option<String>,
@@ -175,8 +180,8 @@ pub(super) fn write_sensor_telemetry_sample(
     writer: &mut impl Write,
     sample: &SensorTelemetrySample,
 ) -> std::io::Result<()> {
-    let values = sample.values;
-    let biases = values.biases;
+    let values = &sample.values;
+    let biases = values.biases.as_ref();
     writeln!(
         writer,
         "1,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
@@ -255,6 +260,30 @@ pub fn sensor_telemetry_path(raw_path: &Path) -> Option<PathBuf> {
     Some(parent.join(format!("{stem}.sensor-monitoring.csv")))
 }
 
+pub(super) fn record_applied_configuration(
+    state: &Mutex<Option<SensorMonitoringState>>,
+    generation: u64,
+) {
+    let at = Instant::now();
+    if let Ok(mut slot) = state.lock() {
+        match slot.as_mut() {
+            Some(existing) => {
+                existing.applied_configuration_generation = generation;
+                existing.at = at;
+            }
+            None => {
+                *slot = Some(SensorMonitoringState {
+                    values: SensorMonitoring::default(),
+                    applied_configuration_generation: generation,
+                    bias_configuration_generation: 0,
+                    at,
+                    error: None,
+                });
+            }
+        }
+    }
+}
+
 impl SensorMonitoringState {
     pub(super) fn from_values(
         values: SensorMonitoring,
@@ -268,6 +297,7 @@ impl SensorMonitoringState {
         };
         Self {
             values,
+            applied_configuration_generation: configuration_generation,
             bias_configuration_generation,
             at,
             error: None,
@@ -288,9 +318,18 @@ impl SensorMonitoringState {
         self.error = None;
     }
 
+    pub(super) fn clear_values(&mut self, at: Option<Instant>) {
+        self.values = SensorMonitoring::default();
+        self.error = None;
+        if let Some(at) = at {
+            self.at = at;
+        }
+    }
+
     pub(super) fn snapshot_at(&self, now: Instant) -> SensorMonitoringSnapshot {
         SensorMonitoringSnapshot {
-            values: self.values,
+            values: self.values.clone(),
+            applied_configuration_generation: self.applied_configuration_generation,
             bias_configuration_generation: self.bias_configuration_generation,
             age_s: now.saturating_duration_since(self.at).as_secs_f64(),
             error: self.error.clone(),
@@ -329,7 +368,9 @@ pub(super) fn poll_sensor_monitoring_with(
         // before it was closed as if they were current.
         if last_poll.take().is_some() {
             if let Ok(mut slot) = state.lock() {
-                *slot = None;
+                if let Some(existing) = slot.as_mut() {
+                    existing.clear_values(None);
+                }
             }
         }
         return;
@@ -345,10 +386,18 @@ pub(super) fn poll_sensor_monitoring_with(
     let result = read_monitoring(SensorMonitoringSelection::ALL);
     if let Ok(mut slot) = state.lock() {
         match result {
-            // A source that reports nothing has no monitoring block. Publishing
-            // an all-`None` snapshot would tell a consumer "live values are
-            // available, they are just all missing", so publish nothing.
-            Ok(values) if values.is_empty() => *slot = None,
+            // Empty readbacks carry no sensor values, but the independently
+            // acknowledged configuration generation must remain available.
+            Ok(values) if values.is_empty() => match slot.as_mut() {
+                Some(existing) => existing.clear_values(Some(Instant::now())),
+                None => {
+                    *slot = Some(SensorMonitoringState::from_values(
+                        values,
+                        Instant::now(),
+                        configuration_generation,
+                    ));
+                }
+            },
             Ok(values) => {
                 *slot = Some(SensorMonitoringState::from_values(
                     values,
@@ -365,6 +414,7 @@ pub(super) fn poll_sensor_monitoring_with(
                     None => {
                         *slot = Some(SensorMonitoringState {
                             values: SensorMonitoring::default(),
+                            applied_configuration_generation: configuration_generation,
                             bias_configuration_generation: 0,
                             at: Instant::now(),
                             error: Some(message),
@@ -422,20 +472,34 @@ pub(super) fn poll_sensor_telemetry_with(
         .unwrap_or_default();
 
     let (values, status, error) = match result {
-        Ok(values) if values.is_empty() => (
-            values,
-            "unsupported",
-            Some("no requested monitoring value available".to_owned()),
-        ),
+        Ok(values) if values.is_empty() => {
+            if let Ok(mut slot) = monitoring_state.lock() {
+                match slot.as_mut() {
+                    Some(existing) => existing.clear_values(Some(completed)),
+                    None => {
+                        *slot = Some(SensorMonitoringState::from_values(
+                            values.clone(),
+                            completed,
+                            configuration_generation,
+                        ));
+                    }
+                }
+            }
+            (
+                values,
+                "unsupported",
+                Some("no requested monitoring value available".to_owned()),
+            )
+        }
         Ok(values) => {
             if let Ok(mut slot) = monitoring_state.lock() {
                 match slot.as_mut() {
                     Some(existing) => {
-                        existing.merge_values(values, completed, configuration_generation)
+                        existing.merge_values(values.clone(), completed, configuration_generation)
                     }
                     None => {
                         *slot = Some(SensorMonitoringState::from_values(
-                            values,
+                            values.clone(),
                             completed,
                             configuration_generation,
                         ));
@@ -455,6 +519,7 @@ pub(super) fn poll_sensor_telemetry_with(
                     None => {
                         *slot = Some(SensorMonitoringState {
                             values: SensorMonitoring::default(),
+                            applied_configuration_generation: configuration_generation,
                             bias_configuration_generation: 0,
                             at: completed,
                             error: Some(message.clone()),

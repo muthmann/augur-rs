@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use augur_core::{
-    camera::{CameraDriverRegistry, CameraStream, OpenedCamera},
+    camera::{BiasParameterSpec, BiasReadback, CameraDriverRegistry, CameraStream, OpenedCamera},
     config::{CameraConfig, RoiConfig},
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::PipelineOptions,
@@ -561,12 +561,15 @@ fn normalize_recording_output_path(mut path: PathBuf, decoded_recording: bool) -
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_owned);
-    if extension.is_none()
-        || (decoded_recording
-            && extension
-                .as_deref()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("raw")))
-    {
+    let decoded_raw = decoded_recording
+        && extension
+            .as_deref()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("raw"));
+    let native_non_raw = !decoded_recording
+        && !extension
+            .as_deref()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("raw"));
+    if extension.is_none() || decoded_raw || native_non_raw {
         path.set_extension(if decoded_recording { "es" } else { "raw" });
     }
     path
@@ -697,7 +700,22 @@ fn status(
 /// sensor. `status` deliberately does not apply the config file, so the bias
 /// codes below are whatever the device currently holds — after a fresh open
 /// that is the factory trim.
+fn format_bias_readback(readback: &BiasReadback, specs: &[BiasParameterSpec]) -> String {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            readback
+                .code_by_key(&spec.key)
+                .map(|(current, factory_default)| {
+                    format!("{}={}/{}", spec.key, current, factory_default)
+                })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn print_sensor_readback(camera: &mut OpenedCamera) {
+    let bias_specs = camera.capabilities().parameters.biases.clone();
     let monitoring = match camera.read_monitoring() {
         Ok(monitoring) => monitoring,
         Err(err) => {
@@ -720,19 +738,10 @@ fn print_sensor_readback(camera: &mut OpenedCamera) {
         None => println!("  die temperature: no measurement"),
     }
     if let Some(biases) = monitoring.biases {
-        println!(
-            "  bias codes (abs/factory): diff_on={}/{} diff_off={}/{} fo={}/{} hpf={}/{} refr={}/{}",
-            biases.current.diff_on,
-            biases.factory_default.diff_on,
-            biases.current.diff_off,
-            biases.factory_default.diff_off,
-            biases.current.fo,
-            biases.factory_default.fo,
-            biases.current.hpf,
-            biases.factory_default.hpf,
-            biases.current.refr,
-            biases.factory_default.refr,
-        );
+        let formatted = format_bias_readback(&biases, &bias_specs);
+        if !formatted.is_empty() {
+            println!("  bias codes (abs/factory): {formatted}");
+        }
     }
 }
 
@@ -772,9 +781,17 @@ fn record(
     );
     println!("Recording -> {}", output.display());
 
+    let driver_id = camera.descriptor.driver_id.clone();
+    let source_is_virtual = registry
+        .driver(&driver_id)
+        .with_context(|| format!("opened camera returned unregistered driver '{driver_id}'"))?
+        .is_virtual();
     let mut options = PipelineOptions::for_recording(&output, geometry);
-    options.metadata =
-        Some(RecordingMetadata::from_context(&info, &cfg).with_annotations(annotations));
+    options.metadata = Some(
+        RecordingMetadata::from_context(&info, &cfg)
+            .with_annotations(annotations)
+            .with_driver_provenance(driver_id, source_is_virtual),
+    );
     let controller = camera
         .spawn_pipeline(cfg, options)
         .context("failed starting streaming pipeline")?;
@@ -790,10 +807,13 @@ fn record(
 
     let start = Instant::now();
     let mut fatal_error = None;
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::Relaxed) && !controller.is_stopped() {
         thread::sleep(Duration::from_secs(1));
         if let Some(err) = controller.try_recv_error() {
             fatal_error = Some(err);
+            break;
+        }
+        if controller.is_stopped() {
             break;
         }
 
@@ -903,6 +923,9 @@ fn analyze(
     )
     .map_err(anyhow::Error::msg)?;
 
+    for warning in &summary.warnings {
+        eprintln!("WARNING [{}] {}", warning.source, warning.message);
+    }
     println!(
         "Done. Processed {} window(s), exported {} file(s).",
         summary.processed_windows,
@@ -1119,6 +1142,52 @@ mod tests {
         assert_eq!(
             normalize_recording_output_path(PathBuf::from("capture.raw"), false),
             PathBuf::from("capture.raw")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.RAW"), false),
+            PathBuf::from("capture.RAW")
+        );
+        for requested in [
+            "capture.es",
+            "capture.dat",
+            "capture.ES",
+            "capture.DAT",
+            "capture.aedat4",
+            "capture.csv",
+            "capture.h5",
+            "capture.unknown",
+        ] {
+            assert_eq!(
+                normalize_recording_output_path(PathBuf::from(requested), false),
+                PathBuf::from("capture.raw"),
+                "native packet bytes must not use a decoded-format extension"
+            );
+        }
+    }
+
+    #[test]
+    fn bias_readback_formatting_uses_declared_generic_keys_only() {
+        let spec = |key: &str| BiasParameterSpec {
+            key: key.into(),
+            label: key.into(),
+            description: String::new(),
+            min: -50,
+            max: 50,
+            default_offset: 0,
+            monitored_quantity: Some("code".into()),
+        };
+        let mut readback = BiasReadback::default();
+        readback.additional.insert("gain".into(), (201, 177));
+        readback.current.diff_on = 99;
+
+        assert_eq!(
+            format_bias_readback(&readback, &[spec("gain")]),
+            "gain=201/177"
+        );
+        assert_eq!(format_bias_readback(&readback, &[]), "");
+        assert_eq!(
+            format_bias_readback(&readback, &[spec("diff_on"), spec("gain")]),
+            "diff_on=99/0 gain=201/177"
         );
     }
 }

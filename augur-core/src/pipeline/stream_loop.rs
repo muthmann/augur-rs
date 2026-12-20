@@ -3,8 +3,8 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -13,7 +13,11 @@ use crossbeam_channel::{
     select, Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError, TrySendError,
 };
 
-use super::{stats::PipelineStatsInner, CameraSettingsUpdate, BUF_SIZE};
+use super::{
+    stats::PipelineStatsInner,
+    telemetry::{record_applied_configuration, SensorMonitoringState},
+    CameraSettingsUpdate, BUF_SIZE,
+};
 use crate::{
     camera::{PacketStreamCamera, PacketStreamReader},
     config::CameraConfig,
@@ -94,6 +98,8 @@ pub(super) struct InlineCameraWorker<C: PacketStreamCamera> {
     pub(super) initial_config: CameraConfig,
     pub(super) settings_rx: Receiver<CameraConfig>,
     pub(super) tracked_settings_rx: Receiver<CameraSettingsUpdate>,
+    pub(super) monitoring_state: Arc<Mutex<Option<SensorMonitoringState>>>,
+    pub(super) configuration_generation_counter: Arc<AtomicU64>,
 }
 
 impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
@@ -101,6 +107,7 @@ impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
         self.camera
             .configure(&self.initial_config)
             .map_err(|e| format!("initial camera configure failed: {e}"))?;
+        record_applied_configuration(self.monitoring_state.as_ref(), 0);
         self.camera
             .start_streaming()
             .map_err(|e| format!("camera start_streaming failed: {e}"))
@@ -108,13 +115,27 @@ impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
 
     fn poll_control(&mut self, error_tx: &Sender<String>) {
         while let Ok(update) = self.tracked_settings_rx.try_recv() {
-            if let Err(e) = self.camera.configure(&update.config) {
-                let _ = error_tx.try_send(format!("usb: runtime reconfigure failed: {e}"));
+            match self.camera.configure(&update.config) {
+                Ok(()) => {
+                    record_applied_configuration(self.monitoring_state.as_ref(), update.generation)
+                }
+                Err(e) => {
+                    let _ = error_tx.try_send(format!("usb: runtime reconfigure failed: {e}"));
+                }
             }
         }
         while let Ok(config) = self.settings_rx.try_recv() {
-            if let Err(e) = self.camera.configure(&config) {
-                let _ = error_tx.try_send(format!("usb: runtime reconfigure failed: {e}"));
+            match self.camera.configure(&config) {
+                Ok(()) => {
+                    let generation = self
+                        .configuration_generation_counter
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1);
+                    record_applied_configuration(self.monitoring_state.as_ref(), generation);
+                }
+                Err(e) => {
+                    let _ = error_tx.try_send(format!("usb: runtime reconfigure failed: {e}"));
+                }
             }
         }
     }

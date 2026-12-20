@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -10,7 +10,7 @@ use augur_event_types::{CompactEvent, EventBatch, EventChunk, EventSource, Fetch
 use crate::{
     camera::{DeviceInfo, EventCamera, PacketStreamCamera},
     config::CameraConfig,
-    metadata::RecordingMetadata,
+    metadata::{RecordingMetadata, RecordingSidecar},
     pacing::ReplayPacer,
     pipeline::{CdEvent, EventBatchReader, PreviewDecoder},
     replay::{ReplayControls, ReplayFileInfo},
@@ -52,6 +52,28 @@ pub struct DecodedEventFileCamera {
 #[derive(Debug, Clone)]
 pub struct DecodedReplayEventSource {
     events: DecodedEventData,
+}
+
+fn decoded_recording_metadata(path: &Path) -> RecordingMetadata {
+    let mut metadata = RecordingMetadata::default();
+    let Some(stem) = path.file_stem() else {
+        return metadata;
+    };
+    let sidecar_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{}.toml", stem.to_string_lossy()));
+    let Ok(encoded) = fs::read_to_string(sidecar_path) else {
+        return metadata;
+    };
+    let Ok(sidecar) = toml::from_str::<RecordingSidecar>(&encoded) else {
+        return metadata;
+    };
+    // Provenance is descriptive only; do not alter replay timing or geometry
+    // by importing the recording's other sidecar fields.
+    metadata.driver_id = sidecar.metadata.driver_id;
+    metadata.source_is_virtual = sidecar.metadata.source_is_virtual;
+    metadata
 }
 
 impl DecodedReplayEventSource {
@@ -115,7 +137,7 @@ impl DecodedEventFileCamera {
             data_offset: 0,
             width,
             height,
-            metadata: RecordingMetadata::default(),
+            metadata: decoded_recording_metadata(path.as_ref()),
             total_duration_us,
             first_timestamp_us,
             nominal_bytes_per_sec,
@@ -1043,6 +1065,39 @@ mod tests {
         );
 
         fs::remove_file(path).expect("temp file must be removed");
+    }
+
+    #[test]
+    fn decoded_replay_restores_only_sidecar_driver_provenance() {
+        let path = temp_path("csv");
+        let sidecar_path = path.with_extension("toml");
+        write_csv(&path, 640, 480, &sample_events());
+        RecordingSidecar::new(
+            CameraConfig::default(),
+            RecordingMetadata::default().with_driver_provenance("dynamic-sim", true),
+        )
+        .save_to_path(&sidecar_path)
+        .unwrap();
+
+        let (_camera, _controls, info, _events) = DecodedEventFileCamera::open(&path).unwrap();
+        assert_eq!(info.metadata.driver_id.as_deref(), Some("dynamic-sim"));
+        assert_eq!(info.metadata.source_is_virtual, Some(true));
+        assert_eq!(info.metadata.pixel_pitch_nm, None);
+
+        RecordingSidecar::new(CameraConfig::default(), RecordingMetadata::default())
+            .save_to_path(&sidecar_path)
+            .unwrap();
+        let (_camera, _controls, legacy_info, _events) =
+            DecodedEventFileCamera::open(&path).unwrap();
+        assert_eq!(legacy_info.metadata.driver_id, None);
+        assert_eq!(legacy_info.metadata.source_is_virtual, None);
+
+        fs::remove_file(&sidecar_path).unwrap();
+        let (_camera, _controls, missing_info, _events) =
+            DecodedEventFileCamera::open(&path).unwrap();
+        assert_eq!(missing_info.metadata.driver_id, None);
+        assert_eq!(missing_info.metadata.source_is_virtual, None);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

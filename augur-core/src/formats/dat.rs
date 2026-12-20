@@ -12,9 +12,14 @@ use super::{check_cancel, infer_geometry};
 const DAT_RECORD_BYTES: usize = 8;
 const DAT_CHUNK_BYTES: usize = 64 * 1024;
 const DAT_COORDINATE_LIMIT: u16 = 0x4000;
+const DAT_TIMESTAMP_MODULUS: u64 = 1_u64 << 32;
+const DAT_WRAP_DETECTION_THRESHOLD: u64 = 1_u64 << 31;
 
 pub struct DatEventWriter<W: Write> {
     writer: W,
+    width: u16,
+    height: u16,
+    previous_absolute_timestamp: Option<u64>,
     bytes_written: u64,
 }
 
@@ -38,6 +43,9 @@ impl<W: Write> DatEventWriter<W> {
         writer.write_all(&[12, 8])?;
         Ok(Self {
             writer,
+            width,
+            height,
+            previous_absolute_timestamp: None,
             bytes_written: header.len() as u64 + 2,
         })
     }
@@ -52,6 +60,55 @@ impl<W: Write> DatEventWriter<W> {
                 event.x, event.y
             )));
         }
+        if let Some(event) = events
+            .iter()
+            .find(|event| event.x >= self.width || event.y >= self.height)
+        {
+            return Err(CameraError::Config(format!(
+                "dat event coordinate ({},{}) is outside the declared sensor geometry {}x{}",
+                event.x, event.y, self.width, self.height
+            )));
+        }
+        let mut previous_timestamp = self.previous_absolute_timestamp;
+        for event in events {
+            if let Some(previous) = previous_timestamp {
+                if event.timestamp < previous {
+                    return Err(CameraError::Config(format!(
+                        "dat event timestamp {} regresses from previous absolute timestamp {previous}; DAT requires nondecreasing timestamps",
+                        event.timestamp
+                    )));
+                }
+                let gap = event.timestamp - previous;
+                if gap >= DAT_TIMESTAMP_MODULUS {
+                    return Err(CameraError::Config(format!(
+                        "dat event timestamp gap {gap} from {previous} to {} is not decodable unambiguously; consecutive events must be less than 2^32 us apart",
+                        event.timestamp
+                    )));
+                }
+
+                // With a nondecreasing gap below 2^32, a decreasing raw value
+                // represents exactly one wrap. This is precisely the reader's
+                // detection rule, so rejecting anything else makes the encoded
+                // absolute sequence exact rather than merely plausible.
+                let previous_raw = previous as u32;
+                let next_raw = event.timestamp as u32;
+                if next_raw < previous_raw
+                    && u64::from(previous_raw - next_raw) <= DAT_WRAP_DETECTION_THRESHOLD
+                {
+                    return Err(CameraError::Config(format!(
+                        "dat timestamp wrap from {previous} (raw {previous_raw}) to {} (raw {next_raw}) is ambiguous: raw decrease {} is <= 2^31, so the reader would not advance the epoch",
+                        event.timestamp,
+                        previous_raw - next_raw
+                    )));
+                }
+            } else if event.timestamp > u64::from(u32::MAX) {
+                return Err(CameraError::Config(format!(
+                    "first dat event timestamp {} exceeds u32::MAX; DAT cannot preserve an initial 32-bit epoch, so rebase the input timestamps before recording",
+                    event.timestamp
+                )));
+            }
+            previous_timestamp = Some(event.timestamp);
+        }
 
         let start_bytes = self.bytes_written;
         let mut record = [0_u8; DAT_RECORD_BYTES];
@@ -64,6 +121,7 @@ impl<W: Write> DatEventWriter<W> {
             self.writer.write_all(&record)?;
             self.bytes_written += record.len() as u64;
         }
+        self.previous_absolute_timestamp = previous_timestamp;
         Ok((self.bytes_written - start_bytes) as usize)
     }
 
@@ -223,6 +281,19 @@ pub(crate) fn parse_dat(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEv
 
     let (width, height) =
         infer_geometry(&events, explicit_width, explicit_height, path, "dat replay")?;
+    if let Some(event) = events
+        .iter()
+        .find(|event| event.x >= width || event.y >= height)
+    {
+        return Err(CameraError::Config(format!(
+            "dat replay file {} contains event coordinate ({},{}) outside the declared sensor geometry {}x{}",
+            path.display(),
+            event.x,
+            event.y,
+            width,
+            height
+        )));
+    }
     Ok((events, width, height))
 }
 
@@ -291,7 +362,107 @@ mod tests {
     }
 
     #[test]
-    fn writer_round_trips_geometry_polarity_multiple_batches_and_timestamp_wraparound() {
+    fn writer_rejects_an_initial_timestamp_epoch_above_32_bits() {
+        for timestamp in [(1_u64 << 32) + 100, 7 * (1_u64 << 32) + 123] {
+            let mut writer = DatEventWriter::new(Vec::new(), 640, 480).unwrap();
+            writer.write_events(&[]).unwrap();
+            let bytes_before = writer.bytes_written();
+            let error = writer
+                .write_events(&[CdEvent {
+                    timestamp,
+                    ..CdEvent::default()
+                }])
+                .expect_err("an initial epoch cannot be represented by DAT");
+            assert!(error.to_string().contains("first dat event timestamp"));
+            assert!(error.to_string().contains("initial 32-bit epoch"));
+            assert_eq!(writer.bytes_written(), bytes_before);
+        }
+    }
+
+    #[test]
+    fn writer_rejects_sparse_or_ambiguous_timestamp_sequences_atomically() {
+        let timestamped = |timestamp| CdEvent {
+            timestamp,
+            ..CdEvent::default()
+        };
+
+        let mut within_batch = DatEventWriter::new(Vec::new(), 640, 480).unwrap();
+        let header_bytes = within_batch.bytes_written();
+        let error = within_batch
+            .write_events(&[timestamped(100), timestamped((1_u64 << 32) + 50)])
+            .expect_err("a sparse wrap with a small raw decrease is ambiguous");
+        assert!(error.to_string().contains("ambiguous"));
+        assert_eq!(within_batch.bytes_written(), header_bytes);
+
+        let mut across_batches = DatEventWriter::new(Vec::new(), 640, 480).unwrap();
+        across_batches.write_events(&[timestamped(100)]).unwrap();
+        let accepted_bytes = across_batches.bytes_written();
+        let error = across_batches
+            .write_events(&[timestamped((1_u64 << 32) + 50)])
+            .expect_err("batch boundaries must not hide an ambiguous wrap");
+        assert!(error.to_string().contains("ambiguous"));
+        assert_eq!(across_batches.bytes_written(), accepted_bytes);
+        across_batches
+            .write_events(&[timestamped(101)])
+            .expect("a rejected batch must not advance the previous timestamp");
+
+        let error = across_batches
+            .write_events(&[timestamped(101 + (1_u64 << 32))])
+            .expect_err("a full 2^32 gap loses an epoch");
+        assert!(error.to_string().contains("gap"));
+        assert!(error.to_string().contains("less than 2^32"));
+        assert_eq!(across_batches.bytes_written(), accepted_bytes + 8);
+
+        let error = across_batches
+            .write_events(&[timestamped(100)])
+            .expect_err("absolute timestamp regressions are not representable");
+        assert!(error.to_string().contains("regresses"));
+        assert_eq!(across_batches.bytes_written(), accepted_bytes + 8);
+    }
+
+    #[test]
+    fn writer_validates_the_whole_batch_against_declared_geometry_before_writing() {
+        let mut writer = DatEventWriter::new(Vec::new(), 4, 3).unwrap();
+        writer
+            .write_events(&[CdEvent {
+                x: 3,
+                y: 2,
+                ..CdEvent::default()
+            }])
+            .expect("last valid coordinate");
+        let bytes_before = writer.bytes_written();
+        let error = writer
+            .write_events(&[
+                CdEvent {
+                    x: 1,
+                    y: 1,
+                    timestamp: 1,
+                    polarity: false,
+                },
+                CdEvent {
+                    x: 4,
+                    y: 0,
+                    timestamp: 2,
+                    polarity: false,
+                },
+            ])
+            .expect_err("first out-of-geometry x must fail the entire batch");
+        assert!(error.to_string().contains("declared sensor geometry 4x3"));
+        assert_eq!(writer.bytes_written(), bytes_before);
+
+        let error = writer
+            .write_events(&[CdEvent {
+                x: 0,
+                y: 3,
+                ..CdEvent::default()
+            }])
+            .expect_err("first out-of-geometry y must be rejected");
+        assert!(error.to_string().contains("declared sensor geometry 4x3"));
+        assert_eq!(writer.bytes_written(), bytes_before);
+    }
+
+    #[test]
+    fn writer_round_trips_geometry_polarity_multiple_batches_and_unambiguous_wraps() {
         let path = temp_dat("writer-round-trip");
         let input = [
             CdEvent {
@@ -309,15 +480,21 @@ mod tests {
             CdEvent {
                 x: 50,
                 y: 60,
-                timestamp: (1_u64 << 32) + 9,
+                timestamp: (1_u64 << 32) + u64::from(u32::MAX - 5),
                 polarity: true,
+            },
+            CdEvent {
+                x: 70,
+                y: 80,
+                timestamp: (2_u64 << 32) + 4,
+                polarity: false,
             },
         ];
         let mut bytes = Vec::new();
         {
             let mut writer = DatEventWriter::new(&mut bytes, 640, 480).unwrap();
             assert_eq!(writer.write_events(&input[..1]).unwrap(), 8);
-            assert_eq!(writer.write_events(&input[1..]).unwrap(), 16);
+            assert_eq!(writer.write_events(&input[1..]).unwrap(), 24);
             let expected_bytes = writer.bytes_written();
             assert_eq!(writer.finish().unwrap() as u64, expected_bytes);
         }
@@ -364,6 +541,24 @@ mod tests {
                 timestamp: (1_u64 << 32) + 4,
             }
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reader_rejects_coordinates_outside_declared_geometry() {
+        let path = temp_dat("outside-geometry");
+        let mut bytes =
+            b"% Data file containing CD events\n% Version 2\n% Width 2\n% Height 2\n".to_vec();
+        bytes.extend_from_slice(&[12, 8]);
+        bytes.extend_from_slice(&encode_dat_record(1, 1, 1, 1));
+        bytes.extend_from_slice(&encode_dat_record(2, 2, 0, 0));
+        fs::write(&path, bytes).unwrap();
+
+        let error = parse_dat(&path, &AtomicBool::new(false))
+            .expect_err("x == width and y == height are both invalid");
+        assert!(error
+            .to_string()
+            .contains("outside the declared sensor geometry 2x2"));
         fs::remove_file(path).unwrap();
     }
 

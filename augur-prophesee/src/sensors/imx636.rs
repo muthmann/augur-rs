@@ -781,6 +781,7 @@ impl PseeSensor for Imx636 {
             Some(BiasReadback {
                 current: self.read_bias_codes(transport)?,
                 factory_default: self.load_bias_defaults(transport)?,
+                ..BiasReadback::default()
             })
         } else {
             None

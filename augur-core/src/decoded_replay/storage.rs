@@ -16,6 +16,7 @@ use augur_event_types::{CompactEvent, EventChunk, FetchError};
 use super::*;
 
 const EAGER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const EAGER_ONLY_REPLAY_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const PAGE_EVENTS: usize = 16 * 1024;
 const CACHE_EVENTS: usize = 512 * 1024;
 const MAX_INDEX_ENTRIES: usize = 4096;
@@ -566,12 +567,7 @@ impl Backend {
                     + xs.len() * std::mem::size_of::<u16>()
                     + ys.len() * std::mem::size_of::<u16>()
                     + ps.len() * std::mem::size_of::<i8>()) as u64;
-                for (((raw_t, raw_x), raw_y), raw_p) in ts
-                    .into_iter()
-                    .zip(xs.into_iter())
-                    .zip(ys.into_iter())
-                    .zip(ps.into_iter())
-                {
+                for (((raw_t, raw_x), raw_y), raw_p) in ts.into_iter().zip(xs).zip(ys).zip(ps) {
                     let shifted = i128::from(raw_t) + i128::from(*t_offset);
                     let timestamp = u64::try_from(shifted).map_err(|_| {
                         CameraError::Config(format!(
@@ -663,6 +659,15 @@ fn open_with_limit(
     cancelled: &AtomicBool,
     eager_bytes: u64,
 ) -> Result<(DecodedEventData, u16, u16)> {
+    open_with_limits(path, cancelled, eager_bytes, EAGER_ONLY_REPLAY_FILE_BYTES)
+}
+
+fn open_with_limits(
+    path: &Path,
+    cancelled: &AtomicBool,
+    eager_bytes: u64,
+    eager_only_file_bytes: u64,
+) -> Result<(DecodedEventData, u16, u16)> {
     check_cancel(cancelled)?;
     let extension = replay_extension(path)?;
     #[cfg(feature = "hdf5")]
@@ -674,6 +679,16 @@ fn open_with_limit(
         return Err(CameraError::Config(
             "HDF5 replay support is not compiled in; rebuild with `--features hdf5`".into(),
         ));
+    }
+    if matches!(extension.as_str(), "dat" | "es" | "aedat4") {
+        let size = path.metadata()?.len();
+        if size > eager_only_file_bytes {
+            return Err(CameraError::Config(format!(
+                "{} replay file {} is {size} bytes, exceeding the eager replay limit of {eager_only_file_bytes} bytes (256 MiB in production); use a smaller or chunked input file until streaming replay is available",
+                extension.to_ascii_uppercase(),
+                path.display()
+            )));
+        }
     }
     match extension.as_str() {
         "dat" => {
@@ -1633,10 +1648,11 @@ mod tests {
             .unwrap()
             .write_scalar(&240_u32)
             .unwrap();
-        file.new_dataset_builder()
-            .with_data(&[t_offset])
+        file.new_dataset::<i64>()
             .shape(())
             .create("t_offset")
+            .unwrap()
+            .write_scalar(&t_offset)
             .unwrap();
         let group = file.create_group("events").unwrap();
         group
@@ -1764,6 +1780,21 @@ mod error_tests {
             assert_eq!(eager, backed);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn eager_only_formats_reject_files_above_the_configured_replay_limit() {
+        for extension in ["dat", "es", "aedat4"] {
+            let path = temp_path(extension);
+            std::fs::write(&path, [0_u8; 5]).unwrap();
+            let error = open_with_limits(&path, &AtomicBool::new(false), u64::MAX, 4)
+                .expect_err("five bytes exceed the four-byte test threshold");
+            assert!(matches!(&error, CameraError::Config(_)));
+            let message = error.to_string();
+            assert!(message.contains("eager replay limit"), "{message}");
+            assert!(message.contains("smaller or chunked input"), "{message}");
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
@@ -2036,6 +2067,7 @@ mod memory_measurements {
 mod hdf5_measurements {
     use super::super::tests::temp_path;
     use super::*;
+    use std::time::Instant;
 
     #[test]
     #[ignore = "release HDF5 measurement; AUGUR_HDF5_BENCH_CODEC=ecf requires plugin"]

@@ -2,7 +2,8 @@ use std::{collections::VecDeque, path::Path};
 
 use super::{decoder::*, event_source::*, stats::*, stream_loop::*, telemetry::*, *};
 use crate::camera::{
-    BiasCodes, BiasReadback, DeviceInfo, EventCamera, SensorMonitoring, SensorMonitoringSelection,
+    BiasCodes, BiasReadback, CameraCapabilities, CameraDescriptor, CameraStream, DeviceInfo,
+    EventCamera, OpenedCamera, SensorMonitoring, SensorMonitoringSelection,
 };
 use crate::metadata::{RecordingMetadata, RecordingSidecar};
 use augur_event_types::{CompactEvent, ExternalTriggerEvent, SensorGeometry};
@@ -385,6 +386,107 @@ fn batch_pipeline_records_es_and_dat_with_sidecars_and_round_trips_events() {
     }
 }
 
+struct CompletingBatchReader {
+    delivered: bool,
+    stopped: Arc<AtomicBool>,
+}
+
+impl EventBatchReader for CompletingBatchReader {
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+        out.clear();
+        if self.delivered {
+            return Ok(false);
+        }
+        self.delivered = true;
+        out.events.push(CompactEvent::new(2, 3, 125, 1));
+        Ok(true)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.stopped.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn finite_batch_reader_delivers_final_events_then_publishes_natural_completion() {
+    let path = decoded_recording_path("es");
+    let sidecar_path = recording_config_path(&path).expect("sidecar path");
+    let reader_stopped = Arc::new(AtomicBool::new(false));
+    let controller = spawn_batch_pipeline(
+        CompletingBatchReader {
+            delivered: false,
+            stopped: Arc::clone(&reader_stopped),
+        },
+        CameraConfig::default(),
+        PipelineOptions::for_recording(&path, SensorGeometry::new(640, 480)),
+    )
+    .expect("finite decoded recording starts");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controller.is_stopped() {
+        assert!(
+            Instant::now() < deadline,
+            "natural decoded EOF did not complete the controller"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(reader_stopped.load(Ordering::Relaxed));
+    let stats = controller
+        .shutdown_with_stats()
+        .expect("an already-completed recording finalizes normally");
+    assert_eq!(stats.events_total, 1);
+    assert_eq!(stats.recording_duration_us, Some(0));
+
+    let (recorded, _, _) = crate::formats::es::parse_es(&path, &AtomicBool::new(false))
+        .expect("final event was flushed before completion");
+    assert_eq!(
+        recorded,
+        vec![CdEvent {
+            x: 2,
+            y: 3,
+            timestamp: 125,
+            polarity: true,
+        }]
+    );
+    let sidecar: RecordingSidecar =
+        toml::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(sidecar.metadata.total_events, Some(1));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(sidecar_path).unwrap();
+}
+
+#[test]
+fn timestamp_regressions_do_not_zero_the_final_sidecar_duration() {
+    let path = decoded_recording_path("es");
+    let sidecar_path = recording_config_path(&path).expect("sidecar path");
+    let batches = [0, 1_000, 500]
+        .into_iter()
+        .map(|timestamp| EventBatch {
+            events: vec![CompactEvent::new(1, 1, timestamp, 1)],
+            triggers: Vec::new(),
+        })
+        .collect();
+    let controller = spawn_batch_pipeline(
+        FiniteBatchReader { batches },
+        CameraConfig::default(),
+        PipelineOptions::for_recording(&path, SensorGeometry::new(640, 480)),
+    )
+    .expect("decoded recording starts");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controller.is_stopped() {
+        assert!(Instant::now() < deadline, "finite reader did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let stats = controller.shutdown_with_stats().unwrap();
+    assert_eq!(stats.recording_duration_us, Some(1_000));
+    let sidecar: RecordingSidecar =
+        toml::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(sidecar.metadata.recording_duration_us, Some(1_000));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(sidecar_path).unwrap();
+}
+
 struct MonitoringBatchReader {
     diff_on: i32,
 }
@@ -406,6 +508,7 @@ impl EventBatchReader for MonitoringBatchReader {
                     diff_on: 100,
                     ..BiasCodes::default()
                 },
+                ..BiasReadback::default()
             }),
             ..SensorMonitoring::default()
         })
@@ -472,6 +575,216 @@ fn batch_pipeline_applies_tracked_settings_and_publishes_monitoring_generation()
     }
     assert_eq!(generation, 1);
     controller.shutdown().expect("batch preview shuts down");
+}
+
+struct NoBiasConfigurationReader {
+    monitoring: SensorMonitoring,
+    applied_rois: Arc<Mutex<Vec<crate::config::RoiConfig>>>,
+}
+
+impl EventBatchReader for NoBiasConfigurationReader {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        config.validate(64, 48)?;
+        self.applied_rois.lock().unwrap().push(config.roi);
+        Ok(())
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        Ok(self.monitoring.clone())
+    }
+
+    fn read_batch(&mut self, _out: &mut EventBatch) -> Result<bool> {
+        std::thread::sleep(Duration::from_millis(2));
+        Err(CameraError::Timeout("waiting for configuration".into()))
+    }
+}
+
+fn wait_for_applied_generation(
+    controller: &PipelineController,
+    generation: u64,
+    require_values: bool,
+) -> SensorMonitoringSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(snapshot) = controller.sensor_monitoring() {
+            if snapshot.applied_configuration_generation == generation
+                && (!require_values || !snapshot.values.is_empty())
+            {
+                return snapshot;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "configuration generation {generation} was not acknowledged"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_no_bias_roi_configuration_and_restore(monitoring: SensorMonitoring) {
+    let applied_rois = Arc::new(Mutex::new(Vec::new()));
+    let camera = OpenedCamera {
+        descriptor: CameraDescriptor {
+            driver_id: "no-bias-test".into(),
+            display_name: "No-bias test".into(),
+            device_id: "roi-only".into(),
+            info: DeviceInfo::default(),
+            capabilities: CameraCapabilities {
+                geometry: SensorGeometry::new(64, 48),
+                supports_roi: true,
+                ..CameraCapabilities::generic_unknown(SensorGeometry::new(64, 48))
+            },
+        },
+        stream: CameraStream::DecodedBatches {
+            reader: Box::new(NoBiasConfigurationReader {
+                monitoring: monitoring.clone(),
+                applied_rois: Arc::clone(&applied_rois),
+            }),
+            geometry: SensorGeometry::new(64, 48),
+        },
+    };
+    let full_frame = crate::config::RoiConfig::full_frame_for(64, 48);
+    let initial_config = CameraConfig {
+        roi: full_frame,
+        global: crate::config::GlobalSettingsConfig {
+            sensor_width: 64,
+            sensor_height: 48,
+            ..crate::config::GlobalSettingsConfig::default()
+        },
+        ..CameraConfig::default()
+    };
+    let controller = camera
+        .spawn_pipeline(
+            initial_config.clone(),
+            PipelineOptions::preview_only(64, 48),
+        )
+        .expect("decoded no-bias pipeline starts");
+    controller
+        .sensor_monitoring_needed
+        .store(true, Ordering::Relaxed);
+
+    let initial = wait_for_applied_generation(&controller, 0, !monitoring.is_empty());
+    assert_eq!(initial.bias_configuration_generation, 0);
+    assert!(initial.values.biases.is_none());
+    assert!(initial.age_s.is_finite());
+
+    let mut narrowed = initial_config.clone();
+    narrowed.roi = crate::config::RoiConfig {
+        x: 4,
+        y: 3,
+        width: 16,
+        height: 12,
+    };
+    let narrowed_generation = controller.try_apply_settings(narrowed.clone()).unwrap();
+    let acknowledged = wait_for_applied_generation(&controller, narrowed_generation, false);
+    assert_eq!(acknowledged.applied_configuration_generation, 1);
+    assert_eq!(acknowledged.bias_configuration_generation, 0);
+    assert!(acknowledged.values.biases.is_none());
+    assert_eq!(applied_rois.lock().unwrap().last(), Some(&narrowed.roi));
+
+    let restored_generation = controller.try_apply_settings(initial_config).unwrap();
+    let restored = wait_for_applied_generation(&controller, restored_generation, false);
+    assert_eq!(restored.applied_configuration_generation, 2);
+    assert_eq!(restored.bias_configuration_generation, 0);
+    assert!(restored.values.biases.is_none());
+    assert_eq!(applied_rois.lock().unwrap().last(), Some(&full_frame));
+    controller.shutdown().unwrap();
+}
+
+#[test]
+fn decoded_no_bias_roi_configuration_and_restore_acknowledge_empty_monitoring() {
+    assert_no_bias_roi_configuration_and_restore(SensorMonitoring::default());
+}
+
+#[test]
+fn decoded_no_bias_roi_configuration_and_restore_acknowledge_other_monitoring() {
+    assert_no_bias_roi_configuration_and_restore(SensorMonitoring {
+        temperature_c: Some(21.5),
+        illumination_lux: Some(42.0),
+        ..SensorMonitoring::default()
+    });
+}
+
+struct InlineNoBiasCamera {
+    applied_rois: Arc<Mutex<Vec<crate::config::RoiConfig>>>,
+}
+
+impl EventCamera for InlineNoBiasCamera {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        config.validate(64, 48)?;
+        self.applied_rois.lock().unwrap().push(config.roi);
+        Ok(())
+    }
+
+    fn start_streaming(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn stop_streaming(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        DeviceInfo::default()
+    }
+}
+
+impl PacketStreamCamera for InlineNoBiasCamera {
+    fn read_packet(&mut self, _buf: &mut [u8]) -> Result<usize> {
+        std::thread::sleep(Duration::from_millis(2));
+        Err(CameraError::Timeout(
+            "waiting for inline configuration".into(),
+        ))
+    }
+}
+
+#[test]
+fn inline_native_no_bias_configuration_acknowledges_initial_tracked_and_legacy_updates() {
+    let applied_rois = Arc::new(Mutex::new(Vec::new()));
+    let full_frame = crate::config::RoiConfig::full_frame_for(64, 48);
+    let initial_config = CameraConfig {
+        roi: full_frame,
+        global: crate::config::GlobalSettingsConfig {
+            sensor_width: 64,
+            sensor_height: 48,
+            ..crate::config::GlobalSettingsConfig::default()
+        },
+        ..CameraConfig::default()
+    };
+    let controller = spawn_pipeline(
+        InlineNoBiasCamera {
+            applied_rois: Arc::clone(&applied_rois),
+        },
+        Evt3CorePreviewDecoder::default(),
+        initial_config.clone(),
+        PipelineOptions::preview_only(64, 48),
+    )
+    .expect("inline native no-bias pipeline starts");
+
+    let initial = wait_for_applied_generation(&controller, 0, false);
+    assert!(initial.values.is_empty());
+    assert_eq!(initial.bias_configuration_generation, 0);
+    assert!(initial.age_s.is_finite());
+
+    let mut narrowed = initial_config.clone();
+    narrowed.roi = crate::config::RoiConfig {
+        x: 4,
+        y: 3,
+        width: 16,
+        height: 12,
+    };
+    let tracked_generation = controller.try_apply_settings(narrowed.clone()).unwrap();
+    let tracked = wait_for_applied_generation(&controller, tracked_generation, false);
+    assert!(tracked.values.is_empty());
+    assert_eq!(tracked.bias_configuration_generation, 0);
+    assert_eq!(applied_rois.lock().unwrap().last(), Some(&narrowed.roi));
+
+    controller.settings_tx.send(initial_config).unwrap();
+    let legacy = wait_for_applied_generation(&controller, tracked_generation + 1, false);
+    assert!(legacy.values.is_empty());
+    assert_eq!(legacy.bias_configuration_generation, 0);
+    assert_eq!(applied_rois.lock().unwrap().last(), Some(&full_frame));
+    controller.shutdown().unwrap();
 }
 
 #[test]
@@ -649,6 +962,18 @@ fn test_stats(start: Instant) -> PipelineStatsInner {
         last_trigger_at: None,
         recent_samples: VecDeque::new(),
     }
+}
+
+#[test]
+fn recording_duration_uses_the_global_timestamp_high_water() {
+    let start = Instant::now();
+    let mut stats = test_stats(start);
+    stats.record_event_timestamps(0, 0);
+    stats.record_event_timestamps(900, 1_000);
+    stats.record_event_timestamps(400, 500);
+
+    assert_eq!(stats.last_timestamp_us, Some(1_000));
+    assert_eq!(stats.snapshot_at(start).recording_duration_us, Some(1_000));
 }
 
 #[test]
@@ -1233,18 +1558,29 @@ fn evt3_header_writer_includes_metadata_lines() {
         system_id: Some("Prophesee EVK4".into()),
         serial_number: Some("00a1b2c3d4e5f678".into()),
         pixel_pitch_nm: Some(4_860.0),
+        driver_id: Some("simulated".into()),
+        source_is_virtual: Some(true),
         ..RecordingMetadata::default()
     };
     let mut encoded = Vec::new();
 
     write_evt3_header_lines(&mut encoded, 1280, 720, Some(&metadata)).expect("header must encode");
+    let path = decoded_recording_path("raw");
+    std::fs::write(&path, &encoded).unwrap();
     let header = String::from_utf8(encoded).expect("header must stay utf8");
 
     assert!(header.contains("% format EVT3;width=1280;height=720"));
     assert!(header.contains("% system_id Prophesee EVK4"));
     assert!(header.contains("% serial_number 00a1b2c3d4e5f678"));
     assert!(header.contains("% pixel_pitch_nm 4860"));
+    assert!(header.contains("% driver_id simulated"));
+    assert!(header.contains("% source_is_virtual true"));
     assert!(header.ends_with("% end\n"));
+
+    let (_camera, _controls, info) = crate::replay::RawFileCamera::open(&path).unwrap();
+    assert_eq!(info.metadata.driver_id.as_deref(), Some("simulated"));
+    assert_eq!(info.metadata.source_is_virtual, Some(true));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1739,6 +2075,7 @@ fn bias_reading(code: u8) -> SensorMonitoring {
         biases: Some(crate::camera::BiasReadback {
             current: codes,
             factory_default: codes,
+            ..crate::camera::BiasReadback::default()
         }),
         ..SensorMonitoring::default()
     }
@@ -1804,7 +2141,7 @@ fn monitoring_poll_publishes_and_then_rate_limits() {
 }
 
 #[test]
-fn monitoring_poll_drops_the_reading_once_nobody_asks() {
+fn monitoring_poll_drops_values_but_keeps_configuration_acknowledgement() {
     let mut camera = ScriptedMonitoringCamera::new(vec![Ok(dead_time_reading(6.0))]);
     let needed = AtomicBool::new(true);
     let state = Mutex::new(None);
@@ -1816,15 +2153,17 @@ fn monitoring_poll_drops_the_reading_once_nobody_asks() {
     needed.store(false, Ordering::Relaxed);
     poll_sensor_monitoring(&mut camera, &needed, &state, &mut last_poll, 0);
 
-    assert!(
-        state.lock().expect("state lock").is_none(),
-        "a closed consumer must not keep a reading that is no longer refreshed",
-    );
+    let guard = state.lock().expect("state lock");
+    let stored = guard
+        .as_ref()
+        .expect("configuration acknowledgement must survive consumer close");
+    assert!(stored.values.is_empty());
+    assert_eq!(stored.applied_configuration_generation, 0);
     assert!(last_poll.is_none());
 }
 
 #[test]
-fn monitoring_poll_publishes_nothing_for_a_source_without_monitoring() {
+fn monitoring_poll_publishes_configuration_ack_without_sensor_values() {
     let mut camera = ScriptedMonitoringCamera::new(vec![Ok(SensorMonitoring::default())]);
     let needed = AtomicBool::new(true);
     let state = Mutex::new(None);
@@ -1833,10 +2172,15 @@ fn monitoring_poll_publishes_nothing_for_a_source_without_monitoring() {
     poll_sensor_monitoring(&mut camera, &needed, &state, &mut last_poll, 3);
 
     assert_eq!(camera.calls, 1);
-    assert!(
-        state.lock().expect("state lock").is_none(),
-        "an all-None reading must not look like available live values",
-    );
+    let snapshot = state
+        .lock()
+        .expect("state lock")
+        .as_ref()
+        .expect("empty monitoring must retain the configuration acknowledgement")
+        .snapshot_at(Instant::now());
+    assert!(snapshot.values.is_empty());
+    assert_eq!(snapshot.applied_configuration_generation, 3);
+    assert_eq!(snapshot.bias_configuration_generation, 0);
 }
 
 #[test]
@@ -1888,9 +2232,14 @@ fn split_camera_publishes_monitoring_only_while_requested() {
     )
     .expect("pipeline must start");
 
-    // Nothing asked yet: the control thread must not publish anything.
+    // Nothing asked yet: only the configuration acknowledgement exists; no
+    // monitoring values are published until a consumer requests them.
     thread::sleep(Duration::from_millis(150));
-    assert!(controller.sensor_monitoring().is_none());
+    let initial = controller
+        .sensor_monitoring()
+        .expect("initial configuration acknowledgement");
+    assert!(initial.values.is_empty());
+    assert_eq!(initial.applied_configuration_generation, 0);
 
     controller
         .sensor_monitoring_needed
@@ -1899,7 +2248,9 @@ fn split_camera_publishes_monitoring_only_while_requested() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let snapshot = loop {
         if let Some(snapshot) = controller.sensor_monitoring() {
-            break snapshot;
+            if snapshot.values.pixel_dead_time_us.is_some() {
+                break snapshot;
+            }
         }
         assert!(
             Instant::now() < deadline,
@@ -1944,6 +2295,7 @@ fn monitoring_generation_advances_only_after_runtime_configure() {
         );
         thread::sleep(Duration::from_millis(10));
     };
+    assert_eq!(snapshot.applied_configuration_generation, generation);
     assert_eq!(
         snapshot
             .values
@@ -1993,6 +2345,7 @@ impl EventCamera for ConfigurationGenerationCamera {
             biases: Some(crate::camera::BiasReadback {
                 current,
                 factory_default: defaults,
+                ..crate::camera::BiasReadback::default()
             }),
             ..SensorMonitoring::default()
         })

@@ -310,7 +310,12 @@ impl PipelineStatsInner {
         last_timestamp_us: u64,
     ) {
         self.first_timestamp_us.get_or_insert(first_timestamp_us);
-        self.last_timestamp_us = Some(last_timestamp_us);
+        self.last_timestamp_us = Some(
+            self.last_timestamp_us
+                .map_or(last_timestamp_us, |high_water| {
+                    high_water.max(last_timestamp_us)
+                }),
+        );
     }
 
     pub(super) fn record_preview_frame_drop(&mut self) {

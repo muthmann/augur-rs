@@ -47,9 +47,9 @@ use stream_loop::{
 };
 use telemetry::{
     poll_sensor_monitoring, poll_sensor_monitoring_with, poll_sensor_telemetry,
-    poll_sensor_telemetry_with, prepare_sensor_telemetry_writer, run_sensor_telemetry_writer,
-    SensorMonitoringState, SensorTelemetrySample, SensorTelemetrySchedule,
-    SENSOR_TELEMETRY_QUEUE_CAPACITY,
+    poll_sensor_telemetry_with, prepare_sensor_telemetry_writer, record_applied_configuration,
+    run_sensor_telemetry_writer, SensorMonitoringState, SensorTelemetrySample,
+    SensorTelemetrySchedule, SENSOR_TELEMETRY_QUEUE_CAPACITY,
 };
 
 pub const BUF_SIZE: usize = 65_536;
@@ -483,11 +483,14 @@ where
                 "stream",
                 format!("initial batch stream configure failed: {err}"),
             );
+            drop(reader);
             if let Some(writer) = decoded_writer.take() {
                 finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
             }
+            stop_worker.store(true, Ordering::Relaxed);
             return;
         }
+        record_applied_configuration(monitoring_state.as_ref(), 0);
         if let Err(err) = reader.start() {
             report_pipeline_error(
                 &error_worker,
@@ -495,9 +498,11 @@ where
                 "stream",
                 format!("batch stream start failed: {err}"),
             );
+            drop(reader);
             if let Some(writer) = decoded_writer.take() {
                 finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
             }
+            stop_worker.store(true, Ordering::Relaxed);
             return;
         }
 
@@ -522,6 +527,7 @@ where
                     |config: &CameraConfig, generation: u64| match reader.configure(config) {
                         Ok(()) => {
                             configuration_generation = generation;
+                            record_applied_configuration(monitoring_state.as_ref(), generation);
                             if let Some(schedule) = telemetry_schedule.as_mut() {
                                 schedule.force_bias_readback();
                             }
@@ -609,6 +615,7 @@ where
         }
 
         accumulator.flush_eof(&[]);
+        drop(accumulator);
         if let Err(err) = reader.stop() {
             report_pipeline_error(
                 &error_worker,
@@ -617,9 +624,14 @@ where
                 format!("batch stream stop failed: {err}"),
             );
         }
+        drop(reader);
         if let Some(writer) = decoded_writer.take() {
             finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
         }
+        // Natural EOF is a completed recording, not merely an idle worker.
+        // Publish completion only after the final frame, reader, and writer
+        // have all been cleaned up so CLI hosts can finalize immediately.
+        stop_worker.store(true, Ordering::Relaxed);
     });
 
     Ok(PipelineController {
@@ -909,6 +921,7 @@ where
                     );
                     return;
                 }
+                record_applied_configuration(monitoring_state.as_ref(), 0);
                 if let Err(e) = camera.start_streaming() {
                     report_pipeline_error(
                         &error_control,
@@ -928,6 +941,10 @@ where
                             match camera.configure(&update.config) {
                                 Ok(()) => {
                                     configuration_generation = update.generation;
+                                    record_applied_configuration(
+                                        monitoring_state.as_ref(),
+                                        update.generation,
+                                    );
                                     // New bias codes are live now; include them
                                     // in the next telemetry poll.
                                     if let Some(schedule) = telemetry_schedule.as_mut() {
@@ -951,6 +968,10 @@ where
                                     configuration_generation = configuration_generation_counter
                                         .fetch_add(1, Ordering::Relaxed)
                                         .wrapping_add(1);
+                                    record_applied_configuration(
+                                        monitoring_state.as_ref(),
+                                        configuration_generation,
+                                    );
                                     if let Some(schedule) = telemetry_schedule.as_mut() {
                                         schedule.force_bias_readback();
                                     }
@@ -1009,6 +1030,8 @@ where
             initial_config,
             settings_rx,
             tracked_settings_rx,
+            monitoring_state: Arc::clone(&sensor_monitoring),
+            configuration_generation_counter: Arc::clone(&next_configuration_generation),
         }),
     };
 

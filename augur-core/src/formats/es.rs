@@ -18,6 +18,8 @@ const ES_ATIS_OVERFLOW_US: u64 = 0b0011_1111; // 63 us per tick
 
 pub struct EsEventWriter<W: Write> {
     writer: W,
+    width: u16,
+    height: u16,
     last_timestamp: u64,
     bytes_written: u64,
 }
@@ -39,12 +41,24 @@ impl<W: Write> EsEventWriter<W> {
 
         Ok(Self {
             writer,
+            width,
+            height,
             last_timestamp: 0,
             bytes_written: header.len() as u64,
         })
     }
 
     pub fn write_events(&mut self, events: &[CdEvent]) -> Result<usize> {
+        if let Some(event) = events
+            .iter()
+            .find(|event| event.x >= self.width || event.y >= self.height)
+        {
+            return Err(CameraError::Config(format!(
+                "es event coordinate ({},{}) is outside the declared sensor geometry {}x{}",
+                event.x, event.y, self.width, self.height
+            )));
+        }
+
         let start_bytes = self.bytes_written;
         let mut record = [0_u8; 5];
         for event in events {
@@ -177,9 +191,12 @@ pub(crate) fn parse_es(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEve
                 ))
             })?;
             timestamp = timestamp.saturating_add(delta_t);
+            let x = u16::from_le_bytes([coords[0], coords[1]]);
+            let y = u16::from_le_bytes([coords[2], coords[3]]);
+            validate_es_geometry(path, x, y, width, height)?;
             events.push(CdEvent {
-                x: u16::from_le_bytes([coords[0], coords[1]]),
-                y: u16::from_le_bytes([coords[2], coords[3]]),
+                x,
+                y,
                 polarity,
                 timestamp,
             });
@@ -205,10 +222,13 @@ pub(crate) fn parse_es(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEve
                 ))
             })?;
             timestamp = timestamp.saturating_add(delta_t);
+            let x = u16::from_le_bytes([coords[0], coords[1]]);
+            let y = u16::from_le_bytes([coords[2], coords[3]]);
+            validate_es_geometry(path, x, y, width, height)?;
             if !is_threshold_crossing {
                 events.push(CdEvent {
-                    x: u16::from_le_bytes([coords[0], coords[1]]),
-                    y: u16::from_le_bytes([coords[2], coords[3]]),
+                    x,
+                    y,
                     polarity,
                     timestamp,
                 });
@@ -217,6 +237,16 @@ pub(crate) fn parse_es(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEve
     }
 
     Ok((events, width, height))
+}
+
+fn validate_es_geometry(path: &Path, x: u16, y: u16, width: u16, height: u16) -> Result<()> {
+    if x >= width || y >= height {
+        return Err(CameraError::Config(format!(
+            "es replay file {} contains event coordinate ({x},{y}) outside the declared sensor geometry {width}x{height}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -297,6 +327,71 @@ mod tests {
         let mut expected = input;
         expected[4].timestamp = 1_000;
         assert_eq!(events, expected);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn writer_validates_the_whole_batch_against_declared_geometry_before_writing() {
+        let mut writer = EsEventWriter::new(Vec::new(), 4, 3).unwrap();
+        writer
+            .write_events(&[CdEvent {
+                x: 3,
+                y: 2,
+                ..CdEvent::default()
+            }])
+            .expect("last valid coordinate");
+        let bytes_before = writer.bytes_written();
+        let error = writer
+            .write_events(&[
+                CdEvent {
+                    x: 1,
+                    y: 1,
+                    timestamp: 1,
+                    polarity: false,
+                },
+                CdEvent {
+                    x: 0,
+                    y: 3,
+                    timestamp: 2,
+                    polarity: false,
+                },
+            ])
+            .expect_err("first out-of-geometry y must fail the entire batch");
+        assert!(error.to_string().contains("declared sensor geometry 4x3"));
+        assert_eq!(writer.bytes_written(), bytes_before);
+
+        let error = writer
+            .write_events(&[CdEvent {
+                x: 4,
+                y: 0,
+                ..CdEvent::default()
+            }])
+            .expect_err("first out-of-geometry x must be rejected");
+        assert!(error.to_string().contains("declared sensor geometry 4x3"));
+        assert_eq!(writer.bytes_written(), bytes_before);
+    }
+
+    #[test]
+    fn reader_rejects_coordinates_outside_declared_geometry() {
+        let path = temp_es("outside-geometry");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(ES_MAGIC);
+        bytes.extend_from_slice(&[2, 0, 0, ES_STREAM_DVS]);
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let error =
+            parse_es(&path, &AtomicBool::new(false)).expect_err("x == width must be rejected");
+        assert!(error
+            .to_string()
+            .contains("outside the declared sensor geometry 2x2"));
         fs::remove_file(path).unwrap();
     }
 

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 pub use augur_event_types::SensorGeometry;
@@ -35,24 +37,41 @@ pub struct BiasCodes {
 
 /// Bias registers read back from the sensor together with the per-unit
 /// factory defaults the configured offsets are relative to.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BiasReadback {
     /// Codes currently programmed on the sensor.
     pub current: BiasCodes,
     /// Factory-trimmed defaults, i.e. the codes that correspond to offset 0.
     pub factory_default: BiasCodes,
+    /// Vendor-neutral `(current, factory_default)` codes for keys other than
+    /// the five legacy IMX636 fields above. These entries are authoritative
+    /// regardless of `reported`.
+    pub additional: BTreeMap<String, (u8, u8)>,
+    /// Which legacy fields were actually present in a dynamic readback. An
+    /// empty set retains the native/legacy contract: all five fields are
+    /// reported. A nonempty set makes omitted legacy fields unavailable rather
+    /// than exposing their zero-initialized storage as real measurements.
+    pub reported: BTreeSet<String>,
 }
 
 impl BiasReadback {
     pub fn code_by_key(&self, key: &str) -> Option<(u8, u8)> {
         match key {
-            "diff_on" => Some((self.current.diff_on, self.factory_default.diff_on)),
-            "diff_off" => Some((self.current.diff_off, self.factory_default.diff_off)),
-            "fo" => Some((self.current.fo, self.factory_default.fo)),
-            "hpf" => Some((self.current.hpf, self.factory_default.hpf)),
-            "refr" => Some((self.current.refr, self.factory_default.refr)),
-            _ => None,
+            "diff_on" => {
+                self.legacy_code(key, (self.current.diff_on, self.factory_default.diff_on))
+            }
+            "diff_off" => {
+                self.legacy_code(key, (self.current.diff_off, self.factory_default.diff_off))
+            }
+            "fo" => self.legacy_code(key, (self.current.fo, self.factory_default.fo)),
+            "hpf" => self.legacy_code(key, (self.current.hpf, self.factory_default.hpf)),
+            "refr" => self.legacy_code(key, (self.current.refr, self.factory_default.refr)),
+            _ => self.additional.get(key).copied(),
         }
+    }
+
+    fn legacy_code(&self, key: &str, codes: (u8, u8)) -> Option<(u8, u8)> {
+        (self.reported.is_empty() || self.reported.contains(key)).then_some(codes)
     }
 }
 
@@ -62,7 +81,7 @@ impl BiasReadback {
 /// A `None` field means this sensor has no readback for that quantity — the
 /// GUI must not substitute a computed guess, because no vendor-documented
 /// mapping exists for the remaining biases.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SensorMonitoring {
     /// Measured pixel dead time, i.e. the refractory period: the minimum time
     /// between two events from one pixel. This is the absolute counterpart to
@@ -79,7 +98,7 @@ pub struct SensorMonitoring {
 impl SensorMonitoring {
     /// True when no field carries a reading, i.e. the sensor reported nothing.
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        self == &Self::default()
     }
 }
 
@@ -260,6 +279,20 @@ impl CameraCapabilities {
         max_height: u16,
     ) -> Result<()> {
         config.validate(max_width, max_height)?;
+
+        if !self.supports_roi && config.roi != RoiConfig::full_frame_for(max_width, max_height) {
+            return Err(CameraError::Config(
+                "a non-full-frame ROI is not supported by this camera".into(),
+            ));
+        }
+        if !self.pixel_mask.supported
+            && (!config.pixel_mask.masked_pixels.is_empty()
+                || config.pixel_mask.mask_file.is_some())
+        {
+            return Err(CameraError::Config(
+                "pixel masks are not supported by this camera".into(),
+            ));
+        }
 
         if self.pixel_mask.supported {
             if let Some(max_slots) = self.pixel_mask.max_slots {
@@ -529,7 +562,17 @@ impl OpenedCamera {
                 decoder,
                 write_evt3_header,
             } => {
-                if options.output_path.is_some() {
+                if let Some(path) = options.output_path.as_mut() {
+                    let raw_extension = path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("raw"));
+                    if !raw_extension {
+                        // This boundary owns native packet naming even for
+                        // non-CLI/GUI callers, and runs before any collision or
+                        // sidecar handling in the pipeline.
+                        path.set_extension("raw");
+                    }
                     options.write_evt3_header &= write_evt3_header;
                 }
                 crate::pipeline::spawn_pipeline(camera, decoder, initial_config, options)
@@ -740,6 +783,88 @@ mod tests {
         assert!(caps.validate_config(&bad_trigger).is_err());
     }
 
+    #[test]
+    fn capabilities_reject_unsupported_roi_and_inline_or_file_masks() {
+        let caps = CameraCapabilities::generic_unknown(SensorGeometry::new(64, 48));
+        let neutral = CameraConfig::for_capabilities(&caps);
+        caps.validate_config(&neutral)
+            .expect("full-frame ROI and an empty mask are neutral");
+
+        let mut narrowed_roi = neutral.clone();
+        narrowed_roi.roi.width = 63;
+        let error = caps
+            .validate_config(&narrowed_roi)
+            .expect_err("unsupported non-full-frame ROI");
+        assert!(error.to_string().contains("non-full-frame ROI"));
+
+        let mut inline_mask = neutral.clone();
+        inline_mask.pixel_mask.masked_pixels.push((1, 1));
+        let error = caps
+            .validate_config(&inline_mask)
+            .expect_err("unsupported inline mask");
+        assert!(error.to_string().contains("pixel masks are not supported"));
+
+        let mut file_mask = neutral;
+        file_mask.pixel_mask.mask_file = Some("mask.bin".into());
+        let error = caps
+            .validate_config(&file_mask)
+            .expect_err("unsupported file-backed mask");
+        assert!(error.to_string().contains("pixel masks are not supported"));
+    }
+
+    #[test]
+    fn bias_readback_preserves_additional_keys_without_mapping_them_to_legacy_fields() {
+        let readback = BiasReadback {
+            additional: BTreeMap::from([("gain".into(), (17, 9))]),
+            ..BiasReadback::default()
+        };
+        assert_eq!(readback.code_by_key("gain"), Some((17, 9)));
+        assert_eq!(readback.code_by_key("diff_on"), Some((0, 0)));
+        assert_eq!(readback.current.diff_on, 0);
+        assert_eq!(readback.current.diff_off, 0);
+        assert!(!SensorMonitoring {
+            biases: Some(readback),
+            ..SensorMonitoring::default()
+        }
+        .is_empty());
+    }
+
+    #[test]
+    fn bias_readback_reported_distinguishes_unavailable_legacy_fields() {
+        let readback = BiasReadback {
+            current: BiasCodes {
+                diff_on: 11,
+                diff_off: 22,
+                fo: 33,
+                hpf: 44,
+                refr: 55,
+            },
+            factory_default: BiasCodes {
+                diff_on: 1,
+                diff_off: 2,
+                fo: 3,
+                hpf: 4,
+                refr: 5,
+            },
+            additional: BTreeMap::from([("gain".into(), (17, 9))]),
+            reported: BTreeSet::from(["diff_on".into()]),
+        };
+
+        assert_eq!(readback.code_by_key("diff_on"), Some((11, 1)));
+        for omitted in ["diff_off", "fo", "hpf", "refr"] {
+            assert_eq!(readback.code_by_key(omitted), None, "{omitted}");
+        }
+        assert_eq!(readback.code_by_key("gain"), Some((17, 9)));
+
+        let legacy = BiasReadback {
+            current: readback.current,
+            factory_default: readback.factory_default,
+            ..BiasReadback::default()
+        };
+        assert!(legacy.reported.is_empty());
+        assert_eq!(legacy.code_by_key("refr"), Some((55, 5)));
+    }
+
     struct MockPacketCamera;
     impl EventCamera for MockPacketCamera {
         fn configure(&mut self, _config: &CameraConfig) -> Result<()> {
@@ -862,6 +987,60 @@ mod tests {
                 },
             })
         }
+    }
+
+    #[test]
+    fn opened_camera_normalizes_native_decoded_extensions_before_output_creation() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for extension in ["es", "dat", "ES", "aedat4", "csv", "h5", "unknown"] {
+            let requested = std::env::temp_dir().join(format!(
+                "augur-native-recording-boundary-{}-{nanos}.{extension}",
+                std::process::id()
+            ));
+            std::fs::write(&requested, b"keep decoded-name collision").unwrap();
+            let camera = MockPacketDriver.open(None).unwrap();
+            let config = CameraConfig::for_capabilities(camera.capabilities());
+            let controller = camera
+                .spawn_pipeline(config, PipelineOptions::new(&requested))
+                .expect("native recording must target the normalized .raw path");
+            controller.shutdown().unwrap();
+
+            let normalized = requested.with_extension("raw");
+            assert!(normalized.exists());
+            assert_eq!(
+                std::fs::read(&requested).unwrap(),
+                b"keep decoded-name collision"
+            );
+            std::fs::remove_file(&normalized).unwrap();
+            std::fs::remove_file(normalized.with_extension("toml")).unwrap();
+            std::fs::remove_file(requested).unwrap();
+        }
+    }
+
+    #[test]
+    fn opened_camera_preserves_decoded_event_extensions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output = std::env::temp_dir().join(format!(
+            "augur-decoded-recording-boundary-{}-{nanos}.es",
+            std::process::id()
+        ));
+        let camera = MockBatchDriver.open(None).unwrap();
+        let config = CameraConfig::for_capabilities(camera.capabilities());
+        let controller = camera
+            .spawn_pipeline(config, PipelineOptions::new(&output))
+            .expect("decoded .es recording must remain decoded");
+        controller.shutdown().unwrap();
+
+        assert!(output.exists());
+        assert!(!output.with_extension("raw").exists());
+        std::fs::remove_file(&output).unwrap();
+        std::fs::remove_file(output.with_extension("toml")).unwrap();
     }
 
     #[test]
