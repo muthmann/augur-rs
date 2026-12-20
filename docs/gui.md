@@ -17,7 +17,7 @@ A single menu bar row at the top of the window:
 | Menu | Contents |
 |---|---|
 | `File` | Output path/browse, Open Replay, Save/Load Config, Named Profiles, Close Replay, Export TIFF Stack during replay |
-| `Camera` | Probe Camera, Use Simulated Camera, Preview, Record, Stop, Apply Settings; replay mode adds Play/Pause, Restart, and Speed selection |
+| `Camera` | Probe Camera, dynamically registered Hardware drivers and Virtual / plugin sources, Preview, Record, Stop, Apply Settings; replay mode adds Play/Pause, Restart, and Speed selection |
 | `Settings` | Pixel scale, sensor geometry, Acq time, EventStore budget, and advanced preview / point-cloud / disk-writer controls |
 | `View` | Freeze live views, toggle Settings/Analysis panels and the scale bar, open plugin views, toggle Dark Mode, switch investigation layout (2D / Split / 3D) |
 | `Tools` | Listen for Python Events or stop the active Python ingress listener |
@@ -29,7 +29,7 @@ The right side of the menu bar shows the investigation layout selector (`2D` / `
 
 ### Hardware-Free Live Preview
 
-While idle, choose `Camera -> Use Simulated Camera` to select the built-in **Simulated Event Camera**, then choose `Camera -> Preview`. It generates a `640x480` synthetic stream with moving edges, an orbiting spot, and sparse background noise. The normal preview, investigation workspace, and plugin analysis paths are available without hardware. GUI recording is disabled for virtual drivers.
+While idle, choose `Camera -> Virtual / plugin sources -> Simulated Event Camera (simulated)` to select the built-in simulator, then choose `Camera -> Preview`. The Camera menu is generated from the registered drivers, so discovered camera-source plugins appear in the same dynamic groups. The simulator generates a `640x480` synthetic stream with moving edges, an orbiting spot, and sparse background noise. Preview, investigation, plugin analysis, and recording work without hardware. Set an output such as `captures/simulated.es` and choose `Camera -> Record` to write Event Stream v2.0 DVS plus a `.toml` sidecar.
 
 ---
 
@@ -223,6 +223,9 @@ Opening a replay file starts a preview-only pipeline:
 - `.aedat4` supports iniVation DV AEDAT 4.0 event streams with no compression or LZ4 compression; ZSTD-compressed AEDAT 4.0 is not supported
 - optional HDF5 replay accepts both Prophesee compound `CD/events` datasets and Open Neuromorphic/DSEC columnar `events/{t,x,y,p}` datasets
 - all formats share the same transport controls, plugin path, and preview rendering
+- DAT, ES, and AEDAT4 replay is currently eager and rejects input files above 256 MiB until file-backed replay is available; large CSV, BIN, NPY, and HDF5 inputs use bounded file-backed replay
+- AEDAT4 also enforces cumulative decoded-length and vector-capacity limits in addition to its compressed-input limit, preventing highly compressible files from bypassing memory bounds
+- replay uses recorded `driver_id` / `source_is_virtual` provenance from RAW headers or decoded companion sidecars, never the currently selected live camera; missing legacy provenance remains unknown
 - the full investigation workspace (2D, Split, 3D layouts) is available during replay
 - raw EVT3 replay also restores recorded device identity, firmware, serial, and pixel-pitch metadata from the file header
 
@@ -290,7 +293,7 @@ In 3D-only layout, the scroll area switches to point-cloud metrics instead of 2D
 
 ## External Tools And Plugins
 
-ImageJ/Fiji streaming is **not a built-in GUI menu or tool** in v3.0. It is distributed separately as an external ABI v7 showcase plugin. Install the plugin's `plugin.toml` and platform library under `~/.augur/plugins/`, then use `Plugins -> Scan for New Plugins` or restart AugurRS. Connection and ImageJ-side setup instructions belong to that plugin's own distribution; there is no `Tools -> Stream to ImageJ...` menu in the host.
+ImageJ/Fiji streaming is **not a built-in GUI menu or tool** in v3.0. An external ABI v7 showcase implementation exists, but public distribution is still pending and there is currently no public download link. Once it is published, follow that project's actual installation and ImageJ-side setup instructions; the generic host installation location is a dedicated `plugin.toml` plus platform library directory under `~/.augur/plugins/`. There is no `Tools -> Stream to ImageJ...` menu in the host.
 
 The built-in `Tools` menu is reserved for **Python Event Ingress**. Choose `Tools -> Listen for Python Events…` to accept finite NumPy event datasets published by the host-owned `augur_events` client. It accepts structured arrays produced by `faery`, `tonic`, and `expelliarmus`, as well as mappings or objects exposing event fields. See [Python Event Ingress](./features/python-event-ingress.md).
 
@@ -316,6 +319,7 @@ Status, warning, and error labels adapt to the active GUI theme.
 - EventStore budget and live preview/point-cloud cadence update immediately from the `Settings` menu, which now shows those cadences in Hz instead of milliseconds; replay auto-derives its active 2D display cadence from speed and acquisition time
 - preview histogram work stays bounded even when a frame contains very large per-pixel counts, and
   time-surface mode reuses one cached decay pass for both the image and histogram views
+- natural EOF from a finite decoded source preserves the final visible pixels and consumes the final plugin analysis before recording finalization and the return to Idle
 - output path editing is disabled during active recording and replay
 - the camera/replay status line below the toolbar shows the current session state
 - the stats area also shows per-frame `ON % | OFF %` plus the event count for the latest preview frame

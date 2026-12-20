@@ -4,9 +4,9 @@ A standalone, domain-neutral Rust plugin using Augur's ABI v7 `Plugin` API. The 
 
 ## 1. Create your repository
 
-Copy this `templates/plugin-repo` directory into a new standalone GitHub repository (public or private), or clone your copy locally. Rename the package, library, plugin ID, and asset prefix together when turning the example into your own plugin.
+Copy this `templates/plugin-repo` directory into a new standalone GitHub repository (public or private), or clone your copy locally. Rename the package, library, plugin ID, manifest `library`/`asset_prefix`, and `PLUGIN_ASSET_PREFIX` in the release workflow together when turning the example into your own plugin.
 
-The dependency pins `augur-plugin-api` to the Augur `v3.0.0` tag. For local API development, replace the git dependency in `Cargo.toml` with the commented path dependency and adjust its path to your Augur checkout. Keep the API version compatible with the host's plugin ABI.
+The git dependency on Augur's `v3.0.0` tag is a **release-time requirement**: that tag must exist and contain an ABI-compatible `augur-plugin-api` before the template's released workflow can resolve and publish against it. For current-source development and host CI, replace the git dependency in `Cargo.toml` with a path dependency to the current Augur checkout (the commented entry shows the shape). Keep the API version compatible with the host's plugin ABI.
 
 Run the example tests with:
 
@@ -54,7 +54,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The included workflow builds Linux x86_64, universal macOS (ad-hoc signed), and Windows x86_64 libraries. It publishes these assets plus `template_plugin-plugin.toml` and a mandatory `SHA256SUMS` file to the tag's GitHub release. The workflow rejects tags whose versions do not match both manifests. You can also run it manually without publishing, or supply an existing `vX.Y.Z` tag and enable publishing.
+The included workflow builds Linux x86_64, universal macOS (ad-hoc signed), and Windows x86_64 libraries. It publishes these assets plus `template_plugin-plugin.toml` and a mandatory `SHA256SUMS` file to the tag's GitHub release. The workflow rejects tags whose versions do not match both manifests and rejects semantic prereleases such as `v0.2.0-rc.1`, because the Augur updater offers only stable semantic versions. You can run it manually without publishing on a branch. Manual publishing requires an existing, valid `vX.Y.Z` tag (with optional semantic build metadata) that matches both manifests; setting `publish=true` without that tag fails before upload.
 
 ## 4. Update private-repository plugins
 

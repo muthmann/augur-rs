@@ -64,7 +64,7 @@ def publish_events(
     y: Any = None,
     p: Any = None,
     t: Any = None,
-    geometry: tuple[int, int] | None = None,
+    geometry: tuple[int, int] | tuple[int, int, int] | None = None,
     name: str | None = None,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
@@ -140,7 +140,7 @@ class AugurSession:
         y: Any = None,
         p: Any = None,
         t: Any = None,
-        geometry: tuple[int, int] | None = None,
+        geometry: tuple[int, int] | tuple[int, int, int] | None = None,
         name: str | None = None,
         time_unit: str = "us",
         chunk_events: int = DEFAULT_CHUNK_EVENTS,
@@ -442,8 +442,13 @@ def _convert_timestamps_to_us(
                 raise ValueError("t contains non-finite timestamps")
             if np.any(t_arr < 0.0):
                 raise ValueError("t contains negative timestamps")
-            scaled = np.rint(t_arr * 1_000_000.0)
-            if validate and np.any(scaled > float(u64_max)):
+            # float(u64_max) rounds to 2**64, so compare against the first
+            # unrepresentable value instead of the rounded integer maximum.
+            # Suppress NumPy's multiplication warning here: the explicit checks
+            # below report the same overflow without attempting an invalid cast.
+            with np.errstate(over="ignore", invalid="ignore"):
+                scaled = np.rint(t_arr * 1_000_000.0)
+            if not np.all(np.isfinite(scaled)) or np.any(scaled >= 2.0**64):
                 raise ValueError("t overflows uint64 microseconds")
             return scaled.astype(np.uint64)
         _validate_integer_dtype("t", t_arr)

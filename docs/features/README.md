@@ -48,7 +48,7 @@ See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the ABI v7 int
 - [Investigation Table Trustworthiness](./investigation-table-trustworthiness.md) — declarative TableV1 provenance/display metadata, summary card, paginated TableWindow, auto-seek on row selection
 - [Clickable 2D Overlays And Row Inspection](./investigation-clickable-overlays.md) — marker `source_row`, linked row selection, metadata-driven inspector, cross-span persistence
 - [Investigation Action Requests](./investigation-action-requests.md) — plugin-declared dataset/row/cluster actions, host-rendered modal, request delivery, and retirement
-- [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md) — host-owned histogram/colormap/measurement/annotation/scale-bar tools, shared LUTs, and the v3.0 extraction of ImageJ/Fiji streaming into an external ABI v7 showcase plugin
+- [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md) — host-owned histogram/colormap/measurement/annotation/scale-bar tools, shared LUTs, and the external ABI v7 ImageJ/Fiji showcase implementation (public distribution pending)
 - [Reusable Viewer Widget](./reusable-viewer-widget.md) — one shared central viewer component for the main window and popup host
 - [Viewer Toolbar And Status Layout](./viewer-toolbar-and-status-layout.md) — consistent toolbar/display-strip/footer structure across the 2D and 3D viewers
 - [Built-In Hotpixel Detection](./built-in-hotpixel-detection.md) — host-owned hotpixel detection, overlays, and DEM-mask copy flow

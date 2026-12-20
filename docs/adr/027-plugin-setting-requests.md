@@ -2,7 +2,12 @@
 
 ## Status
 
-Accepted (2026-07-20), implemented with dynamic plugin ABI v6.
+Accepted (2026-07-20), implemented with dynamic plugin ABI v6. Superseded in
+part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md): the separate
+GUI instance, `UiMirror`/`LiveWorker` runtime roles, and ABI v6 statements below
+are historical. ABI v7 routes services to the single worker-owned instance and
+uses `ExecutionContext` for effects gating. The semantic-service decision itself
+remains relevant.
 
 ## Context
 

@@ -75,7 +75,7 @@ For a plugin-owned recording started from Preview and stopped by that plugin, th
 
 `HostCommand::RestoreCameraConfiguration` returns to the configuration captured before the owning plugin's session. Only that owner may restore it, and only the owner may start a recording against the confirmed session configuration.
 
-The host normalizes bounded global values and resolves file-backed pixel masks before hashing, applying, returning, or recording a snapshot. Confirmation is tied to the control-thread configuration generation and a fresh sensor readback, so an older sample cannot confirm new settings. `CameraConfigurationApplied` includes the resolved snapshot, `CameraConfigurationProvenanceV1`, `SensorBiasReadbackV1`, and `readback_age_s`.
+The host normalizes bounded global values and resolves file-backed pixel masks before hashing, applying, returning, or recording a snapshot. `applied_configuration_generation` independently acknowledges the applied control-thread configuration, including for sources with no biases or empty monitoring. `bias_configuration_generation` is specific to bias readback: when biases exist, a fresh readback from that generation must confirm them, so an older sample cannot confirm new settings. `CameraConfigurationApplied` includes the resolved snapshot, `CameraConfigurationProvenanceV1`, `SensorBiasReadbackV1`, and `readback_age_s`.
 
 During apply, rollback, restore, or a confirmed session, operator camera edits, manual capture transitions, plugin enable/disable, reload, and rescan are locked. Later applies by the same owner update the session without losing the original restore point. Restore failures keep ownership so the plugin can expose a retryable recovery state.
 

@@ -2,7 +2,11 @@
 
 ## Status
 
-Accepted
+Accepted. Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md):
+the host-owned ImageJ `ExternalTool` bridge, chip/dialog accounting, and
+`throughput()` implementor requirement below are historical. The external ABI v7
+showcase owns any current transport/drop reporting. The other measurement and
+presentation provenance decisions remain in force.
 
 ## Context
 

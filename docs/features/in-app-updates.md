@@ -55,7 +55,7 @@ augur update --yes          # same, without the confirmation prompt
 | No unverified payload | A release without `SHA256SUMS`, an asset with no entry in it, or a digest mismatch aborts and deletes the download. There is no "install anyway". |
 | No update mid-acquisition | Blocked while a recording or an analysis run is active, with the reason shown. |
 | No writing where it does not belong | A source build, an extracted tarball, or an install location this user cannot write to reports why and links the release page. Nothing is downloaded first. |
-| No prereleases | Drafts and prereleases are skipped, even if the feed offers one. |
+| No prereleases | Application updates reject drafts, GitHub-marked prereleases, and semantic prerelease versions such as `v3.1.0-rc.1`, even when GitHub reports `prerelease=false`. |
 
 ## How An Update Is Applied
 
@@ -101,6 +101,12 @@ rustls) — the app has no async runtime and should not grow one to fetch a JSON
 | `install.rs` | Per-platform apply, and the pre-flight check for whether this copy can be replaced at all. |
 
 Public surface: `check`, `download`, `apply`, `discard`, `install_kind`, `releases_url`.
+
+Plugin updates use the same shared HTTP hardening: response, read-stall, and
+overall-operation deadlines plus enforced download sizes. Checksum/manifest text
+is capped at 1 MiB and plugin assets at 512 MiB. See
+[Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md#verification-and-version-policy)
+for the plugin-specific asset and verification contract.
 
 ## Limits
 

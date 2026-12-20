@@ -72,12 +72,13 @@ Flags:
 
 ## `record`
 
-Record a camera stream to `<OUTPUT>`. For an EVK4, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. Decoded sources, including the simulated camera and camera-source plugins, default to `.es`; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`.
+Record a camera stream to `<OUTPUT>`. For an EVK4, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. For native-packet requests, every extension other than `.raw` (matched case-insensitively) is normalized to `.raw`, including at the core `OpenedCamera` recording boundary. Decoded sources, including the simulated camera and camera-source plugins, default to `.es`; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`. DAT rejects a first timestamp above `u32::MAX`, later timestamp decreases, and ambiguous sparse wraps or gaps of at least `2^32` µs that cannot round-trip; choose ES for arbitrary absolute timestamp epochs or timelines with such gaps.
 
 ```bash
 augur record captures/session.raw
 augur record captures/session.raw --config augur.toml --duration-s 30
 augur record captures/session.raw --driver prophesee-evk4 --device <DEVICE_ID>
+augur record captures/simulated.es --driver simulated --duration-s 10
 augur record captures/session.raw --experiment-id exp-42 --operator "Ada Lovelace" --notes "baseline"
 ```
 
@@ -86,12 +87,12 @@ Flags:
 - `--config <PATH>` loads the camera configuration; otherwise defaults appropriate to the opened camera are used.
 - `--plugins-dir <DIR>` loads camera-source plugins from an explicit existing directory instead of the default plugin directory.
 - `--driver <ID>` and `--device <ID>` select the camera as described above.
-- `--duration-s <SECONDS>` stops automatically after the requested whole-second duration. Without it, recording continues until `Ctrl+C`.
+- `--duration-s <SECONDS>` stops automatically after the requested whole-second duration. Without it, recording continues until natural source EOF or `Ctrl+C`.
 - `--experiment-id <ID>` stores a lab or notebook reference in the sidecar metadata.
 - `--operator <NAME>` stores who ran the recording.
 - `--notes <TEXT>` stores free-form recording notes.
 
-During recording, the CLI prints throughput, elapsed time, written data, and writer statistics once per second. Shutdown reports final writer and buffer statistics and warns when host buffer starvation may have caused event gaps.
+During recording, the CLI prints throughput, elapsed time, written data, and writer statistics once per second. Natural EOF from a finite decoded source finalizes the writer and sidecar and exits normally. Shutdown reports final writer and buffer statistics and warns when host buffer starvation may have caused event gaps.
 
 ## `analyze`
 

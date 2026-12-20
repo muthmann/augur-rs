@@ -54,7 +54,7 @@ A single menu-bar row contains **File**, **Analysis**, **Camera**, **Settings**,
 - **Plugins** — **Plugin Manager…**, **Scan for New Plugins**, and **Open Plugins Folder**.
 - **Help** — version, application updates, documentation, and issue reporting.
 
-The right side contains the **2D / Split / 3D** layout selector, current camera/session status, and Python ingress status when active. In v3.0 there is no built-in ImageJ action or ImageJ bridge status. ImageJ/Fiji streaming is an external ABI v7 showcase plugin installed and managed through the generic plugin system; see [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md).
+The right side contains the **2D / Split / 3D** layout selector, current camera/session status, and Python ingress status when active. In v3.0 there is no built-in ImageJ action or ImageJ bridge status. An external ABI v7 ImageJ/Fiji showcase implementation exists, but public distribution is still pending; once published, it will be installed and managed through the generic plugin system. See [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md).
 
 ## Replay Transport Bar
 

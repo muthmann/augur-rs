@@ -31,11 +31,11 @@ token_env = "AUGUR_PLUGIN_GITHUB_TOKEN"
 
 Keep `version` in `plugin.toml`, the Rust package version, and the release tag in sync. Augur compares the installed manifest version with the release tag as semantic versions; a `v` prefix on the release tag is accepted.
 
-The standalone [plugin repository template](../../templates/plugin-repo/README.md) contains an ABI v7 example, this manifest configuration, local-install instructions, and a release workflow. Its [`release-plugins.yml`](../../templates/plugin-repo/.github/workflows/release-plugins.yml) builds Linux x86_64, universal macOS, and Windows x86_64 libraries, publishes `template_plugin-plugin.toml`, and generates `SHA256SUMS`. It rejects a tag whose version does not match both `Cargo.toml` and `plugin.toml`.
+The standalone [plugin repository template](../../templates/plugin-repo/README.md) contains an ABI v7 example, this manifest configuration, local-install instructions, and a release workflow. Its [`release-plugins.yml`](../../templates/plugin-repo/.github/workflows/release-plugins.yml) builds Linux x86_64, universal macOS, and Windows x86_64 libraries, publishes `template_plugin-plugin.toml`, and generates `SHA256SUMS`. It rejects semantic prereleases and tags whose versions do not match both `Cargo.toml` and `plugin.toml`; manual publishing also requires a valid `v...` tag.
 
 ## Release asset contract
 
-Asset resolution is implemented by `augur-update/src/plugins.rs`. A release must be non-draft and non-prerelease, have a readable semantic-version tag, provide a library for the current target, and include `SHA256SUMS`.
+Asset resolution is implemented by `augur-update/src/plugins.rs`. A release must be non-draft and non-prerelease, have a readable **stable** semantic-version tag, provide a library for the current target, and include `SHA256SUMS`. Semantic prereleases such as `v1.1.0-rc.1` are rejected even when GitHub incorrectly marks the release as stable (`prerelease=false`).
 
 ### Platform tags and extensions
 
@@ -70,7 +70,10 @@ The prefix-qualified name takes precedence. If no manifest asset exists, Augur p
 ### Verification and version policy
 
 - `SHA256SUMS` is mandatory, even when the release has a matching library.
+- Checksum and optional manifest text responses are capped at **1 MiB** each; larger responses are rejected rather than read without a bound.
+- Plugin library assets are capped at **512 MiB** each; the tighter 1 MiB text cap above applies to manifests. Advertised-size checks and streamed-read limits reject oversized or length-mismatched downloads.
 - Every downloaded library and optional manifest must have an entry in `SHA256SUMS`. Augur checks for the entry before downloading and verifies the downloaded file's SHA-256 digest before staging it.
+- HTTP operations have response, read-stall, and overall-operation deadlines in addition to connection timeouts. Size and deadline failures discard staging state instead of hanging indefinitely or accepting a partial asset.
 - Asset names must be plain file names, not paths.
 - Only a release version strictly greater than the installed version is offered. Equal versions are not reinstalled and older releases are never offered as downgrades.
 - Downloads are staged in a temporary directory. Installation uses sibling temporary files and atomic replacement; the staging directory is discarded after success or failure.

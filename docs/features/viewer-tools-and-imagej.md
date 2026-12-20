@@ -4,7 +4,7 @@
 
 In AugurRS v3.0, the general-purpose 2D inspection tools remain host-owned in `augur-gui`: pixel probing, histogram-based contrast, line profiles, ruler measurements, software annotations and ROI statistics, preview colormaps, and the scale bar. These tools are part of the recorder/investigation workspace, not runtime plugins.
 
-The ImageJ/Fiji streaming bridge has been extracted from `augur-gui` into an **external ABI v7 showcase plugin**. The host no longer contains the built-in `Tools -> Stream to ImageJ...` action, `augur-gui/src/external_tools/imagej.rs`, or `augur-gui/imagej-plugin/`. ImageJ-compatible LUT tables are visualization resources shared by the host; they do not imply that the ImageJ transport is still built in.
+The ImageJ/Fiji streaming bridge has been extracted from `augur-gui` into an **external ABI v7 showcase implementation**. That implementation exists, but public distribution is still pending and there is currently no public download link. The host no longer contains the built-in `Tools -> Stream to ImageJ...` action, `augur-gui/src/external_tools/imagej.rs`, or `augur-gui/imagej-plugin/`. ImageJ-compatible LUT tables are visualization resources shared by the host; they do not imply that the ImageJ transport is still built in.
 
 ## Host-Owned Viewer Tools
 
@@ -26,12 +26,13 @@ These inspection aids do not add camera-specific behavior to `augur-core`. Plugi
 
 ## External ImageJ/Fiji Showcase Plugin
 
-ImageJ/Fiji interoperability now follows the same independent-plugin boundary as other domain workflows:
+ImageJ/Fiji interoperability now follows the same independent-plugin boundary as other domain workflows. The implementation has been validated locally, but it is not yet publicly distributed, so Augur does not currently provide a supported ImageJ installation procedure or repository URL.
 
-1. Obtain the external showcase plugin and its ImageJ-side instructions from that plugin's own distribution.
-2. Install its `plugin.toml` and platform library in a dedicated subdirectory under `~/.augur/plugins/`.
-3. Restart AugurRS or choose **Plugins → Scan for New Plugins**.
-4. Enable and configure it through the generic plugin UI it provides.
+After public release, use the project's own instructions to obtain compatible artifacts. The generic host-side flow will be:
+
+1. Install its `plugin.toml` and platform library in a dedicated subdirectory under `~/.augur/plugins/`.
+2. Restart AugurRS or choose **Plugins → Scan for New Plugins**.
+3. Enable and configure it through the generic plugin UI it provides.
 
 There is no host-owned ImageJ connection dialog, bundled `AugurBridge_.jar`, ImageJ status chip, or `Tools -> Stream to ImageJ...` menu in v3.0. Connection setup, any ImageJ-side companion artifact, streaming presentation, and transport/drop accounting belong to the external showcase project and must be verified against that project's documentation rather than assumed from the old built-in implementation.
 
@@ -61,4 +62,4 @@ cargo test -p augur-gui
 cargo fmt --all -- --check
 ```
 
-A manual GUI pass should cover polarity, signed-count, intensity, and time-surface modes in live and replay; histogram/manual contrast during paused replay; annotation movement and crop; line-profile distances; and calibrated versus uncalibrated scale readouts. ImageJ/Fiji connectivity belongs in the external showcase plugin's own test and release validation, using the artifacts and instructions distributed by that project.
+A manual GUI pass should cover polarity, signed-count, intensity, and time-surface modes in live and replay; histogram/manual contrast during paused replay; annotation movement and crop; line-profile distances; and calibrated versus uncalibrated scale readouts. ImageJ/Fiji connectivity belongs in the external showcase implementation's own test and release validation; public artifacts and instructions must be published before users can follow that flow.

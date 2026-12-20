@@ -102,6 +102,13 @@ def test_publishes_chunked_records_without_decoder_package():
     assert struct.unpack_from("<HHBBQ", payload, 4 * 14) == (5, 50, 1, 0, 500)
 
 
+def test_three_element_sensor_size_is_extracted_automatically():
+    events = SimpleNamespace(**arrays(), sensor_size=(1280, 720, 2))
+    with FakeServer() as server:
+        augur_events.publish_events(events, port=server.port)
+    assert server.messages[1]["geometry"] == [1280, 720]
+
+
 def test_session_reuses_connection_and_honors_server_batch_limit():
     with FakeServer(max_chunk_events=2) as server:
         with augur_events.connect(port=server.port) as session:
@@ -214,3 +221,31 @@ def test_faery_dimensions_and_time_unit_conversions():
 
     with pytest.raises(ValueError, match="unsupported time_unit"):
         augur_events.publish_events(**arrays(), geometry=(1280, 720), time_unit="minutes", port=1)
+
+
+@pytest.mark.filterwarnings("error")
+def test_float_seconds_uint64_boundary_rejects_at_and_above_limit():
+    at_limit_seconds = 2.0**64 / 1_000_000.0
+    below_seconds = np.nextafter(at_limit_seconds, 0.0)
+    above_limit_seconds = np.nextafter(at_limit_seconds, np.inf)
+
+    converted = augur_events._convert_timestamps_to_us(
+        np.array([below_seconds]), time_unit="s", validate=True
+    )
+    assert converted.dtype == np.uint64
+    assert int(converted[0]) == 2**64 - 4_096
+
+    for seconds in (at_limit_seconds, above_limit_seconds):
+        with pytest.raises(ValueError, match="overflows uint64"):
+            augur_events._convert_timestamps_to_us(
+                np.array([seconds]), time_unit="s", validate=True
+            )
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("seconds", [np.nan, np.inf, -np.inf, np.finfo(np.float64).max])
+def test_float_seconds_rejects_nonfinite_scaled_values(seconds):
+    with pytest.raises(ValueError, match="non-finite|overflows uint64"):
+        augur_events._convert_timestamps_to_us(
+            np.array([seconds]), time_unit="s", validate=True
+        )

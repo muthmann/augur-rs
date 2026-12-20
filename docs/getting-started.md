@@ -75,13 +75,13 @@ cargo run -p augur-gui --bin AugurRS
 5. Click markers in 2D, rows in tables, or points in 3D — selections are linked across all views.
 6. Press `L` to link the 2D ROI to the 3D view for spatial filtering.
 
-HDF5 replay requires a build with the `hdf5` feature as described above. AEDAT 4.0 replay supports uncompressed and LZ4-compressed files; Event Stream replay supports v2.0 DVS and ATIS streams.
+HDF5 replay requires a build with the `hdf5` feature as described above. AEDAT 4.0 replay supports uncompressed and LZ4-compressed files; Event Stream replay supports v2.0 DVS and ATIS streams. DAT, ES, and AEDAT4 currently reject input files above 256 MiB because their replay path is eager until file-backed support lands. AEDAT4 additionally enforces cumulative decoded-length and vector-capacity limits, so compressed inputs cannot expand without bound.
 
 ## Hardware-Free Live Preview
 
 The built-in **Simulated Event Camera** generates a `640x480` synthetic event stream, so you can exercise live preview and plugin analysis without connecting hardware.
 
-In the GUI, choose `Camera -> Use Simulated Camera`, then `Camera -> Preview`. On the CLI, enumerate the registered drivers and query the simulated device with:
+In the GUI, choose `Camera -> Virtual / plugin sources -> Simulated Event Camera (simulated)`, then `Camera -> Preview`. The Camera menu is populated dynamically from registered hardware and virtual/plugin drivers, so camera-source plugins appear there as well. On the CLI, enumerate the registered drivers and query the simulated device with:
 
 ```bash
 cargo run --bin augur -- devices
@@ -142,13 +142,13 @@ cargo run -p augur-gui --bin AugurRS
 
 Suggested first run:
 
-1. Choose `Camera -> Probe Camera` to detect the EVK4 and populate device information. For a hardware-free session, choose `Camera -> Use Simulated Camera` instead.
+1. Choose `Camera -> Probe Camera` to detect the EVK4 and populate device information. For a hardware-free session, select `Simulated Event Camera (simulated)` under `Camera -> Virtual / plugin sources` instead.
 2. Choose `Camera -> Preview` to start live display.
 3. Press `2` to switch to split 2D+3D view and see live events in both preview and 3D point cloud.
 4. Adjust pixel scale, acquisition time, or retained history budget from the top-bar `Settings` menu.
-5. Adjust ROI, pixel mask, or digital filters in the left settings panel.
+5. Adjust ROI, pixel mask, or digital filters in the left settings panel when the selected driver supports those controls.
 6. Click `Apply Settings` to push live camera changes while previewing.
-7. With a physical camera, choose `Camera -> Record` when you are ready to capture to disk. GUI recording is disabled for the simulated camera.
+7. Choose an output path and `Camera -> Record` when ready. Native EVK4 packets produce `.raw`; decoded sources, including the simulator, support `.es` recording (and `.dat` when its timestamp/coordinate limits fit). For example, use `captures/simulated.es` for a simulated recording.
 
 ## Next Steps
 

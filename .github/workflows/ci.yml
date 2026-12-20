@@ -31,6 +31,66 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: python -m pytest "$GITHUB_WORKSPACE/python/tests" --import-mode=importlib -o pythonpath=
 
+  plugin-template:
+    name: Standalone plugin template
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      # The template is intentionally outside the workspace. Test it from a
+      # clean directory against this checkout; its real git tag is resolved as
+      # a release-time requirement, not presumed to exist on every host commit.
+      - name: Test, lint, and dry-run template packaging
+        env:
+          TEMPLATE_DIR: ${{ runner.temp }}/augur-plugin-template
+          PACKAGE_DIR: ${{ runner.temp }}/augur-plugin-package
+        run: |
+          set -euo pipefail
+          mkdir -p "$TEMPLATE_DIR"
+          cp -R templates/plugin-repo/. "$TEMPLATE_DIR/"
+          python3 - "$TEMPLATE_DIR/Cargo.toml" "$GITHUB_WORKSPACE/augur-plugin-api" <<'PY'
+          from pathlib import Path
+          import sys
+
+          manifest = Path(sys.argv[1])
+          api_path = Path(sys.argv[2]).as_posix()
+          lines = manifest.read_text().splitlines()
+          dependency = 'augur-plugin-api = { git = '
+          if sum(line.startswith(dependency) for line in lines) != 1:
+              raise SystemExit("expected exactly one augur-plugin-api git dependency")
+          lines = [
+              f'augur-plugin-api = {{ path = "{api_path}" }}'
+              if line.startswith(dependency) else line
+              for line in lines
+          ]
+          manifest.write_text("\n".join(lines) + "\n")
+          PY
+
+          cargo test --manifest-path "$TEMPLATE_DIR/Cargo.toml"
+          cargo clippy --manifest-path "$TEMPLATE_DIR/Cargo.toml" --all-targets -- -D warnings
+          cargo build --release --manifest-path "$TEMPLATE_DIR/Cargo.toml"
+
+          asset_prefix="$(sed -n 's/^asset_prefix = "\([^"]*\)"$/\1/p' "$TEMPLATE_DIR/plugin.toml")"
+          workflow_prefix="$(sed -n 's/^  PLUGIN_ASSET_PREFIX: //p' "$TEMPLATE_DIR/.github/workflows/release-plugins.yml")"
+          if [[ -z "$asset_prefix" || "$workflow_prefix" != "$asset_prefix" ]]; then
+            echo "Template manifest and release workflow asset prefixes differ" >&2
+            exit 1
+          fi
+
+          mkdir -p "$PACKAGE_DIR"
+          cp "$TEMPLATE_DIR/target/release/lib${asset_prefix}.so" \
+            "$PACKAGE_DIR/${asset_prefix}-linux-x86_64.so"
+          cp "$TEMPLATE_DIR/plugin.toml" "$PACKAGE_DIR/${asset_prefix}-plugin.toml"
+          cd "$PACKAGE_DIR"
+          sha256sum "${asset_prefix}-linux-x86_64.so" \
+            "${asset_prefix}-plugin.toml" > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
+          sha256sum -c SHA256SUMS
+
   format:
     name: Format
     runs-on: ubuntu-latest

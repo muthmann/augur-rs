@@ -4,7 +4,7 @@
 
 AugurRS v3.0 uses runtime-loaded, independently distributed plugins built against **Plugin ABI v7**. `augur-plugin-api` owns the generic contract, `augur-runtime` loads libraries and executes plugins, and `augur-gui` renders settings, status, overlays, and declarative host views. Domain algorithms and companion payload types belong in external plugin repositories, not in `augur-core` or the host workspace.
 
-Host-owned tools such as hotpixel detection and the 2D viewer tools remain built into `augur-gui`; they are not plugins. The ImageJ/Fiji bridge is an external ABI v7 showcase plugin rather than a built-in host tool.
+Host-owned tools such as hotpixel detection and the 2D viewer tools remain built into `augur-gui`; they are not plugins. An external ABI v7 ImageJ/Fiji showcase implementation exists rather than a built-in host tool, but its public distribution is still pending.
 
 ## Quick Start From The Standalone Template
 
@@ -16,7 +16,7 @@ Copy [`templates/plugin-repo/`](../../templates/plugin-repo/README.md) into a ne
 - local build/install instructions; and
 - [`.github/workflows/release-plugins.yml`](../../templates/plugin-repo/.github/workflows/release-plugins.yml), which builds and checksums release assets.
 
-The template pins `augur-plugin-api` to the Augur `v3.0.0` tag. Rename its package, library name, manifest `id`, and `asset_prefix` together. Keep the versions in `Cargo.toml` and `plugin.toml` identical, then follow the template's tagging and release instructions. See [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) for the update and asset contracts.
+The template's git dependency on the Augur `v3.0.0` tag is a release-time requirement; use a current-checkout path dependency for local development until that tag exists. Rename its package, library name, manifest `id`, manifest/workflow asset prefixes together. Keep the versions in `Cargo.toml` and `plugin.toml` identical, then follow the template's stable-tag and release instructions. See [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) for the update and asset contracts.
 
 A minimal installation contains:
 
@@ -116,7 +116,7 @@ fn dependencies(&self) -> &[&'static str] {
 - `record_sensor_telemetry`;
 - `roi`, `masked_pixels`, and `active_filters`.
 
-`driver_id` and `source_is_virtual` describe the selected live camera driver. Replay and decoded-import frames clear live-driver provenance, so they publish an empty `driver_id` and `source_is_virtual = false` rather than attributing data to a previously selected camera.
+For live capture, `driver_id` and `source_is_virtual` describe the actual opened camera driver. Replay and offline analysis instead use recorded provenance restored into `ReplayFileInfo`: RAW input reads these fields from its header, and decoded input reads its companion `.toml` sidecar when present. They never attribute replayed data to the currently selected live camera. Legacy files without these fields retain unknown provenance: `driver_id` is empty and `source_is_virtual` remains its default `false`; that combination means **unknown**, not an affirmative physical-source classification.
 
 Use `HostContext::sensor_monitoring()` for optional sensor measurements. It returns `None` on replay, decoded imports, offline analysis, and cameras without monitoring data. Do not make deterministic analysis results depend on its presence; use it for provenance, logging, and sanity checks. Each measurement is independently optional, and `age_s` describes how old the reading is relative to the frame.
 

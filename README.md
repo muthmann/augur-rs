@@ -95,6 +95,7 @@ Open recorded event files and investigate them with the full workspace:
 - **Supported formats:** `.raw` (EVT3), `.dat` (Prophesee DAT v2), `.es` (Event Stream v2.0 DVS/ATIS), `.aedat4` (iniVation DV AEDAT 4.0, uncompressed and LZ4), `.csv`, `.bin`, `.npy`, and optional `.h5` / `.hdf5` (Prophesee `CD/events` or Open Neuromorphic/DSEC columnar `events/{t,x,y,p}`)
 - **Transport controls:** play/pause, step forward/backward, speed selection (0.25x–Max), timeline scrubbing
 - **Timestamp-driven pacing:** `1x` follows real event time, not average file throughput
+- **Recorded source provenance:** replay and offline analysis use `driver_id` / `source_is_virtual` from RAW headers or decoded companion sidecars, never the currently selected live camera; legacy files without those fields remain unknown
 - **TIFF export:** batch export of accumulation frames to 16-bit multi-page TIFF with time-window and ROI controls
 
 ### 2D Preview Tools
@@ -129,7 +130,7 @@ This repository owns the runtime plugin host and API crates. Plugins are indepen
 - **ROI-Grid Overlay** — configurable grid overlay for spatial analysis
 - **Python Event Ingress** — publish generic NumPy event arrays with the host-owned `augur_events` Python client into the preview and investigation pipeline
 
-ImageJ/Fiji streaming is now distributed as an **external ABI v7 showcase plugin**, not as a built-in GUI tool. Open Neuromorphic interoperability is available through `augur_events`, which accepts structured NumPy event arrays produced by `faery`, `tonic`, and `expelliarmus`.
+An **external ABI v7 ImageJ/Fiji showcase implementation** exists, but public distribution is still pending; there is currently no public plugin download link. ImageJ streaming is not a built-in GUI tool. Open Neuromorphic interoperability is available through `augur_events`, which accepts structured NumPy event arrays produced by `faery`, `tonic`, and `expelliarmus`.
 
 ---
 

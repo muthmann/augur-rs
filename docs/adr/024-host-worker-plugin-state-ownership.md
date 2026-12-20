@@ -2,7 +2,11 @@
 
 ## Status
 
-Accepted.
+Accepted. Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md):
+references below to a synchronous GUI plugin executor and its persistent-state
+seeds are historical. ABI v7 keeps live and replay plugin execution, including
+paused recomputation, on the single worker-owned manager. The ownership bugs and
+historical remediation are retained for context.
 
 ## Context
 

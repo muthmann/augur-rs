@@ -31,8 +31,9 @@ Inputs may also be structured NumPy arrays (`x`, `y`, `p`/`pol`/`polarity`/`on`,
 mappings, or objects exposing those fields. Pass `geometry` explicitly as
 `(width, height)` or `(width, height, channels)`, or provide `sensor_size` or
 `dimensions` on the input object. Supported `time_unit` values are `"us"`
-(default), `"ns"`, `"ms"`, and `"s"`. Timestamps are nondecreasing; coordinates
-must fit the geometry. Each dataset must contain at least one event so the
+(default), `"ns"`, `"ms"`, and `"s"`. Floating-point seconds are rounded to the
+nearest microsecond and rejected when the scaled value is non-finite or reaches
+`2**64`. Timestamps are nondecreasing; coordinates must fit the geometry. Each dataset must contain at least one event so the
 viewer can open a replay. Boolean/`uint` nonzero polarities and signed polarities
 `> 0` mean ON (`-1` and `0` map to OFF). Publication copies bounded chunks into
 the versioned packed transport; it does not make a zero-copy claim.
