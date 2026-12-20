@@ -8,7 +8,7 @@ use crate::{Asset, Release, UpdateError};
 
 /// Shape of the subset of `GET /repos/{repo}/releases/latest` we rely on.
 /// Unknown fields are ignored, so GitHub can extend the payload freely.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ApiRelease {
     pub tag_name: String,
     #[serde(default)]
@@ -27,7 +27,7 @@ pub(crate) struct ApiRelease {
     pub assets: Vec<ApiAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ApiAsset {
     pub name: String,
     pub browser_download_url: String,
@@ -50,6 +50,9 @@ impl ApiRelease {
 
         let version = Version::parse(&self.tag_name)
             .map_err(|_| UpdateError::UnreadableTag(self.tag_name.clone()))?;
+        if version.is_prerelease() {
+            return Err(UpdateError::NoStableRelease);
+        }
 
         let checksums = self
             .assets
@@ -169,6 +172,26 @@ mod tests {
                 Err(UpdateError::NoStableRelease)
             ));
         }
+    }
+
+    #[test]
+    fn refuses_semantic_prerelease_when_github_marks_it_stable() {
+        let assets = [
+            asset("AugurRS-3.1.0-linux-x86_64.AppImage"),
+            asset("SHA256SUMS"),
+        ]
+        .join(",");
+
+        let mut stable = payload(&assets, r#""prerelease": false,"#);
+        stable.tag_name = "v3.1.0".to_owned();
+        assert!(stable.into_release(TARGET).is_ok());
+
+        let mut release_candidate = payload(&assets, r#""prerelease": false,"#);
+        release_candidate.tag_name = "v3.1.0-rc.1".to_owned();
+        assert!(matches!(
+            release_candidate.into_release(TARGET),
+            Err(UpdateError::NoStableRelease)
+        ));
     }
 
     #[test]

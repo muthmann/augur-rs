@@ -639,9 +639,11 @@ dependencies = [
 name = "augur-update"
 version = "3.0.0"
 dependencies = [
+ "semver",
  "serde",
  "serde_json",
  "sha2",
+ "toml",
  "ureq",
 ]
 
