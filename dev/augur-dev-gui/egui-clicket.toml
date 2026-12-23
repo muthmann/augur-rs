@@ -1,0 +1,18 @@
+# Settings of the feedback tool, see the egui-clicket README.
+app = "AugurRS"
+project_root = "../.."
+output_dir = "feedback"
+helper_files = ["augur-gui/src/theme.rs"]
+
+# Offer tickets as GitHub issues. "browser" opens a pre-filled page to review,
+# "gh" creates the issue directly.
+# [github]
+# repo = "muthmann/augur-rs"
+# labels = ["ui-feedback"]
+# method = "browser"
+
+# Offer to send tickets to a server as JSON.
+# [webhook]
+# url = "https://example.org/tickets"
+# token_env = "FEEDBACK_TOKEN"
+# include_screenshot = false
