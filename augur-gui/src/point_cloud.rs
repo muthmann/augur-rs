@@ -98,12 +98,6 @@ impl PointCloudState {
             return;
         }
 
-        if event_count >= MAX_HISTORY_POINTS {
-            self.frames.clear();
-        } else {
-            self.trim_to_point_budget(MAX_HISTORY_POINTS.saturating_sub(event_count));
-        }
-
         self.frames.push_back(RetainedEventFrame {
             source,
             event_range,
@@ -245,9 +239,11 @@ impl PointCloudState {
         }
     }
 
+    /// Drops the oldest frames above the budget, but never the last two: the 2D
+    /// view can still show the older one, and the summary ends at its time.
     fn trim_to_point_budget(&mut self, max_points: usize) {
         let mut total = self.retained_event_count();
-        while self.frames.len() > 1 && total > max_points {
+        while self.frames.len() > 2 && total > max_points {
             total -= self.frames.pop_front().map(|f| f.event_count).unwrap_or(0);
         }
     }
@@ -384,6 +380,20 @@ mod tests {
         let summary = state.visible_summary();
         assert_eq!(summary.retained_time_span_ms, Some(1.0));
         assert_eq!(summary.effective_time_window_ms, 1.0);
+    }
+
+    #[test]
+    fn the_displayed_frame_stays_visible_when_a_busy_one_follows() {
+        let mut state = PointCloudState::default();
+        for start_us in [50_000, 100_000] {
+            let events: Vec<_> = (0..300_000)
+                .map(|index| event(start_us + 1 + index / 10, 0, 0))
+                .collect();
+            state.push_frame(&frame(&events));
+        }
+
+        // The 2D view still shows the first frame, which ends at 80 ms.
+        assert!(state.visible_summary_at(80_000).sampled_count > 1_000);
     }
 
     #[test]
