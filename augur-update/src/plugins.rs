@@ -177,19 +177,49 @@ pub fn check_plugin_update(source: &PluginUpdateSource) -> Result<PluginUpdateSt
 
     let installed = Version::parse(&source.installed_version)
         .map_err(|_| UpdateError::UnreadableTag(source.installed_version.clone()))?;
+    Ok(decide_update(installed, latest_plugin_release(source)?))
+}
+
+/// Resolve the latest stable release for this platform, whatever is installed.
+pub(crate) fn latest_plugin_release(
+    source: &PluginUpdateSource,
+) -> Result<PluginRelease, UpdateError> {
+    validate_source(source)?;
     let target = current_plugin_target().ok_or(UpdateError::UnsupportedPlatform)?;
     let token = plugin_token(source.token_env.as_deref());
     let url = format!(
         "{}/repos/{}/releases/latest",
-        crate::API_BASE,
+        crate::api_base(),
         source.github_repo
     );
-    let body = get_api_text(&url, token.as_deref())?;
+    let body = get_api_text(&url, token.as_deref()).map_err(|error| match error {
+        UpdateError::HttpStatus(404) => UpdateError::NoRelease(source.github_repo.clone()),
+        error => error,
+    })?;
     let api: ApiRelease =
         serde_json::from_str(&body).map_err(|error| UpdateError::Http(error.to_string()))?;
-    let release = resolve_release(api, source, target)?;
+    resolve_release(api, source, target)
+}
 
-    Ok(decide_update(installed, release))
+/// Check a downloaded manifest and return the file name its library must have.
+pub(crate) fn validated_library_name(
+    manifest: &Path,
+    staged: &StagedPluginUpdate,
+) -> Result<String, UpdateError> {
+    let text = read_supplied_manifest(manifest, MAX_TEXT_BYTES)?;
+    validate_supplied_manifest(&text, &staged.source, &staged.version, None)?;
+    let library = toml::from_str::<SuppliedPluginManifest>(&text)
+        .ok()
+        .and_then(|manifest| manifest.library)
+        .filter(|library| is_plain_file_name(library))
+        .ok_or(UpdateError::MalformedPayload(
+            "supplied plugin manifest names no library",
+        ))?;
+    let suffix = std::env::consts::DLL_SUFFIX;
+    if library.ends_with(suffix) {
+        return Ok(library);
+    }
+    Ok(format!("{}{library}{suffix}", std::env::consts::DLL_PREFIX))
 }
 
 fn validate_source(source: &PluginUpdateSource) -> Result<(), UpdateError> {
@@ -961,7 +991,7 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf, UpdateError> {
     Ok(path)
 }
 
-fn next_temp_id() -> u64 {
+pub(crate) fn next_temp_id() -> u64 {
     NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
 }
 

@@ -26,6 +26,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod catalog;
 mod checksum;
 mod feed;
 mod install;
@@ -33,6 +34,7 @@ mod plugins;
 mod target;
 mod version;
 
+pub use catalog::{downloads_enabled, install_catalog_plugin, CatalogPlugin, PLUGIN_CATALOG};
 pub use install::{install_kind, Applied};
 pub use plugins::{
     apply_staged_plugin, check_plugin_update, current_plugin_target, discard_staged_plugin,
@@ -57,6 +59,15 @@ pub const DISABLE_ENV: &str = "AUGUR_NO_UPDATE_CHECK";
 pub const REPO_ENV: &str = "AUGUR_UPDATE_REPO";
 
 const API_BASE: &str = "https://api.github.com";
+
+/// Release server. Debug builds can point it at a local test server.
+fn api_base() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(base) = std::env::var("AUGUR_TEST_RELEASE_API") {
+        return base;
+    }
+    API_BASE.to_owned()
+}
 const USER_AGENT: &str = concat!("augur-update/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -149,6 +160,11 @@ pub enum UpdateError {
         what: &'static str,
         detail: String,
     },
+    /// The repository has published no release, or it is private.
+    NoRelease(String),
+    /// The plugin folder already exists.
+    AlreadyInstalled(PathBuf),
+    HttpStatus(u16),
     Http(String),
     Io(io::Error),
 }
@@ -206,6 +222,9 @@ impl std::fmt::Display for UpdateError {
                 write!(f, "failed to {what}")
             }
             Self::CommandFailed { what, detail } => write!(f, "failed to {what}: {detail}"),
+            Self::NoRelease(repo) => write!(f, "no release has been published yet in {repo}"),
+            Self::AlreadyInstalled(path) => write!(f, "{} already exists", path.display()),
+            Self::HttpStatus(status) => write!(f, "the release server answered with HTTP {status}"),
             Self::Http(message) => write!(f, "could not reach the release server: {message}"),
             Self::Io(error) => write!(f, "{error}"),
         }
@@ -240,7 +259,7 @@ pub fn check(current_version: &str) -> Result<UpdateStatus, UpdateError> {
         .map_err(|_| UpdateError::UnreadableTag(current_version.to_owned()))?;
     let target = target::current().ok_or(UpdateError::UnsupportedPlatform)?;
 
-    let url = format!("{}/repos/{}/releases/latest", API_BASE, repo());
+    let url = format!("{}/repos/{}/releases/latest", api_base(), repo());
     let body = get_text(&url)?;
     let api: feed::ApiRelease =
         serde_json::from_str(&body).map_err(|error| UpdateError::Http(error.to_string()))?;
@@ -423,7 +442,10 @@ fn get_text(url: &str) -> Result<String, UpdateError> {
 }
 
 pub(crate) fn http_err(error: ureq::Error) -> UpdateError {
-    UpdateError::Http(error.to_string())
+    match error {
+        ureq::Error::StatusCode(status) => UpdateError::HttpStatus(status),
+        error => UpdateError::Http(error.to_string()),
+    }
 }
 
 /// Cheap uniquifier for temporary paths. Not security-relevant: the directory

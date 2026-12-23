@@ -246,7 +246,9 @@ impl PluginManager {
         for entry in entries {
             let entry = entry.map_err(|err| format!("reading plugin entry failed: {err}"))?;
             let path = entry.path();
-            if !path.is_dir() {
+            // Hidden folders are not plugins, for example one being installed.
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if hidden || !path.is_dir() {
                 continue;
             }
             records.push(load_record(path));

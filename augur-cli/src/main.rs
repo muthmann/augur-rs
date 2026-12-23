@@ -138,6 +138,15 @@ enum ConfigCommand {
 enum PluginsCommand {
     /// List installed plugins.
     List,
+    /// List the plugins that `install` can download.
+    #[cfg(feature = "self-update")]
+    Available,
+    /// Download and install plugins by the name `available` shows.
+    #[cfg(feature = "self-update")]
+    Install {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
     /// Check configured release feeds for newer plugin versions.
     #[cfg(feature = "self-update")]
     CheckUpdates,
@@ -205,6 +214,17 @@ fn plugins_cmd(plugins_dir: Option<PathBuf>, cmd: PluginsCommand) -> Result<()> 
     match cmd {
         PluginsCommand::List => plugins_list(plugins_dir),
         #[cfg(feature = "self-update")]
+        PluginsCommand::Available => {
+            for plugin in augur_update::PLUGIN_CATALOG {
+                println!("{} ({})", plugin.folder(), plugin.name);
+                println!("  {}", plugin.summary);
+                println!("  from: {}", plugin.github_repo);
+            }
+            Ok(())
+        }
+        #[cfg(feature = "self-update")]
+        PluginsCommand::Install { names } => plugins_install(&plugins_dir, &names),
+        #[cfg(feature = "self-update")]
         PluginsCommand::CheckUpdates => plugins_check_updates(plugins_dir),
         #[cfg(feature = "self-update")]
         PluginsCommand::Update { yes } => plugins_update(plugins_dir, yes),
@@ -260,6 +280,34 @@ fn plugins_list(plugins_dir: PathBuf) -> Result<()> {
         if let Some(error) = record.load_error() {
             println!("  error: {error}");
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn plugins_install(plugins_dir: &Path, names: &[String]) -> Result<()> {
+    let plugins = names
+        .iter()
+        .map(|name| {
+            augur_update::PLUGIN_CATALOG
+                .iter()
+                .find(|plugin| plugin.folder() == name || plugin.id == name)
+                .with_context(|| format!("unknown plugin '{name}'; see `augur plugins available`"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut failed = false;
+    for plugin in plugins {
+        match augur_update::install_catalog_plugin(plugin, plugins_dir) {
+            Ok(version) => println!("{}: installed {version}", plugin.name),
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: not installed: {error}", plugin.name);
+            }
+        }
+    }
+    if failed {
+        anyhow::bail!("one or more plugins were not installed");
     }
     Ok(())
 }
