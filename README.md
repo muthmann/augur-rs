@@ -56,9 +56,9 @@ Press <kbd>1</kbd>, <kbd>2</kbd>, or <kbd>3</kbd> to switch between 2D, split, a
 
 <div align="center">
 <br />
-<img src="assets/readme/split-view.webp" alt="Split view: the 2D event image next to the same events as a 3D point cloud over time" width="900" />
+<img src="assets/readme/split-view.webp" alt="Split view of a spinning coin: the 2D event image next to the same events as a 3D point cloud, in which every half turn is a band of its own" width="900" />
 <br />
-<sub>The same moment as an image and as a point cloud over time.</sub>
+<sub>A spinning coin as an image, and its last 100&nbsp;ms as a point cloud over time.</sub>
 </div>
 
 ## Cameras and formats
