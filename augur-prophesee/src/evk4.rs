@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use augur_core::{
     camera::{
         CameraCapabilities, DeviceInfo, EventCamera, ExternalTriggerControl, PacketStreamCamera,
@@ -9,7 +11,7 @@ use augur_core::{
 };
 
 use crate::{
-    async_stream::{AsyncBulkStreamReader, QUEUED_TRANSFERS},
+    async_stream::{AsyncBulkStreamReader, QUEUED_TRANSFERS, TRANSFER_BUF_SIZE},
     debug,
     sensors::{Imx636, PseeSensor},
     transport::Transport,
@@ -112,6 +114,7 @@ impl Evk4Camera<Imx636> {
 
         let mut sensor = Imx636::new(sensor_id, sensor_compatible.clone());
         sensor.init(&mut transport)?;
+        discard_previous_session_data(&mut transport);
 
         let info = DeviceInfo {
             vendor: board.manufacturer.unwrap_or_else(|| "Prophesee".into()),
@@ -284,6 +287,43 @@ impl<S: PseeSensor> PacketStreamCamera for Evk4Camera<S> {
                 }))
             }
         }
+    }
+}
+
+/// Longest time spent emptying the stream endpoint. The sensor is stopped, so
+/// only a few device-side buffers are left and one read timeout ends the loop.
+const STALE_DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// Empties the stream endpoint of events the previous session left behind.
+///
+/// Call this only while the sensor is stopped. The board buffers data the last
+/// session never read. Those events would become the first ones of the new
+/// session, in the preview and in the recorded file, with the old session's
+/// timestamps. The sensor clock restarts at zero, so every new event would then
+/// lie in the past, and the first accumulation window could stay open for up to
+/// one 16.8 s EVT3 clock period.
+///
+/// Best effort: a session that was killed can leave the endpoint with a
+/// pending error. That must not keep the camera from opening, and the stream
+/// itself reports an endpoint that stays broken.
+fn discard_previous_session_data(transport: &mut Transport) {
+    let started = Instant::now();
+    let mut buffer = vec![0_u8; TRANSFER_BUF_SIZE];
+    let mut discarded = 0_usize;
+    while started.elapsed() < STALE_DRAIN_LIMIT {
+        match transport.read_stream(&mut buffer) {
+            Ok(len) => discarded += len,
+            Err(CameraError::Timeout(_)) => break,
+            Err(error) => {
+                debug::log(format!("leftover data could not be read: {error}"));
+                break;
+            }
+        }
+    }
+    if discarded > 0 {
+        debug::log(format!(
+            "discarded {discarded} bytes left over from the previous session"
+        ));
     }
 }
 

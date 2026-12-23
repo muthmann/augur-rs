@@ -621,10 +621,7 @@ impl PseeSensor for Imx636 {
     fn set_roi(&mut self, transport: &mut Transport, roi: &RoiConfig) -> Result<()> {
         roi.validate(SENSOR_WIDTH, SENSOR_HEIGHT)?;
 
-        let start = (roi.x as u32 & 0x7FF) | ((roi.y as u32 & 0x3FF) << 16);
-        let end_x = roi.x as u32 + roi.width as u32;
-        let end_y = roi.y as u32 + roi.height as u32;
-        let end = (end_x & 0x7FF) | ((end_y & 0x3FF) << 16);
+        let (start, end) = roi_window_registers(roi);
 
         {
             let mut tz = Treuzell::new(transport);
@@ -805,6 +802,19 @@ impl PseeSensor for Imx636 {
             biases,
         })
     }
+}
+
+/// Start and end register values of the ROI window.
+///
+/// Both corners are inclusive. Writing `x + width` as the end lets one extra
+/// column and row through, which was measured on an EVK4: a 640x360 window
+/// delivered events up to 640 columns and 360 rows past its origin.
+fn roi_window_registers(roi: &RoiConfig) -> (u32, u32) {
+    let pack = |x: u32, y: u32| (x & 0x7FF) | ((y & 0x3FF) << 16);
+    let (x, y) = (u32::from(roi.x), u32::from(roi.y));
+    let end_x = x + u32::from(roi.width).saturating_sub(1);
+    let end_y = y + u32::from(roi.height).saturating_sub(1);
+    (pack(x, y), pack(end_x, end_y))
 }
 
 fn check_range(name: &str, value: i32, min: i32, max: i32) -> Result<()> {
@@ -1482,6 +1492,29 @@ const STC_THRESHOLD_PARAMS: [StcThresholdParam; 100] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roi_window_end_is_the_last_included_pixel() {
+        let roi = |x, y, width, height| RoiConfig {
+            x,
+            y,
+            width,
+            height,
+        };
+        let pack = |x: u32, y: u32| x | (y << 16);
+        assert_eq!(
+            roi_window_registers(&roi(320, 180, 640, 360)),
+            (pack(320, 180), pack(959, 539))
+        );
+        assert_eq!(
+            roi_window_registers(&roi(0, 0, 1280, 720)),
+            (0, pack(1279, 719))
+        );
+        assert_eq!(
+            roi_window_registers(&roi(1279, 719, 1, 1)),
+            (pack(1279, 719), pack(1279, 719))
+        );
+    }
 
     #[test]
     fn complete_preflight_rejects_sensor_specific_values_before_apply() {

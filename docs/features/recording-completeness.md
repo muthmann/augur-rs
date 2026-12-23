@@ -56,6 +56,15 @@ Regression tests: `packets_already_received_by_the_reader_reach_the_recording_af
 and `disk_writer_persists_packet_accepted_after_stop_request`
 (`augur-core/src/pipeline/tests.rs`).
 
+### A recording starts with its own data
+
+If a program that streams from an EVK4 is killed, the camera keeps some of its
+old events and sends them at the start of the next session. Their timestamps are
+ahead of the restarted camera clock, which delayed the first preview image by up
+to 16 s and put foreign events into the recording. Opening the camera now
+discards this data before streaming starts. Recordings made before this change
+can still contain such events at the beginning.
+
 ### Natural decoded EOF
 
 Natural EOF from a finite decoded source is normal completion. The GUI preserves
@@ -119,10 +128,8 @@ measuring.
 
 The same sampling rule applies to preview frames consumed by external plugins:
 live delivery is best-effort and must not be presented as a gap-free recording.
-ABI v7 has no built-in ImageJ bridge, `ExternalTool::throughput()` accounting, or
-ImageJ status chip. An external ImageJ/Fiji showcase implementation exists, but
-public distribution is still pending; its own transport and drop reporting must
-be validated with that implementation. For host-owned gap-free outputs, use TIFF
+The ImageJ Bridge plugin, for example, drops frames when ImageJ cannot keep up
+and reports how many on its card. For host-owned gap-free outputs, use TIFF
 export or a deterministic analysis run rather than a sampled live preview.
 
 ## Known limits
