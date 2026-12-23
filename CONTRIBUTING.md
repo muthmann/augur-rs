@@ -7,6 +7,7 @@ Contributions are welcome, but changes should stay tight, testable, and document
 - Open an issue or start a discussion before large refactors or major feature additions
 - Keep hardware scope explicit when a change is specific to EVK4 or IMX636 behavior
 - Prefer small pull requests over broad mixed-purpose changes
+- Keep the camera SDK, recorder, viewer, and plugin host general-purpose. Express shared needs through reusable contracts; maintain application-specific algorithms and workflows in independent plugin projects.
 
 ## Toolchain
 

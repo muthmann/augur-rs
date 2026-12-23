@@ -3,6 +3,10 @@
 ## Status
 
 Accepted (2026-07-20), implemented for recording start/stop in ABI v6.
+Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md):
+ABI v6 and GUI-mirror references below are historical. The current control
+extension uses ABI v7 and the single worker-owned plugin instance; command
+allowlisting and fail-closed effects checks remain in force.
 
 ## Context
 

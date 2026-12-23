@@ -54,14 +54,30 @@ recording.
 
 Regression tests: `packets_already_received_by_the_reader_reach_the_recording_after_stop`
 and `disk_writer_persists_packet_accepted_after_stop_request`
-(`augur-core/src/pipeline.rs`).
+(`augur-core/src/pipeline/tests.rs`).
+
+### A recording starts with its own data
+
+If a program that streams from an EVK4 is killed, the camera keeps some of its
+old events and sends them at the start of the next session. Their timestamps are
+ahead of the restarted camera clock, which delayed the first preview image by up
+to 16 s and put foreign events into the recording. Opening the camera now
+discards this data before streaming starts. Recordings made before this change
+can still contain such events at the beginning.
+
+### Natural decoded EOF
+
+Natural EOF from a finite decoded source is normal completion. The GUI preserves
+the final visible pixels and consumes the final plugin analysis result before
+finalizing the recording and returning to Idle. The CLI likewise finalizes the
+writer and sidecar and exits without requiring `--duration-s` or `Ctrl+C`.
 
 ## What is measured
 
 The raw-buffer pool is the pipeline's backpressure. While it is empty the
 recording path cannot accept data, and the transport only buffers a bounded
-amount — so a long wait means the camera FIFO overflowed and those events are
-gone. Every wait is recorded:
+amount. A long wait can overflow the camera FIFO; these host counters warn of
+possible gaps rather than proving device-side loss. Every wait is recorded:
 
 | `PipelineStatsSnapshot` field | Meaning |
 | --- | --- |
@@ -69,6 +85,9 @@ gone. Every wait is recorded:
 | `raw_pool_starvation_max_us` | Longest single stall — the headline integrity number |
 | `raw_pool_starvation_us` | Total time unable to accept data |
 | `stop_drain_packets` | Packets recovered from the reader at stop |
+| `bytes_total` | Ingress payload bytes, including packets recovered at stop; excludes the file header |
+| `disk_queue_high_water` | Maximum observed queued writer packets |
+| `disk_write_p95_us`, `disk_write_p99_us` | Recent host buffered write/flush duration; not physical storage latency |
 
 `PipelineStatsSnapshot::recording_may_have_gaps()` is the single question a
 caller should ask.
@@ -76,10 +95,13 @@ caller should ask.
 ## Where it is reported
 
 - **GUI** — the viewer's Diagnostics section states either
-  "Recording path: no stalls, no host-side event loss." or a highlighted
+  "Recording path: no host buffer starvation observed." or a highlighted
   "Recording path stalled N× (longest … ms, total … ms) — the recording may have
   event gaps."
-- **CLI** — `augur record` prints the same verdict when it stops.
+- **CLI** — `augur record` obtains final counters after drain/flush through
+  `shutdown_with_stats`, then reports queue occupancy, starvation, writer tails,
+  recovered packets and shutdown duration. Zero starvation is reported as
+  "No host buffer starvation observed."
 - **The recording itself** — the `.toml` sidecar carries `reader_stall_events`,
   `reader_stall_max_us`, and `reader_stall_total_us`. `reader_stall_events = 0`
   is a positive claim that the file was recorded without a single stall; absent
@@ -102,19 +124,13 @@ recording into fixed windows and process every one of them
 (`augur-runtime/src/offline.rs`). Live output is for watching, not for
 measuring.
 
-## The ImageJ bridge is sampled too, and now says so
+## External preview consumers are not capture paths
 
-The same rule applies to preview frames handed to an external tool. The ImageJ
-bridge holds a bounded queue (32 envelopes) and drops rather than back-pressure
-the preview path — correct, since it is a preview, not a capture path — but it
-used to report `Streaming` regardless, so an incomplete series arriving in
-ImageJ looked complete.
-
-`ExternalTool::throughput()` now returns `frames_offered` and `frames_dropped`.
-Any drop turns the top-bar chip to warning tone (`ImageJ: Streaming · 37
-dropped`) and adds a delivered/dropped breakdown to the `Stream to ImageJ`
-dialog, pointing at TIFF export or an analysis run for a gap-free series
-(ADR 033).
+The same sampling rule applies to preview frames consumed by external plugins:
+live delivery is best-effort and must not be presented as a gap-free recording.
+The ImageJ Bridge plugin, for example, drops frames when ImageJ cannot keep up
+and reports how many on its card. For host-owned gap-free outputs, use TIFF
+export or a deterministic analysis run rather than a sampled live preview.
 
 ## Known limits
 

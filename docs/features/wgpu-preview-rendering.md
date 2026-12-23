@@ -16,10 +16,10 @@ GPU-accelerated preview rendering for `augur-gui`.
 - route both the embedded viewer and popup viewer through the same `PreviewRenderer` abstraction
 - maintain cached total and signed histograms directly in the preview thread so the CPU fallback
   path does not rescan finished count frames
-- use WGPU compute accumulation and GPU histogram generation for the count-based preview modes when
-  raw preview events are available
-- make the WGPU `TimeSurface` path fully GPU-owned for accumulation, decay rendering, histogram
-  generation, and hover-value queries while preserving the CPU fallback path
+- select count-event accumulation or count-plane upload using measured CPU preparation/submission
+  cost and conservative byte-volume priors, with a switching margin
+- keep GPU-owned time-surface accumulation and decay, use bounded asynchronous histogram
+  readback, and retain CPU hover and renderer fallbacks
 
 Capture guarantees are unchanged: preview work remains lossy/latest-only, and the disk path does
 not depend on GPU presentation.
@@ -101,16 +101,18 @@ not depend on GPU presentation.
 - When the WGPU preview path is active for intensity, red/blue, or signed-count modes, the GUI now
   requests raw preview events and can accumulate the count preview on the GPU into storage buffers
   before shading the final display texture.
-- The WGPU path can also build the full histogram for those count-based modes from the GPU
-  accumulation buffers, which keeps the histogram window comparison aligned with the GPU-rendered
-  frame instead of forcing a second CPU-side rescan.
+- Count-mode histograms use the existing CPU count planes and histogram caches. GPU shading
+  clamps total, ON and OFF counts to the same `u16` range before signed differences, so the
+  displayed saturation and histogram semantics agree across upload representations.
 - `TimeSurface` now owns a persistent GPU last-tick buffer plus dedicated compute/render/histogram
   pipelines in the WGPU renderer:
   - raw preview events update the GPU tick surface with `atomicMax(last_tick, event_tick)`
   - the fullscreen render pass computes decay directly from that GPU tick surface
-  - histogram and auto-contrast requests use GPU histogram compute with a sampled path for
-    auto-contrast and full-bin readback for the histogram window
-  - hover readout uses a tiny single-pixel GPU readback with caching instead of CPU scratch state
+  - histogram and auto-contrast requests use GPU histogram compute, with a sampled path for
+    auto-contrast and three asynchronous readback slots
+  - completions carry session, geometry, frame, decay and request tags; stale results are discarded
+  - a completion worker polls the GPU and requests repaint; the GUI only reads ready slots
+  - hover readout uses the CPU fallback to avoid a synchronous GPU wait
 - The CPU fallback path still materializes the grayscale decay image locally for `glow` and for
   runtime fallback when WGPU initialization or rendering fails.
 - Preview tools still read from `PreviewFrame`; the GPU count-accumulation path is additive and
@@ -126,7 +128,7 @@ cargo bench -p augur-gui --bench preview_bench -- --warm-up-time 0.1 --measureme
 
 These fixtures are deterministic synthetic frames, not live camera captures. They are useful for tracking CPU-side regressions in preview preparation and fallback rendering, but they are not a valid glow-versus-wgpu renderer comparison by themselves.
 
-For a renderer A/B comparison, use the same replay or live workload in `--release`, keep preview mode, zoom, window size, and preview cadence fixed, hit `Reset timings`, and compare `Frame total` between `AUGUR_RENDERER=glow` and `AUGUR_RENDERER=wgpu`.
+For a renderer A/B comparison, use the same replay or live workload in `--release`, keep preview mode, zoom, window size, and preview cadence fixed, and hit `Reset timings`. Compare complete `GUI update` p95/p99 as well as accepted-preview `Frame total`; the latter excludes later panels and 3D work. `Frame input age` measures producer publication to GUI acceptance. GPU render-pass timestamps are an optional diagnostics checkbox, off by default, and require adapter support. They measure pass completion rather than CPU queue-submission time. See [measured results](../performance-results.md) for release-test comparisons and limits.
 
 ## Verification
 
@@ -160,6 +162,6 @@ reported limit and then grows into `y`; the shaders recover the linear index as
 of invocations. A single-row dispatch has `gid.y == 0`, so the ordinary case is
 byte-for-byte the old behaviour.
 
-This is not a theoretical bound: a 2 Hz, `a = 1.7` A1 point delivered 4 952 000
-events in one preview frame and took the whole process down mid-survey
+A recorded failure involved 4 952 000 events in one preview frame, enough to
+exceed the flat dispatch limit and terminate the application during recording
 ([ADR 035](../adr/035-preview-dispatch-grid.md)).

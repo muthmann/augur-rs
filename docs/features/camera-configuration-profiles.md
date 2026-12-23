@@ -23,8 +23,10 @@ Plugin application is fail closed:
 - settings that need a pipeline restart restart Preview automatically;
 - file-backed masks are resolved into the immutable pixel list before apply;
 - bounded global values are normalized before snapshot hashing and apply;
-- a sensor readback from the applied control-thread generation must confirm all
-  five bias codes;
+- `applied_configuration_generation` independently acknowledges application,
+  including for no-bias and empty-monitoring sources;
+- when bias readback exists, `bias_configuration_generation` ties that readback
+  to the applied configuration and prevents stale bias confirmation;
 - failed confirmation triggers a confirmed rollback; and
 - an explicit owner restore returns to the pre-run configuration.
 

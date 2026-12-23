@@ -387,6 +387,7 @@ mod tests {
         annotations.update_drawing((1, 0));
         annotations.finish_drawing();
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 2,
             height: 1,
             pixels: vec![3, 7],

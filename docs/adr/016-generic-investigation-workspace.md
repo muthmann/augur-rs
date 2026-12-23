@@ -89,4 +89,4 @@ plugin recomputation.
 ### Introduce domain-specific 3D semantics in the host
 
 Rejected because `augur-core`, `augur-gui`, and `augur-plugin-api` should remain generic host
-layers rather than absorbing EVE- or SMLM-specific research semantics.
+layers. Application-specific algorithms and semantics belong to independent plugins.

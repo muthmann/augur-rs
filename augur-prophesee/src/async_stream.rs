@@ -41,7 +41,7 @@ use rusb::ffi;
 use crate::transport::Transport;
 
 pub const QUEUED_TRANSFERS: usize = 8;
-const TRANSFER_BUF_SIZE: usize = 65_536;
+pub(crate) const TRANSFER_BUF_SIZE: usize = 65_536;
 const TRANSFER_TIMEOUT_MS: u32 = 100;
 const EVENT_POLL_STEP: Duration = Duration::from_millis(10);
 const DROP_DRAIN_DEADLINE: Duration = Duration::from_secs(2);

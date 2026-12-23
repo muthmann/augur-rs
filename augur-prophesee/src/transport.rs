@@ -23,6 +23,29 @@ pub struct BoardInfo {
     pub usb_serial: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EnumeratedBoard {
+    pub bus_number: u8,
+    pub address: u8,
+    pub board_info: BoardInfo,
+}
+
+impl EnumeratedBoard {
+    pub fn device_id(&self) -> String {
+        if let Some(serial) = self
+            .board_info
+            .usb_serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            serial.to_owned()
+        } else {
+            format!("usb:{:03}:{:03}", self.bus_number, self.address)
+        }
+    }
+}
+
 struct TransportShared {
     _ctx: Context,
     handle: DeviceHandle<Context>,
@@ -49,7 +72,57 @@ pub struct Transport {
 }
 
 impl Transport {
+    pub fn enumerate_boards() -> Result<Vec<EnumeratedBoard>> {
+        let ctx = Context::new().map_err(|e| CameraError::Transport(e.to_string()))?;
+        let devices = ctx
+            .devices()
+            .map_err(|e| CameraError::Transport(e.to_string()))?;
+
+        let mut boards = Vec::new();
+        for device in devices.iter() {
+            let descriptor = match device.device_descriptor() {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+
+            if !VID_PID_CANDIDATES.contains(&(descriptor.vendor_id(), descriptor.product_id())) {
+                continue;
+            }
+
+            if find_treuzell_interface(&device).is_none() {
+                continue;
+            }
+
+            let (manufacturer, product, usb_serial) = match device.open() {
+                Ok(handle) => (
+                    read_descriptor_string(&handle, descriptor.manufacturer_string_index()),
+                    read_descriptor_string(&handle, descriptor.product_string_index()),
+                    read_descriptor_string(&handle, descriptor.serial_number_string_index()),
+                ),
+                Err(_) => (None, None, None),
+            };
+
+            boards.push(EnumeratedBoard {
+                bus_number: device.bus_number(),
+                address: device.address(),
+                board_info: BoardInfo {
+                    vendor_id: descriptor.vendor_id(),
+                    product_id: descriptor.product_id(),
+                    manufacturer,
+                    product,
+                    usb_serial,
+                },
+            });
+        }
+
+        Ok(boards)
+    }
+
     pub fn open_first() -> Result<Self> {
+        Self::open_device(None)
+    }
+
+    pub fn open_device(device_id: Option<&str>) -> Result<Self> {
         let ctx = Context::new().map_err(|e| CameraError::Transport(e.to_string()))?;
         let devices = ctx
             .devices()
@@ -71,16 +144,12 @@ impl Transport {
                 continue;
             };
 
+            let bus_addr_id = format!("usb:{:03}:{:03}", device.bus_number(), device.address());
+
             let handle = match device.open() {
                 Ok(h) => h,
                 Err(_) => continue,
             };
-
-            let _ = handle.set_auto_detach_kernel_driver(true);
-            if handle.claim_interface(iface).is_err() {
-                continue;
-            }
-            let _ = handle.set_alternate_setting(iface, 0);
 
             let board_info = BoardInfo {
                 vendor_id: descriptor.vendor_id(),
@@ -96,6 +165,23 @@ impl Transport {
                 ),
             };
 
+            if let Some(target) = device_id {
+                let serial_matches = board_info
+                    .usb_serial
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| s == target);
+                if target != bus_addr_id && !serial_matches {
+                    continue;
+                }
+            }
+
+            let _ = handle.set_auto_detach_kernel_driver(true);
+            if handle.claim_interface(iface).is_err() {
+                continue;
+            }
+            let _ = handle.set_alternate_setting(iface, 0);
+
             return Ok(Self {
                 shared: Arc::new(TransportShared { _ctx: ctx, handle }),
                 interface: iface,
@@ -108,9 +194,15 @@ impl Transport {
             });
         }
 
-        Err(CameraError::Transport(
-            "no Treuzell-compatible EVK device found (VID:PID 04b4:00f4/00f5 etc)".into(),
-        ))
+        if let Some(target) = device_id {
+            Err(CameraError::Transport(format!(
+                "no Treuzell-compatible EVK device found matching '{target}'"
+            )))
+        } else {
+            Err(CameraError::Transport(
+                "no Treuzell-compatible EVK device found (VID:PID 04b4:00f4/00f5 etc)".into(),
+            ))
+        }
     }
 
     pub fn board_info(&self) -> &BoardInfo {

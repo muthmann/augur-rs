@@ -1,0 +1,19 @@
+{
+  "scope": "CLI rebuild; cached dependencies; same runtime edit applied to both profiles",
+  "runs": [
+    {
+      "profile": "release",
+      "build_elapsed_s": 7.420218125,
+      "cli_bytes": 6180256,
+      "stdout": "",
+      "stderr": "   Compiling augur-runtime v2.2.0 (/Users/uthmann/Masterarbeit/coding/augur-rs/augur-runtime)\n   Compiling augur-cli v2.2.0 (/Users/uthmann/Masterarbeit/coding/augur-rs/augur-cli)\n    Finished `release` profile [optimized] target(s) in 7.37s\n"
+    },
+    {
+      "profile": "release-thin",
+      "build_elapsed_s": 23.731168916999998,
+      "cli_bytes": 5099648,
+      "stdout": "",
+      "stderr": "   Compiling augur-runtime v2.2.0 (/Users/uthmann/Masterarbeit/coding/augur-rs/augur-runtime)\n   Compiling augur-cli v2.2.0 (/Users/uthmann/Masterarbeit/coding/augur-rs/augur-cli)\n    Finished `release-thin` profile [optimized] target(s) in 23.62s\n"
+    }
+  ]
+}

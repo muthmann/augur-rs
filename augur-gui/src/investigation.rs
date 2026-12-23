@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use augur_core::config::RoiConfig;
 use augur_plugin_api::{
-    HostDatasetDescriptor, HostMarkerShape, TableColumnValues, TableDatasetV1, TableSchema,
+    HostDatasetDescriptor, MarkerShape as HostMarkerShape, TableColumnValues, TableDatasetV1,
+    TableSchema,
 };
 
 const DEFAULT_LAYER_COLOR: [u8; 4] = [244, 244, 244, 255];
@@ -627,7 +628,6 @@ mod tests {
             anchor_time_column: None,
             span_start_column: Some("span_start".into()),
             span_end_column: Some("span_end".into()),
-            anchor_frame_column: None,
         });
         let dataset = TableDatasetV1::new(vec![
             TableColumnData {

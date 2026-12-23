@@ -14,9 +14,9 @@ impl RulerMeasurement {
     /// never a separate thing a caller can forget to render.
     pub fn label(&self) -> String {
         format!(
-            "{:.1} px  \u{00B7}  {:.2} \u{00B5}m{}",
+            "{:.1} px  \u{00B7}  {}{}",
             self.pixel_distance,
-            self.micrometers,
+            super::scale_bar::format_physical_length_nm(self.micrometers * 1_000.0),
             super::scale_bar::calibration_suffix(self.calibrated)
         )
     }
@@ -63,18 +63,26 @@ mod tests {
     use super::{PixelScale, RulerTool};
 
     #[test]
-    fn measurement_converts_pixels_to_micrometers() {
+    fn measurement_formats_physical_length() {
         let mut ruler = RulerTool::default();
         ruler.set_line((0, 0), (3, 4));
-        let measurement = ruler
+        let nm_measurement = ruler
             .measurement(PixelScale {
                 nm_per_pixel: 50.0,
                 calibrated: true,
             })
             .expect("measurement should exist");
-        assert_eq!(measurement.pixel_distance, 5.0);
-        assert!((measurement.micrometers - 0.25).abs() < f64::EPSILON);
-        assert_eq!(measurement.label(), "5.0 px  \u{00B7}  0.25 \u{00B5}m");
+        assert_eq!(nm_measurement.pixel_distance, 5.0);
+        assert!((nm_measurement.micrometers - 0.25).abs() < f64::EPSILON);
+        assert_eq!(nm_measurement.label(), "5.0 px  \u{00B7}  250 nm");
+
+        let um_measurement = ruler
+            .measurement(PixelScale {
+                nm_per_pixel: 500.0,
+                calibrated: true,
+            })
+            .expect("measurement should exist");
+        assert_eq!(um_measurement.label(), "5.0 px  \u{00B7}  2.5 \u{00B5}m");
     }
 
     #[test]

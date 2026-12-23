@@ -1,0 +1,27 @@
+# Development launcher: AugurRS plus the egui-clicket tool.
+#
+# Not a member of the workspace, so neither the released binaries nor CI depend
+# on egui-clicket. Until that crate is published, the path below has to point to
+# a local checkout.
+[workspace]
+
+[package]
+name = "augur-dev-gui"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+augur-gui = { path = "../../augur-gui", default-features = false }
+eframe = { version = "0.35", default-features = false }
+egui = "0.35"
+egui-clicket = { path = "../../../../../Developer/personal/egui-clicket", features = ["webhook"] }
+
+# Fast enough for live preview, but with the debug assertions that let egui
+# report widgets and the line tables that map them to source.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

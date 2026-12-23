@@ -1,0 +1,99 @@
+{
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "cache": "warm OS cache; fresh test processes",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "runs": [
+    {
+      "name": "gui_idle_idle_0",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/AugurRS-9a44930b78e71492",
+        "--exact",
+        "app::tests::performance_idle_gui_notifications",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_GUI_IDLE_MODE": "idle",
+        "AUGUR_GUI_IDLE_DATASET": "0"
+      },
+      "elapsed_s": 60.799292541,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest app::tests::performance_idle_gui_notifications ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 60.09s\n\n",
+      "stderr": "GPU test adapter: Apple M1 Pro (Metal); timestamps=true\nAugur renderer requested=auto active=wgpu backend=Metal adapter=Apple M1 Pro (IntegratedGpu) preview=wgpu-preview\ngui_idle paused=false dataset=false elapsed=60.005111875s callbacks=0 gui_updates=0 update_age=624.458\u00b5s stop_latency=806.916\u00b5s before_cpu_time_rss=\"0:00.07  34672\" after_cpu_time_rss=\"0:00.11  32384\"\n       60.79 real         0.05 user         0.05 sys\n            35520512  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                2802  page reclaims\n                  28  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  53  voluntary context switches\n                1614  involuntary context switches\n           494673610  instructions retired\n           249276060  cycles elapsed\n            14910088  peak memory footprint\n",
+      "peak_rss_bytes": 35520512
+    },
+    {
+      "name": "gui_idle_idle_1",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/AugurRS-9a44930b78e71492",
+        "--exact",
+        "app::tests::performance_idle_gui_notifications",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_GUI_IDLE_MODE": "idle",
+        "AUGUR_GUI_IDLE_DATASET": "1"
+      },
+      "elapsed_s": 60.094762042,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest app::tests::performance_idle_gui_notifications ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 60.08s\n\n",
+      "stderr": "GPU test adapter: Apple M1 Pro (Metal); timestamps=true\nAugur renderer requested=auto active=wgpu backend=Metal adapter=Apple M1 Pro (IntegratedGpu) preview=wgpu-preview\ngui_idle paused=false dataset=true elapsed=60.000176375s callbacks=0 gui_updates=0 update_age=925.75\u00b5s stop_latency=831.291\u00b5s before_cpu_time_rss=\"0:00.06  34448\" after_cpu_time_rss=\"0:00.09  23328\"\n       60.08 real         0.05 user         0.04 sys\n            35291136  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                3192  page reclaims\n                   2  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  10  voluntary context switches\n                1519  involuntary context switches\n           467031955  instructions retired\n           217605599  cycles elapsed\n            14664304  peak memory footprint\n",
+      "peak_rss_bytes": 35291136
+    },
+    {
+      "name": "gui_idle_paused_0",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/AugurRS-9a44930b78e71492",
+        "--exact",
+        "app::tests::performance_idle_gui_notifications",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_GUI_IDLE_MODE": "paused",
+        "AUGUR_GUI_IDLE_DATASET": "0"
+      },
+      "elapsed_s": 60.13806733300001,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest app::tests::performance_idle_gui_notifications ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 60.11s\n\n",
+      "stderr": "GPU test adapter: Apple M1 Pro (Metal); timestamps=true\nAugur renderer requested=auto active=wgpu backend=Metal adapter=Apple M1 Pro (IntegratedGpu) preview=wgpu-preview\ngui_idle paused=true dataset=false elapsed=60.005050875s callbacks=0 gui_updates=0 update_age=5.580959ms stop_latency=1.1275ms before_cpu_time_rss=\"0:00.08  98176\" after_cpu_time_rss=\"0:00.12  93120\"\n       60.13 real         0.07 user         0.06 sys\n           100532224  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                7036  page reclaims\n                   6  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                 157  voluntary context switches\n                1590  involuntary context switches\n           741932018  instructions retired\n           311659298  cycles elapsed\n           100287160  peak memory footprint\n",
+      "peak_rss_bytes": 100532224
+    },
+    {
+      "name": "gui_idle_paused_1",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/AugurRS-9a44930b78e71492",
+        "--exact",
+        "app::tests::performance_idle_gui_notifications",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_GUI_IDLE_MODE": "paused",
+        "AUGUR_GUI_IDLE_DATASET": "1"
+      },
+      "elapsed_s": 60.12162649999999,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest app::tests::performance_idle_gui_notifications ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 60.10s\n\n",
+      "stderr": "GPU test adapter: Apple M1 Pro (Metal); timestamps=true\nAugur renderer requested=auto active=wgpu backend=Metal adapter=Apple M1 Pro (IntegratedGpu) preview=wgpu-preview\ngui_idle paused=true dataset=true elapsed=60.002748125s callbacks=0 gui_updates=0 update_age=7.188958ms stop_latency=1.684209ms before_cpu_time_rss=\"0:00.08  94368\" after_cpu_time_rss=\"0:00.11  89248\"\n       60.11 real         0.07 user         0.06 sys\n            96632832  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                6794  page reclaims\n                   6  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   7  voluntary context switches\n                1589  involuntary context switches\n           734777425  instructions retired\n           309554547  cycles elapsed\n            96502456  peak memory footprint\n",
+      "peak_rss_bytes": 96632832
+    }
+  ]
+}

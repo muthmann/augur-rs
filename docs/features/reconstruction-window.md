@@ -10,7 +10,9 @@ Reconstruction in `augur-gui` is modeled as a generic host-view composition:
 
 ## Expected Producer
 
-The expected producer is an external runtime plugin from [augur-plugins](https://github.com/muthmann/augur-plugins) that accumulates upstream results and exposes them as a host-view dataset.
+Any independently developed runtime plugin can accumulate upstream results and
+expose them as a host-view dataset. The host interprets the declared schema and
+view kinds without knowing the producer or its analysis domain.
 
 ## Recommended View Recipe
 

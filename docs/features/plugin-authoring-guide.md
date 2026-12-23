@@ -2,406 +2,237 @@
 
 ## Summary
 
-`augur-gui` uses a runtime-only plugin model. Plugins load from `~/.augur/plugins/`, while host-owned core tools such as hotpixel detection stay in `augur-gui` and are not plugins.
+AugurRS v3.0 uses runtime-loaded, independently distributed plugins built against **Plugin ABI v7**. `augur-plugin-api` owns the generic contract, `augur-runtime` loads libraries and executes plugins, and `augur-gui` renders settings, status, overlays, and declarative host views. Domain algorithms and companion payload types belong in external plugin repositories, not in `augur-core` or the host workspace.
 
-- `augur-plugin-api` owns the host/runtime contract
-- `augur-plugin-types` owns optional companion payload crates for domain-specific data types
-- plugin-owned GUI output flows through declarative host views instead of plugin-specific host hooks
+The 2D viewer tools remain built into `augur-gui`; they are not plugins. [Hot-Pixel Detection](https://github.com/muthmann/augur-plugins) is a compact example of a frame plugin that draws an overlay and uses a host command.
 
-This keeps `augur-core` free of application-specific logic and keeps `augur-gui` a general-purpose recorder, preview shell, and plugin host.
+## Quick Start From The Standalone Template
+
+Copy [`templates/plugin-repo/`](../../templates/plugin-repo/README.md) into a new standalone repository. The template provides:
+
+- a `cdylib` implementing `Plugin` for ABI v7;
+- an `EventActivityPlugin` example with settings, status entries, and `export_plugin!`;
+- a top-level `plugin.toml` with `min_augur_version = "3.0.0"` and an `[update]` table;
+- local build/install instructions; and
+- [`.github/workflows/release-plugins.yml`](../../templates/plugin-repo/.github/workflows/release-plugins.yml), which builds and checksums release assets.
+
+The template's git dependency on the Augur `v3.0.0` tag is a release-time requirement; use a current-checkout path dependency for local development until that tag exists. Rename its package, library name, manifest `id`, manifest/workflow asset prefixes together. Keep the versions in `Cargo.toml` and `plugin.toml` identical, then follow the template's stable-tag and release instructions. See [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) for the update and asset contracts.
+
+A minimal installation contains:
+
+```text
+~/.augur/plugins/
+  event-activity/
+    plugin.toml
+    libtemplate_plugin.dylib   # .so on Linux; template_plugin.dll on Windows
+```
+
+Use **Plugins → Scan for New Plugins** or restart AugurRS after copying the files.
 
 ## Runtime Model
 
-Each runtime plugin ships as:
+At startup or rescan, the runtime:
 
-- a `plugin.toml` manifest
-- one platform library (`.dylib`, `.so`, or `.dll`)
-- a Rust crate that depends on `augur-plugin-api`
-- optional companion payload crates such as `augur-plugin-types`
+1. walks `~/.augur/plugins/`;
+2. parses each `plugin.toml`;
+3. validates an optional `min_augur_version` before opening the library;
+4. resolves the configured library or auto-discovers exactly one platform library;
+5. loads the exported `augur_plugin_vtable` symbol; and
+6. validates `PluginVTable::vtable_size` and `PluginVTable::abi_version` before calling plugin function pointers.
 
-The manifest can declare `min_augur_version = "2.0.2"`. The loader validates
-this semantic version before opening the dynamic library and leaves an
-actionable error in the Plugin Manager when the installed host is too old.
-Use the oldest release that provides every context key, host command, and
-runtime behavior the plugin relies on. Do not leave a Stage-A acquisition
-plugin at a historical default when it requires newer recording provenance or
-sensor telemetry; an ABI-compatible library can still be behaviorally
-incompatible with an older host.
+`PLUGIN_ABI_VERSION` is `7` and `PLUGIN_ENTRY_SYMBOL` is `augur_plugin_vtable`. Libraries built for ABI v6 or earlier must be rebuilt. Load failures are non-fatal and remain visible in the Plugin Manager and the analysis panel's status/warning output.
 
-At startup or on rescan, `augur-gui`:
+Each loaded plugin has one runtime-owned instance in its `PluginManager`. In the GUI, the `LiveAnalysisWorker` owns that manager; the GUI receives `PluginUiDescriptor` values, settings/status metadata, analysis output, and host snapshots instead of constructing a second UI instance. `UiMirror`, `PluginRuntimeRole`, and `LivePluginStateSnapshot` are not part of ABI v7. Offline analysis creates its own manager and instances for the deterministic run.
 
-1. walks `~/.augur/plugins/`
-2. parses each `plugin.toml`
-3. resolves the matching library file
-4. rejects a plugin whose `min_augur_version` is newer than the host
-5. loads the exported `augur_plugin_vtable` symbol
-6. rejects stale plugins by comparing both `PluginVTable::vtable_size` and `PluginVTable::abi_version`
-7. instantiates the plugin and caches its declarative settings/status metadata
-
-Loader failures are non-fatal and stay visible in the Plugin Manager.
+Enablement is host-managed through `ManagedPlugin::enabled`. Disabling a plugin sends `PluginDiscontinuity::Disabled`; enabling it does not require a plugin-defined runtime role. Hardware side effects must still check `ExecutionContext::hardware_effects_allowed()`, which is true only for `ExecutionMode::LiveCapture` with effects explicitly permitted.
 
 ## Core API Surface
 
-`augur-plugin-api` defines the generic host/runtime contracts:
+The main safe authoring types exported by `augur-plugin-api` are:
 
-- `Plugin`
-- `export_plugin!`
-- `PluginFrame`
-- `HostOutput`
-- `HostContext`
-- `EventStoreHandle`
-- `PluginDiscontinuity`
-- `PluginStateKind`
-- `PluginCapabilities`
-- `PluginRuntimeRole`
-- `PluginControlContext`
-- `PluginServiceRequest` / `PluginServiceReply`
-- `PluginControlSnapshot`
-- `HostCommandRequest` / `HostCommandReply`
-- `SettingsSchema` / `StatusEntry`
-- `HostViewRegistry`
-- `GlobalSettings`
-- `SensorMonitoringV1` / `SensorBiasReadbackV1` / `SensorBiasCodesV1`
-- `TableDatasetV1`
-- `Image2dV1`
-- `Series1dV1`
-- `CTX_GLOBAL_SETTINGS`
-- `CTX_SENSOR_MONITORING`
+- `Plugin`, `PluginFrame`, `HostOutput`, `HostContext`, and `EventStoreHandle`;
+- `export_plugin!` for ordinary analysis/vision plugins;
+- `ControlPlugin`, `PluginControlContext`, and `export_control_plugin!` for the optional control plane;
+- `CameraSourcePlugin`, `CameraSourceSession`, and `export_plugin!(Type, source)` for optional decoded camera/event sources;
+- `PluginInput`, `PluginStateKind`, `PluginCapabilities`, and `PluginDiscontinuity`;
+- `ExecutionContext` and `ExecutionMode`;
+- `SettingsSchema`, `SettingItem`, `SettingKind`, and `StatusEntry`;
+- `HostViewRegistry`, `HostDatasetDescriptor`, `HostViewDescriptor`, and `HostActionDescriptor`;
+- `PluginActionRequest`, delivered to `Plugin::on_action`;
+- `TableDatasetV1`, `Image2dV1`, and `Series1dV1`;
+- `StreamMetadata`, `SensorMonitoringV1`, and `SensorBiasReadbackV1`; and
+- `CTX_STREAM_METADATA` and `CTX_SENSOR_MONITORING`.
 
-### Sensor measurements (`HostContext::sensor_monitoring`)
+The corresponding FFI boundary uses `PluginVTable`, `FfiPreviewFrame`, `FfiOutputCallbacks`, `FfiPluginContext`, `FfiEventStoreHandle`, and `FfiMarkerOverlayItem`. Plugin authors should normally use the safe wrappers rather than constructing these FFI values directly.
 
-`HostContext::sensor_monitoring()` returns the absolute values reported by the
-sensor monitor for the current capture: estimated refractory period (µs),
-illumination (lux), die temperature (°C), and the absolute bias codes with their
-per-unit factory defaults. The camera configuration only carries relative bias
-offsets, so these cannot be derived plugin-side.
+## Manifest
+
+A manifest uses top-level fields, not a `[plugin]` table:
+
+```toml
+id = "org.example.event-activity"
+name = "Event Activity"
+version = "0.1.0"
+min_augur_version = "3.0.0"
+description = "Counts events and reports active accumulation windows."
+domain = "analysis"
+library = "event_activity"
+host_commands = []
+
+[update]
+github_repo = "your-org/your-augur-plugins"
+asset_prefix = "event_activity"
+token_env = "AUGUR_PLUGIN_GITHUB_TOKEN"
+```
+
+`id` is required for control-plane routing and is the stable identity used by `dependencies()`. IDs start with a lowercase ASCII letter or digit and otherwise contain only lowercase ASCII letters, digits, `.`, `-`, and `_`. `name` and `version` are required. `description`, `domain`, `library`, `min_augur_version`, `host_commands`, `provides_camera_source`, and `update` are optional. Set `provides_camera_source = true` for a source plugin so an unloaded manifest still describes its capability; loaded drivers are discovered from the actual source vtable. See [Dynamic Plugin Loading](./dynamic-plugins.md) for library resolution and manager workflows.
+
+`min_augur_version` declares the oldest host release with every context key, command, and behavior the plugin needs. ABI compatibility alone does not make a plugin behaviorally compatible with an older host.
+
+## Processing, Dependencies, And Context
+
+Implement the required `Plugin::name`, `Plugin::reset`, and `Plugin::process_frame` methods, plus optional metadata and output methods. `input_kind()` selects:
+
+- `PluginInput::FrameOnly`;
+- `PluginInput::RawEvents`; or
+- `PluginInput::DerivedData`.
+
+Only `RawEvents` plugins receive the current frame's raw event slice. `PluginCapabilities { retained_event_history: true }` separately requests host-retained history through `EventStoreHandle`; it is not implied by `RawEvents`.
+
+`dependencies()` returns stable **manifest plugin IDs**, not display names:
 
 ```rust
-if let Some(monitoring) = context.sensor_monitoring() {
-    if let Some(lux) = monitoring.illumination_lux {
-        // log the light level this measurement was taken under
+fn dependencies(&self) -> &[&'static str] {
+    &["org.example.upstream"]
+}
+```
+
+`PluginManager::resolve_execution_order` performs deterministic topological sorting over enabled plugins. Phase rank and record index break ties among ready nodes. Missing or disabled dependencies and cycles produce warnings; nodes left in a cycle fall back to phase/record order rather than being silently dropped. If an upstream payload is optional, prefer a runtime warning over a hard dependency.
+
+`HostContext` provides transient and persistent publish/get methods. Host-published stream configuration is available through `HostContext::stream_metadata()` under `CTX_STREAM_METADATA`. The domain-neutral `StreamMetadata` fields are:
+
+- `sensor_width`, `sensor_height`, `driver_id`, `source_is_virtual`, `pixel_pitch_nm`, and `pixel_scale_calibrated`;
+- `acq_time_ms` and `event_store_budget_bytes`;
+- `record_sensor_telemetry`;
+- `roi`, `masked_pixels`, and `active_filters`.
+
+For live capture, `driver_id` and `source_is_virtual` describe the actual opened camera driver. Replay and offline analysis instead use recorded provenance restored into `ReplayFileInfo`: RAW input reads these fields from its header, and decoded input reads its companion `.toml` sidecar when present. They never attribute replayed data to the currently selected live camera. Legacy files without these fields retain unknown provenance: `driver_id` is empty and `source_is_virtual` remains its default `false`; that combination means **unknown**, not an affirmative physical-source classification.
+
+Use `HostContext::sensor_monitoring()` for optional sensor measurements. It returns `None` on replay, decoded imports, offline analysis, and cameras without monitoring data. Do not make deterministic analysis results depend on its presence; use it for provenance, logging, and sanity checks. Each measurement is independently optional, and `age_s` describes how old the reading is relative to the frame.
+
+## Unified Marker Overlays And Actions
+
+ABI v7 uses `HostOutput::add_marker_overlay` as the general marker-overlay path, with one shared `MarkerShape` enum:
+
+- `Circle`, `FilledCircle`, `Square`, and `Box`;
+- `Diamond`, `Cross`, `Point`, and `Ellipse`.
+
+Each `FfiMarkerOverlayItem` carries `x`, `y`, `shape`, `size`, `color`, optional timestamp state, `stable_id`, and optional `source_dataset_id` / `source_row_id` links. `HostOutput::add_marker_overlay` also accepts optional overlay-level `dataset_id`, `layer_id`, and `source_label`. Convenience methods `add_highlight_pixels` and `add_crosshair_markers` build the same marker representation. Use `add_warning` for severity-tagged messages.
+
+There is no separate plugin UI mirror for overlay callbacks. Calls execute against the worker-owned instance during `process_frame`, and host callback pointers are valid only for that call.
+
+User actions share one entry point:
+
+```rust
+fn on_action(
+    &mut self,
+    request: &PluginActionRequest,
+    execution: &ExecutionContext,
+) -> Result<(), String> {
+    match request.action_id.as_str() {
+        "refresh" => Ok(()),
+        other => Err(format!("unsupported action: {other}")),
     }
 }
 ```
 
-**It is optional context, never an input to offline analysis results.** The value is `None` on
-replay, decoded imports, and deterministic offline analysis runs — there is no
-device to ask. A plugin whose output changes with its presence would disagree
-between a live preview and an offline re-run of the same recording, which
-breaks the guarantee that analysis runs are reproducible (ADR 025). Use it for
-logging, provenance, and sanity checks on capture conditions.
-An explicitly live measurement coordinator may instead fail closed when its
-protocol requires sensor-confirmed settings; it must not change an analysis
-result merely because the same recorded file is replayed without hardware.
+The host invokes `Plugin::on_action` for a `SettingKind::Button` or a declared `HostActionDescriptor`. `PluginActionRequest` contains `request_id`, `action_id`, an `ActionScopePayload`, and JSON `params`. The default implementation returns `Err("action not supported")`. Actions with hardware effects must apply the same `ExecutionContext` fail-closed check as frame/control processing.
 
-These are sensor-monitor conversion outputs, not traceably calibrated
-instruments. Public IMX636/OpenEB material does not specify uncertainty,
-spectral response, field of view, or monitor bandwidth. In particular, use the
-lux value to annotate broad operating conditions, not as a replacement for a
-synchronized photodiode in fast or quantitative optical experiments. The full
-trust model and recommended persistence cadence are documented in
-`docs/features/absolute-setting-values.md`.
-
-Each field is independently `Option`: `None` means the sensor cannot report that
-quantity. Among the biases only `refr` has a physical unit; the other four are
-exposed as absolute codes because no vendor-documented conversion exists
-(`docs/features/absolute-setting-values.md`).
-
-`age_s` is how long before this frame the host actually read the sensor. The
-host polls at a few hertz, so a reading is never simultaneous with its frame.
-The same cached sample may appear on multiple frames and the payload currently
-has no sample ID or error field; enforce an age limit and do not count each
-payload as a new acquisition.
-
-Domain-specific payloads live in companion crates rather than in `augur-plugin-api`. Plugins that share structured data with downstream consumers define their types in `augur-plugin-types` or their own companion crate.
-
-## Frame-Independent Control (ABI v6)
-
-Declare a stable manifest `id` before participating in control routing. The
-live worker invokes `process_control` at a bounded cadence even without camera
-frames. Use `PluginControlContext::request_service` for atomic, target-defined
-semantic operations; implement `handle_service_request` in the device-owner
-plugin and publish revisioned state through `control_snapshots`.
-
-Do not use generic remote setting mutation for hardware protocols. A device
-plugin remains the sole owner of its connection and validates complete domain
-commands itself. Deduplicate or resume workflows using request IDs and target
-snapshots.
-
-The host calls `set_runtime_role` before applying copied settings. Hardware
-effects are permitted only for `PluginRuntimeRole::LiveWorker` when
-`ExecutionContext::hardware_effects_allowed()` is true. `UiMirror` and
-`OfflineAnalysis` must stay inert.
-
-Host commands require the corresponding manifest `host_commands` entry.
-`start_recording` uses a base path relative to its optional absolute `root_dir`,
-or the host-configured output directory when omitted; absolute base paths and
-traversal are rejected. `stop_recording` finalizes the owned recording. See
-[Plugin Service Control Plane](./plugin-service-control-plane.md).
-
-Camera settings remain host-owned:
-
-- `apply_camera_configuration` selects the currently applied configuration, a
-  named host profile, or an immutable complete snapshot, applies it
-  immediately, and returns the resolved snapshot and provenance after a fresh
-  matching sensor readback; and
-- `restore_camera_configuration` is restricted to the plugin that owns the
-  active configuration session.
-
-These commands are Apply operations, not requests to populate the UI. The host
-rejects existing unapplied operator edits instead of overwriting them, and a
-successful reply means the settings panel shows the applied values without an
-additional user click. The host also performs a required Preview restart itself.
-The session owner can apply later complete snapshots and the final restore still
-returns to the configuration from before the session. Plugins, not the host,
-define which fields may vary and which scientific conditions are required.
-During an owned session, a finalized recording leaves the camera Idle. Start
-subsequent captures directly; request a configuration apply only when settings
-change. The owner may apply from Idle, in which case the host opens the camera
-for confirmed readback. Restore failures keep ownership and must be exposed as
-a retryable recovery state by the plugin. Recoverable host rejections are saved
-to `sessions.log` with request IDs.
-See ADR 037.
-
-## Host Views
+## Host Views And Binary Datasets
 
 Plugins describe host-rendered outputs through:
 
-- `host_views()`
-- `host_view_dataset(dataset_id)`
-- `host_view_dataset_generation(dataset_id)`
+- `host_views()`;
+- `host_view_dataset(dataset_id)`; and
+- `host_view_dataset_generation(dataset_id)`.
 
-The host resolves duplicate ids in plugin execution order:
+Dataset kinds are `HostDatasetKind::TableV1`, `Image2dV1`, and `Series1dV1`. View kinds are `CompactTable`, `TableWindow`, `Density2dFromTable`, `Scatter2dFromTable`, `Scatter3dFromTable`, `ImageWindow`, and `LineSeriesWindow`, placed in `HostViewPlacement::AnalysisPanel` or `Window`. The host owns rendering, selection, exports, caching, and window state; plugins do not render `egui` directly.
 
-- later providers win only when descriptor metadata matches exactly
-- conflicting duplicate ids are ignored and logged
-- views whose dataset ids do not resolve are ignored and logged
-- views whose kinds do not match the dataset kind are ignored and logged
-- dataset payloads are fetched lazily and cached by dataset id
-- cached snapshots reload only when the provider reports a changed, nonzero
-  generation
-- providers that leave `host_view_dataset_generation` at the default `0` are
-  treated as generation-less: the host reloads their datasets once per
-  analysis pass instead of caching them forever — implement real generation
-  counters to avoid that per-pass reload cost
+For bulk numeric data, return binary framing instead of large JSON arrays:
 
-Current generic dataset kinds:
+```rust
+fn host_view_dataset(&self, dataset_id: &str) -> Option<Vec<u8>> {
+    match dataset_id {
+        "image.activity" => self.image.as_ref().and_then(|image| image.to_binary().ok()),
+        "table.detections" => self.table.as_ref().and_then(|table| table.to_binary().ok()),
+        _ => None,
+    }
+}
+```
 
-- `HostDatasetKind::TableV1`
-- `HostDatasetKind::Image2dV1`
-- `HostDatasetKind::Series1dV1`
+`TableDatasetV1::to_binary` and `Image2dV1::to_binary` produce the `AGD1` binary format implemented in `dataset_codec`. `Series1dV1` has the same binary helpers. Their `from_bytes` methods accept that binary representation and retain JSON decoding as a compatibility path. Tables support `U64`, `I64`, `F64`, `String`, and `Bool` columns; images contain `f32` pixels with explicit `width` and `height`. The runtime validates table payloads against the declared `TableSchema` and decodes datasets on the worker before sharing them with the GUI.
 
-Current host-rendered view kinds:
+A nonzero `host_view_dataset_generation` lets the worker skip fetching an unchanged dataset. Generation `0` means no provider counter: bytes are fetched each collection pass and content-hashed, so unchanged payloads still avoid repeated decode/publication work. Clear or change generations whenever instance contents change; the host snapshot cache is cleared on reconfiguration, reload, and reset.
 
-- `HostViewKind::CompactTable`
-- `HostViewKind::TableWindow`
-- `HostViewKind::Density2dFromTable`
-- `HostViewKind::Scatter2dFromTable`
-- `HostViewKind::Scatter3dFromTable`
-- `HostViewKind::ImageWindow`
-- `HostViewKind::LineSeriesWindow`
+## Optional Control Extension
 
-The host owns rendering, exports, caching, and window state. Plugins do not render `egui`
-directly.
+Pure vision/analysis plugins implement `Plugin` and export with:
 
-## Overlay Outputs
+```rust
+augur_plugin_api::export_plugin!(EventActivityPlugin);
+```
 
-Plugins can still emit lightweight overlay data through `HostOutput`:
+That macro emits a `PluginVTable` whose `control_vtable` pointer is null. No control-plane methods or boilerplate are required.
 
-- `add_highlight_pixels(...)`
-- `add_crosshair_markers(...)`
-- `add_marker_overlay(...)`
-- `add_warning(...)`
+A device owner or workflow coordinator additionally implements `ControlPlugin` and exports with:
 
-`add_marker_overlay(...)` is the generic path for richer 2D markers. It supports:
+```rust
+augur_plugin_api::export_control_plugin!(DeviceOwnerPlugin);
+```
 
-- per-item shape: point, cross, box, ellipse, diamond, filled circle
-- per-item color and size
-- optional timestamp
-- optional stable id
-- optional overlay-level dataset id, layer id, and source label
+This attaches a `PluginControlVTable` containing `process_control`, `handle_service_request`, and `control_snapshots`. The runtime exposes its presence through `DynPlugin::has_control_extension`. `process_control` runs on the same worker-owned plugin instance at a bounded 50 ms cadence, even without camera frames. `request_service_with_binary` and `handle_service_request_binary` carry an exact byte payload alongside the JSON envelope. The dedupe cache retains only the request plus a payload length/hash fingerprint, never the raw bytes. See [Plugin Service Control Plane](./plugin-service-control-plane.md) for request routing, capabilities, receipts, and safety rules.
 
-Use host-view datasets plus metadata for the primary linked-workspace model. Use marker overlays
-when the plugin needs an additional 2D annotation layer or wants 2D hit-testing on marks that do
-not map cleanly to existing `HighlightPixels` / `CrosshairMarkers`.
+## Optional Camera Source Extension
 
-## Event Inputs And Retained History
+Implement `CameraSourcePlugin` and export with `augur_plugin_api::export_plugin!(Type, source)` (add `control` as well when both extensions are needed). The source descriptor identifies the generic driver, capabilities describe geometry and optional controls, and each opened `CameraSourceSession` yields decoded CD and external-trigger batches through its call-scoped sink. Sessions are `Send`, self-contained, and support configuration and selective monitoring through the same versioned API types used by the control plane.
 
-Plugins still declare their per-frame input phase through `input_kind()`:
-
-- `FrameOnly`
-- `RawEvents`
-- `DerivedData`
-
-Raw-event delivery and retained history are now separate concerns:
-
-- `PluginInput::RawEvents` means the plugin needs current-frame raw events
-- `PluginCapabilities { retained_event_history: true }` means the plugin needs host-retained history
-
-When at least one enabled plugin declares `retained_event_history: true`,
-`augur-gui` registers a dedicated lossless upstream cursor for runtime plugin
-history. The host copies complete decoded frame windows from that cursor into
-the ABI-stable `EventStoreHandle` history, so bounded preview-frame drops do
-not silently remove frames from retained plugin history.
-
-Empty-event frames are not retained.
-
-This keeps the default preview/record path cheap when no plugin actually needs
-historical event access. If the plugin-history cursor falls behind the resident
-upstream ring, the host surfaces an analysis error instead of continuing with
-missing retained frames.
+The runtime validates every source callback, opens sources on the worker-owned plugin instance for the GUI bridge or under the manager mutex for direct CLI use, and adapts sessions to `augur-core`'s `EventBatchReader`. Analysis-pass enablement is independent: any loaded source plugin may provide a camera stream. Open sessions retain their dynamic library and prevent unload, reload, and rescan until the reader is dropped. The GUI lists loaded sources in the Camera menu alongside built-in drivers; CLI `devices`, `status`, and `record` discover them from the default plugin directory or an explicit `--plugins-dir`. Decoded sources record to `.es` by default or `.dat` when explicitly selected.
 
 ## Lifecycle And State
 
-The current dynamic plugin ABI is v6. Plugins built against older vtable layouts
-must be rebuilt before the host will load them.
+Plugins are accumulating by default. The default `on_discontinuity` implementation calls `reset()` for accumulating plugins on `Seek`, `SourceChanged`, `HistoryEvicted`, and `SettingsChanged`; `Disabled` is delivered without that default reset. Return `PluginStateKind::Stateless` only when every output can be recomputed from the current frame and host context.
 
-Plugins are accumulating by default. The default `on_discontinuity`
-implementation calls `reset()` for accumulating plugins, which is correct for
-most plugins that derive state from prior frames. Return
-`PluginStateKind::Stateless` only when the plugin has no cross-frame accumulator
-and every output can be recomputed from the current frame plus host context.
+Do not retain host borrows or cache `EventStoreHandle` frame ranges across `process_frame` calls or discontinuities. Query the handle in the pass that needs the data. A slow plugin blocks its analysis worker; it must not call host callbacks from a plugin-created thread because callback context pointers are call-scoped.
 
-The host calls `on_discontinuity` on every loaded plugin — including
-stateless ones, whose default implementation ignores it — when a timeline or
-configuration boundary would make existing accumulated state unsafe to reuse:
+## Implementation Map
 
-- replay seek
-- source/file replacement
-- plugin or global setting change
-- retained-history eviction after the live worker falls behind ring capacity
-
-Do not cache `EventStoreHandle` frame ranges across `process_frame` calls or
-across discontinuities. Query ranges from the handle inside the frame that needs
-them.
-
-## Example
-
-```rust
-use augur_plugin_api::{
-    HostDatasetDescriptor, HostDatasetKind, HostViewDescriptor, HostViewKind,
-    HostViewPlacement, HostViewRegistry, Plugin, PluginCapabilities, TableColumn,
-    TableCoordinateSpace2d, TableSchema, TableValueType,
-};
-
-fn capabilities(&self) -> PluginCapabilities {
-    PluginCapabilities {
-        retained_event_history: true,
-    }
-}
-
-fn host_views(&self) -> HostViewRegistry {
-    HostViewRegistry {
-        datasets: vec![HostDatasetDescriptor {
-            id: "detections.table".into(),
-            title: "Detected Features".into(),
-            kind: HostDatasetKind::TableV1(TableSchema {
-                columns: vec![
-                    TableColumn {
-                        id: "frame".into(),
-                        title: "Frame".into(),
-                        value_type: TableValueType::U64,
-                    },
-                    TableColumn {
-                        id: "x_px".into(),
-                        title: "X [px]".into(),
-                        value_type: TableValueType::F64,
-                    },
-                    TableColumn {
-                        id: "y_px".into(),
-                        title: "Y [px]".into(),
-                        value_type: TableValueType::F64,
-                    },
-                ],
-                coordinate_space_2d: Some(TableCoordinateSpace2d {
-                    x_column: "x_px".into(),
-                    y_column: "y_px".into(),
-                    x_min: 0.0,
-                    x_max: 1280.0,
-                    y_min: 0.0,
-                    y_max: 720.0,
-                }),
-            }),
-            empty_message: "No detections available yet.".into(),
-        }],
-        views: vec![
-            HostViewDescriptor {
-                id: "detections.panel".into(),
-                title: "Detection Preview".into(),
-                dataset_id: "detections.table".into(),
-                placement: HostViewPlacement::AnalysisPanel,
-                kind: HostViewKind::CompactTable,
-            },
-            HostViewDescriptor {
-                id: "detections.scatter".into(),
-                title: "Detection Scatter".into(),
-                dataset_id: "detections.table".into(),
-                placement: HostViewPlacement::Window,
-                kind: HostViewKind::Scatter2dFromTable {
-                    x_column: "x_px".into(),
-                    y_column: "y_px".into(),
-                },
-            },
-            HostViewDescriptor {
-                id: "detections.density".into(),
-                title: "Detection Density".into(),
-                dataset_id: "detections.table".into(),
-                placement: HostViewPlacement::Window,
-                kind: HostViewKind::Density2dFromTable {
-                    x_column: "x_px".into(),
-                    y_column: "y_px".into(),
-                },
-            },
-        ],
-    }
-}
-```
-
-## Dependencies And Context Keys
-
-The `Plugin` trait still has an optional `dependencies()` method that returns plugin name strings.
-The Plugin Manager uses them to surface hard plugin relationships.
-
-If a plugin consumes an upstream payload and cannot operate without it, return the producer name from `dependencies()`.
-
-If the plugin can degrade gracefully, prefer a runtime warning over a hard dependency declaration.
-
-## Files
-
-| File | Role |
+| Path | Role |
 |---|---|
-| `augur-plugin-api/src/ffi.rs` | C ABI types, `PluginCapabilities`, and flat `PluginVTable` |
-| `augur-plugin-api/src/helpers.rs` | safe plugin-author trait and host wrappers |
-| `augur-plugin-api/src/context.rs` | generic host datasets/views and `GlobalSettings` |
-| `augur-plugin-types/src/` | optional domain-specific companion payloads |
-| `augur-plugin-api/src/macros.rs` | `export_plugin!` |
-| `augur-runtime/src/lib.rs` | manifest parsing, library loading, callback bridges, retained history, and live worker |
-| `augur-gui/src/plugin_loader.rs` | compatibility re-export for the runtime loader |
-| `augur-gui/src/host_views.rs` | registry resolution, dataset decoding, host-side rendering/export |
-| `augur-gui/src/plugin_settings_ui.rs` | declarative settings and status renderer |
-| `augur-gui/src/hotpixel.rs` | host-owned built-in hotpixel tool (not part of the runtime plugin ABI) |
+| `augur-plugin-api/src/ffi.rs` | ABI v7 constant, C layouts, `MarkerShape`, and `PluginVTable` |
+| `augur-plugin-api/src/helpers.rs` | `Plugin`, `HostOutput`, `HostContext`, and execution wrappers |
+| `augur-plugin-api/src/control.rs` | `ControlPlugin`, `PluginControlVTable`, services, snapshots, and host commands |
+| `augur-plugin-api/src/source.rs` | `CameraSourcePlugin`, source sessions, and decoded batch FFI |
+| `augur-plugin-api/src/context/` | stream metadata, host-view descriptors, and dataset types |
+| `augur-plugin-api/src/dataset_codec.rs` | `AGD1` binary dataset framing and JSON fallback decoding |
+| `augur-plugin-api/src/macros.rs` | `export_plugin!` and `export_control_plugin!` |
+| `augur-runtime/src/loader.rs` | dynamic loading and FFI callback bridges |
+| `augur-runtime/src/camera_source.rs` | API/core conversion, source drivers, and session lifetime management |
+| `augur-runtime/src/manager.rs` | host-managed enablement and DAG execution order |
+| `augur-runtime/src/worker.rs` | worker-owned instances, live analysis, and control ticks |
+| `augur-runtime/src/datasets.rs` | worker-side dataset validation, decoding, and generation caching |
+| `augur-gui/src/host_views/` | host registry resolution and rendering |
+| `augur-gui/src/plugin_settings_ui.rs` | declarative settings/status UI |
+| `templates/plugin-repo/` | standalone ABI v7 starter and release workflow |
 
 ## Verification
 
+For a plugin repository, run its own tests and release build. For host contract changes, the relevant workspace checks are:
+
 ```bash
 cargo test -p augur-plugin-api
+cargo test -p augur-runtime
 cargo test -p augur-gui host_view
-cargo test -p augur-gui event_store
 cargo check -p augur-gui
 ```
 
-## Explicit recording root (2026-09-07)
-
-`StartRecording.root_dir` optionally supplies an absolute recording directory.
-The host resolves the relative `base_path` below that root, independently of the
-manual recorder output. Without this field, existing configured-output behavior
-is retained. Parent traversal, child symlink escapes, and existing targets are
-rejected; parents are canonicalized before recording. Recorder exclusive creation
-remains the final file collision guard. This is not a sandbox against concurrent
-malicious directory replacement.
-
-Plugins using this field require a matching host build containing this change;
-no released minimum version is assigned here. Older hosts can ignore unknown JSON
-fields. Plugins must therefore verify the returned recording path before starting
-companion acquisition and stop the recording on a mismatch. Rust constructors
-must supply `root_dir: None` or the explicit root. Workspace versions are unchanged.
+Also verify installation and reload in the Plugin Manager, and test any `[update]` release through `augur plugins check-updates` before publishing it to users.

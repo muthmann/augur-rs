@@ -24,9 +24,14 @@ shasum -a 256 -c SHA256SUMS  # macOS
 
 ## Installing
 
-**macOS** — open the DMG, drag `AugurRS.app` to Applications. On first launch, right-click the app
-and choose **Open** (a plain double-click is refused). The build is ad-hoc signed rather than
-notarized, so Gatekeeper asks once. If macOS claims the app is damaged, clear the quarantine flag:
+**macOS** — open the DMG, drag `AugurRS.app` to Applications. The build is
+ad-hoc signed rather than notarized, so Gatekeeper refuses the first launch:
+
+- **macOS 15 and later:** open the app once and dismiss the warning, then choose
+  **System Settings ▸ Privacy & Security ▸ Open Anyway**.
+- **macOS 13 and 14:** right-click the app and choose **Open**.
+
+This is needed once. If macOS claims the app is damaged, clear the quarantine flag:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/AugurRS.app
@@ -61,6 +66,13 @@ tagging is needed.
    `Cargo.toml` version bump.
 3. Merging the Release PR creates the tag and GitHub release, and — in the same workflow run —
    calls the release build, which attaches all seven assets.
+
+### Plugins after a release
+
+The first-start window installs plugins from `muthmann/augur-plugins`. That
+repository builds against an AugurRS release tag, so publish it right after an
+AugurRS release that changes the plugin ABI, and before announcing the release.
+Until then the window reports that no release has been published yet.
 
 ### Why the build is not triggered by the tag
 

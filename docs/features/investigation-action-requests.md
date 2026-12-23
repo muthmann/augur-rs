@@ -11,8 +11,8 @@ Applying an action publishes a `HostActionRequest` on the persistent
 context bus; the plugin drains the queue on the next tick and runs the
 request.
 
-The first concrete consumer is the EVE fitting plugin's single-cluster
-re-fit + commit/discard flow.
+The same contract supports recomputing selected results, accepting edits, or
+discarding a temporary preview without host branches for individual plugins.
 
 ## Plugin Contract
 
@@ -88,9 +88,9 @@ delivery and retirement.
 
 Discard and cancel must not perturb the main pipeline output. Plugins that
 consume a request and then drop it (discard) should not touch the data
-they publish to non-preview context keys. The fitting plugin verifies this
-with a targeted unit test:
-`discard_clears_preview_without_touching_current_results`.
+they publish to non-preview context keys. Plugin authors should verify this
+contract by comparing their published results before and after a discarded
+action.
 
 ## Files
 

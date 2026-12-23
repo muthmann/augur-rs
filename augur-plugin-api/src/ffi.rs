@@ -122,6 +122,7 @@ pub enum PluginDiscontinuity {
     SourceChanged = 1,
     HistoryEvicted = 2,
     SettingsChanged = 3,
+    Disabled = 4,
 }
 
 #[repr(C)]
@@ -147,24 +148,18 @@ pub struct FfiPixel {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FfiSubpixelMarker {
-    pub x: f32,
-    pub y: f32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FfiMarkerShape {
+pub enum MarkerShape {
+    #[default]
     Circle = 0,
-    Square = 1,
-    Point = 2,
-    Cross = 3,
-    Box = 4,
-    Ellipse = 5,
-    Diamond = 6,
-    FilledCircle = 7,
+    FilledCircle = 1,
+    Square = 2,
+    Box = 3,
+    Diamond = 4,
+    Cross = 5,
+    Point = 6,
+    Ellipse = 7,
 }
 
 #[repr(C)]
@@ -196,7 +191,7 @@ impl FfiColorRgba {
 pub struct FfiMarkerOverlayItem {
     pub x: f32,
     pub y: f32,
-    pub shape: FfiMarkerShape,
+    pub shape: MarkerShape,
     pub size: f32,
     pub color: FfiColorRgba,
     pub timestamp_us: u64,
@@ -251,7 +246,7 @@ pub struct FfiPreviewFrame {
     pub height: u16,
     pub pixels: FfiSlice<u16>,
     pub events: FfiSlice<FfiCdEvent>,
-    /// EVT3 `EXT_TRIGGER` edges inside this frame's window, camera-clock
+    /// External hardware trigger edges inside this frame's window, camera-clock
     /// timestamps, in timestamp order.
     pub external_triggers: FfiSlice<FfiExternalTriggerEvent>,
     pub window_start_us: u64,
@@ -267,21 +262,6 @@ pub struct FfiPreviewFrame {
 pub enum ExecutionMode {
     LiveCapture = 0,
     Replay = 1,
-    OfflineAnalysis = 2,
-}
-
-/// Which host-owned instance role a dynamic plugin is serving.
-///
-/// Only `LiveWorker` may receive a control context with effects enabled.
-/// UI mirrors and offline instances use settings as inert requested
-/// configuration and must never open devices or mutate laboratory state.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginRuntimeRole {
-    #[default]
-    UiMirror = 0,
-    LiveWorker = 1,
     OfflineAnalysis = 2,
 }
 
@@ -308,9 +288,6 @@ impl FfiExecutionContext {
     }
 }
 
-pub type AddHighlightPixelsFn = unsafe extern "C" fn(*mut c_void, FfiSlice<FfiPixel>, FfiColorRgba);
-pub type AddCrosshairMarkersFn =
-    unsafe extern "C" fn(*mut c_void, FfiSlice<FfiSubpixelMarker>, FfiColorRgba, u16);
 pub type AddMarkerOverlayFn = unsafe extern "C" fn(
     *mut c_void,
     FfiSlice<FfiMarkerOverlayItem>,
@@ -324,8 +301,6 @@ pub type AddWarningFn = unsafe extern "C" fn(*mut c_void, FfiString, AnalysisSev
 #[derive(Clone, Copy)]
 pub struct FfiOutputCallbacks {
     pub ctx: *mut c_void,
-    pub add_highlight_pixels: AddHighlightPixelsFn,
-    pub add_crosshair_markers: AddCrosshairMarkersFn,
     pub add_marker_overlay: AddMarkerOverlayFn,
     pub add_warning: AddWarningFn,
 }
@@ -341,12 +316,21 @@ pub type EventStoreOldestTsFn = unsafe extern "C" fn(*const c_void) -> u64;
 pub type EventStoreFrameCountFn = unsafe extern "C" fn(*const c_void) -> usize;
 pub type HostViewDatasetGenerationFn = unsafe extern "C" fn(*const c_void, FfiString) -> u64;
 pub type PluginCapabilitiesFn = unsafe extern "C" fn(*const c_void) -> PluginCapabilities;
-pub type PluginStateKindFn = unsafe extern "C" fn(*const c_void) -> PluginStateKind;
 pub type PluginDiscontinuityFn = unsafe extern "C" fn(*mut c_void, PluginDiscontinuity);
-pub type PluginRuntimeRoleFn = unsafe extern "C" fn(*mut c_void, PluginRuntimeRole);
-pub type ControlEmitFn = unsafe extern "C" fn(*mut c_void, FfiSlice<u8>);
+pub type PluginActionFn = unsafe extern "C" fn(
+    *mut c_void,
+    FfiSlice<u8>,
+    FfiExecutionContext,
+    *mut *const u8,
+    *mut usize,
+) -> bool;
 
-pub const PLUGIN_ABI_VERSION: u64 = 6;
+/// Current plugin ABI layout and invocation contract.
+///
+/// Version 7 requires plugin instances to be `Send`: the host may move an
+/// instance to its owning worker or camera thread after creation. The export
+/// macros enforce this contract at compile time without changing the FFI layout.
+pub const PLUGIN_ABI_VERSION: u64 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -362,24 +346,11 @@ pub struct FfiEventStoreHandle {
 #[derive(Clone, Copy)]
 pub struct FfiPluginContext {
     pub ctx: *mut c_void,
-    pub raw_events: FfiSlice<FfiCdEvent>,
     pub publish: ContextPublishFn,
     pub get: ContextGetFn,
     pub publish_persistent: ContextPublishFn,
     pub get_persistent: ContextGetFn,
     pub execution: FfiExecutionContext,
-}
-
-/// Frame-independent control invocation. `inbox_json` and every callback
-/// context are borrowed for this call only and must not be retained.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiPluginControlContext {
-    pub ctx: *mut c_void,
-    pub inbox_json: FfiSlice<u8>,
-    pub execution: FfiExecutionContext,
-    pub emit_service_request: ControlEmitFn,
-    pub emit_host_command: ControlEmitFn,
 }
 
 #[repr(C)]
@@ -397,14 +368,10 @@ pub struct PluginVTable {
     pub destroy: unsafe extern "C" fn(*mut c_void),
     pub name: unsafe extern "C" fn(*const c_void) -> FfiString,
     pub description: unsafe extern "C" fn(*const c_void) -> FfiString,
-    pub enabled: unsafe extern "C" fn(*const c_void) -> bool,
-    pub set_enabled: unsafe extern "C" fn(*mut c_void, bool),
-    pub set_runtime_role: PluginRuntimeRoleFn,
     pub reset: unsafe extern "C" fn(*mut c_void),
     pub on_discontinuity: PluginDiscontinuityFn,
     pub input_kind: unsafe extern "C" fn(*const c_void) -> PluginInput,
     pub capabilities: PluginCapabilitiesFn,
-    pub plugin_state_kind: PluginStateKindFn,
     pub num_dependencies: unsafe extern "C" fn(*const c_void) -> usize,
     pub dependency: unsafe extern "C" fn(*const c_void, usize) -> FfiString,
     pub process_frame: unsafe extern "C" fn(
@@ -414,15 +381,7 @@ pub struct PluginVTable {
         *mut FfiPluginContext,
         *const FfiEventStoreHandle,
     ),
-    pub process_control: unsafe extern "C" fn(*mut c_void, *mut FfiPluginControlContext),
-    pub handle_service_request: unsafe extern "C" fn(
-        *mut c_void,
-        FfiSlice<u8>,
-        FfiExecutionContext,
-        *mut *const u8,
-        *mut usize,
-    ),
-    pub control_snapshots: unsafe extern "C" fn(*const c_void, *mut *const u8, *mut usize),
+    pub on_action: PluginActionFn,
     pub settings_schema: unsafe extern "C" fn(*const c_void, *mut *const u8, *mut usize),
     pub get_setting:
         unsafe extern "C" fn(*const c_void, FfiString, *mut *const u8, *mut usize) -> bool,
@@ -432,7 +391,13 @@ pub struct PluginVTable {
     pub host_view_dataset:
         unsafe extern "C" fn(*const c_void, FfiString, *mut *const u8, *mut usize) -> bool,
     pub host_view_dataset_generation: HostViewDatasetGenerationFn,
+    pub control_vtable: *const crate::control::PluginControlVTable,
+    pub source_vtable: *const crate::source::PluginSourceVTable,
 }
+
+// SAFETY: `PluginVTable` contains stateless function pointers and optional
+// pointers to `'static` immutable control and source vtables.
+unsafe impl Sync for PluginVTable {}
 
 pub type PluginEntry = unsafe extern "C" fn() -> *const PluginVTable;
 

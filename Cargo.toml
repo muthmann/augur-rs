@@ -7,15 +7,15 @@ members = [
   "augur-cli",
   "augur-gui",
   "augur-plugin-api",
-  "augur-plugin-types",
   "augur-update",
 ]
+exclude = ["templates/plugin-repo", "dev/augur-dev-gui"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "2.2.1"
+version = "3.0.0"
 authors = ["Mika Uthmann <muthmann@physik.uni-bielefeld.de>"]
 
 [workspace.dependencies]
@@ -32,7 +32,7 @@ egui-wgpu = "0.35"
 egui-phosphor = "0.13"
 egui_extras = "0.35"
 egui_plot = "0.36"
-evt3-core = "0.2.0"
+evt3-core = { package = "evt3", version = "0.5.0", default-features = false }
 hdf5 = { package = "hdf5-metno", version = "0.12.3" }
 rusb = { version = "0.9", features = ["vendored"] }
 serde = { version = "1", features = ["derive"] }
@@ -40,7 +40,6 @@ thiserror = "1"
 toml = "0.8"
 ctrlc = "3"
 rfd = "0.15"
-rustfft = "6"
 semver = "1"
 serde_json = "1"
 sha2 = "0.10"
@@ -51,3 +50,10 @@ gethostname = "1"
 time = { version = "=0.3.36", features = ["formatting"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 dirs = "5"
+
+# Opt-in A/B profile. Keep release defaults portable until representative
+# per-target measurements justify changing the shipped profile.
+[profile.release-thin]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

@@ -8,9 +8,10 @@ authors.workspace = true
 [features]
 default = []
 hdf5 = ["dep:hdf5"]
+test-support = []
 
 [dependencies]
-augur-event-types.workspace = true
+augur-event-types = { workspace = true, features = ["serde"] }
 crossbeam-channel.workspace = true
 evt3-core.workspace = true
 gethostname.workspace = true

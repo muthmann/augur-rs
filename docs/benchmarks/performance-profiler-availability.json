@@ -1,0 +1,25 @@
+{
+  "platform": "macOS 26.6.2, Apple M1 Pro",
+  "command": [
+    "xcrun",
+    "xctrace",
+    "record",
+    "--template",
+    "Power Profiler",
+    "--time-limit",
+    "8s",
+    "--output",
+    "/private/tmp/augur-gui-power-checked.trace",
+    "--launch",
+    "--",
+    "target/release/deps/AugurRS-9a44930b78e71492",
+    "--exact",
+    "app::tests::performance_idle_gui_notifications",
+    "--ignored",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "exit_code": 2,
+  "output": "Starting recording with the Power Profiler template. Launching process: AugurRS-9a44930b78e71492. Time limit: 8.0 s\nCtrl-C to stop the recording\nRun issues were detected (trace is still ready to be viewed):\n* [Error] The Power Profiler instrument is not supported on macOS. Record on iOS or iPadOS instead.\n\nRecording failed with errors. Saving output file...\nOutput file saved as: augur-gui-power-checked.trace\n",
+  "energy_measurement_obtained": false
+}

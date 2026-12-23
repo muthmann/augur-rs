@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_dataset_info_accepts_evt3_start_message() {
+    fn parse_dataset_info_accepts_numpy_start_message() {
         let info = parse_dataset_info(&json!({
             "type": "start_events",
             "name": "unit-test",
@@ -697,7 +697,7 @@ mod tests {
             "timestamp_start_us": 100,
             "timestamp_end_us": 500,
         }))
-        .expect("valid evt3 connector message");
+        .expect("valid event client message");
 
         assert_eq!(info.name.as_deref(), Some("unit-test"));
         assert_eq!((info.width, info.height), (1280, 720));
@@ -724,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn server_speaks_evt3_protocol_and_queues_batch() {
+    fn server_accepts_event_client_and_queues_batch() {
         let ctx = egui::Context::default();
         let mut server = PythonIngressServer::start(ctx, 0).expect("server starts");
         let mut stream = TcpStream::connect(("127.0.0.1", server.port())).expect("client connects");
@@ -738,7 +738,7 @@ mod tests {
             json!({
                 "type": "hello",
                 "protocol": 1,
-                "client": "evt3-python",
+                "client": "augur-events-python",
                 "client_version": "test",
             }),
         );

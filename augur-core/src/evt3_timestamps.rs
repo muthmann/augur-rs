@@ -1,15 +1,22 @@
 pub(crate) const EVT3_TIMESTAMP_PERIOD_US: u64 = 1 << 24;
-const EVT3_WRAP_THRESHOLD_US: u64 = EVT3_TIMESTAMP_PERIOD_US / 2;
 
+/// Maps evt3's already-unwrapped timestamps onto a replay timeline.
+///
+/// A decoder started partway through a recording knows its local rollover
+/// count, but not the recording's absolute epoch. The first nonempty batch
+/// selects one nonnegative epoch offset from the caller's expected timestamp.
+/// CD events and triggers share that offset and retain independent monotonic
+/// clamps, so a trigger can precede a CD event from the same batch.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Evt3TimestampUnwrapper {
-    wrap_count: u64,
-    last_raw_timestamp_us: Option<u64>,
-    last_timestamp_us: Option<u64>,
+pub(crate) struct Evt3TimestampMapper {
     expected_timestamp_us: Option<u64>,
+    epoch_offset_us: u64,
+    anchored: bool,
+    last_cd_timestamp_us: u64,
+    last_trigger_timestamp_us: u64,
 }
 
-impl Evt3TimestampUnwrapper {
+impl Evt3TimestampMapper {
     pub(crate) fn with_expected_timestamp(expected_timestamp_us: u64) -> Self {
         Self {
             expected_timestamp_us: Some(expected_timestamp_us),
@@ -17,159 +24,138 @@ impl Evt3TimestampUnwrapper {
         }
     }
 
-    /// The unwrapped timestamp this stream currently sits at, or the caller's
-    /// expected start hint before the first mapped timestamp. Used as the
-    /// rollover-epoch reference for interleaved secondary streams (triggers).
-    pub(crate) fn reference_timestamp_us(&self) -> Option<u64> {
-        self.last_timestamp_us.or(self.expected_timestamp_us)
-    }
-
-    pub(crate) fn map_timestamp(&mut self, raw_timestamp_us: u64) -> u64 {
-        let mut timestamp_us = if let Some(last_raw_timestamp_us) = self.last_raw_timestamp_us {
-            if raw_timestamp_us < last_raw_timestamp_us
-                && last_raw_timestamp_us - raw_timestamp_us > EVT3_WRAP_THRESHOLD_US
-            {
-                self.wrap_count = self.wrap_count.saturating_add(1);
-            }
-            raw_timestamp_us
-                .saturating_add(self.wrap_count.saturating_mul(EVT3_TIMESTAMP_PERIOD_US))
-        } else {
-            let timestamp_us = self
-                .expected_timestamp_us
-                .take()
-                .map(|expected_timestamp_us| {
-                    nearest_evt3_timestamp_candidate(raw_timestamp_us, expected_timestamp_us)
-                })
-                .unwrap_or(raw_timestamp_us);
-            self.wrap_count = timestamp_us / EVT3_TIMESTAMP_PERIOD_US;
-            timestamp_us
-        };
-
-        if let Some(last_timestamp_us) = self.last_timestamp_us {
-            timestamp_us = timestamp_us.max(last_timestamp_us);
+    /// Anchors once to the earliest observation in the first nonempty batch.
+    /// Call this before mapping either stream from that batch.
+    pub(crate) fn anchor_batch(&mut self, first_cd: Option<u64>, first_trigger: Option<u64>) {
+        if self.anchored {
+            return;
         }
-
-        self.last_raw_timestamp_us = Some(raw_timestamp_us);
-        self.last_timestamp_us = Some(timestamp_us);
-        timestamp_us
-    }
-}
-
-/// Unwraps EVT3 trigger timestamps against the rollover epoch of the CD
-/// stream decoded from the same packets.
-///
-/// Triggers arrive in a separate vector from CD events, so feeding them
-/// through the CD unwrapper sequentially would either count spurious wraps
-/// or clamp mid-packet trigger times up to the packet's last CD timestamp.
-/// Triggers are also too sparse to self-unwrap (two edges more than half a
-/// period apart defeat the wrap heuristic). Instead each trigger picks the
-/// rollover candidate nearest to a reference taken from the CD unwrapper
-/// (or the last mapped trigger, whichever is later), which is exact while
-/// packets are shorter than half the 2^24 µs period — always true in
-/// practice. Monotonicity is enforced within the trigger stream only.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SecondaryTimestampMapper {
-    last_timestamp_us: Option<u64>,
-}
-
-impl SecondaryTimestampMapper {
-    pub(crate) fn map_timestamp(
-        &mut self,
-        raw_timestamp_us: u64,
-        reference_us: Option<u64>,
-    ) -> u64 {
-        let reference_us = match (reference_us, self.last_timestamp_us) {
-            (Some(reference), Some(last)) => reference.max(last),
-            (Some(reference), None) => reference,
-            (None, Some(last)) => last,
-            (None, None) => raw_timestamp_us,
+        let first_timestamp_us = match (first_cd, first_trigger) {
+            (Some(cd), Some(trigger)) => cd.min(trigger),
+            (Some(timestamp), None) | (None, Some(timestamp)) => timestamp,
+            (None, None) => return,
         };
-        let mut timestamp_us = nearest_evt3_timestamp_candidate(raw_timestamp_us, reference_us);
-        if let Some(last) = self.last_timestamp_us {
-            timestamp_us = timestamp_us.max(last);
+        if let Some(expected_timestamp_us) = self.expected_timestamp_us.take() {
+            let difference = expected_timestamp_us.saturating_sub(first_timestamp_us);
+            // Round the nonnegative epoch difference to the nearest period,
+            // preferring the earlier epoch on a tie. Saturation avoids overflow
+            // when the expected timeline approaches u64::MAX.
+            let epochs = difference.saturating_add(EVT3_TIMESTAMP_PERIOD_US / 2 - 1)
+                / EVT3_TIMESTAMP_PERIOD_US;
+            self.epoch_offset_us = epochs * EVT3_TIMESTAMP_PERIOD_US;
         }
-        self.last_timestamp_us = Some(timestamp_us);
-        timestamp_us
+        self.anchored = true;
     }
-}
 
-fn nearest_evt3_timestamp_candidate(raw_timestamp_us: u64, expected_timestamp_us: u64) -> u64 {
-    let period = EVT3_TIMESTAMP_PERIOD_US;
-    let wrap_guess = expected_timestamp_us / period;
-    [
-        wrap_guess.saturating_sub(1),
-        wrap_guess,
-        wrap_guess.saturating_add(1),
-    ]
-    .into_iter()
-    .map(|wrap_count| raw_timestamp_us.saturating_add(wrap_count.saturating_mul(period)))
-    .min_by_key(|&candidate| candidate.abs_diff(expected_timestamp_us))
-    .unwrap_or(raw_timestamp_us)
+    pub(crate) fn map_cd(&mut self, native_timestamp_us: u64) -> u64 {
+        debug_assert!(self.anchored, "anchor the batch before mapping its events");
+        self.last_cd_timestamp_us = native_timestamp_us
+            .saturating_add(self.epoch_offset_us)
+            .max(self.last_cd_timestamp_us);
+        self.last_cd_timestamp_us
+    }
+
+    pub(crate) fn map_trigger(&mut self, native_timestamp_us: u64) -> u64 {
+        debug_assert!(self.anchored, "anchor the batch before mapping its events");
+        self.last_trigger_timestamp_us = native_timestamp_us
+            .saturating_add(self.epoch_offset_us)
+            .max(self.last_trigger_timestamp_us);
+        self.last_trigger_timestamp_us
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Evt3TimestampUnwrapper, EVT3_TIMESTAMP_PERIOD_US};
+    use super::{Evt3TimestampMapper, EVT3_TIMESTAMP_PERIOD_US as PERIOD};
 
     #[test]
-    fn maps_initial_timestamp_to_nearest_expected_rollover_epoch() {
-        let expected_timestamp_us = EVT3_TIMESTAMP_PERIOD_US + 64;
-        let mut unwrapper = Evt3TimestampUnwrapper::with_expected_timestamp(expected_timestamp_us);
+    fn preserves_native_timestamps_and_repeated_values_after_multiple_rollovers() {
+        let mut mapper = Evt3TimestampMapper::default();
+        mapper.anchor_batch(Some(2 * PERIOD + 32), Some(2 * PERIOD + 16));
 
-        assert_eq!(unwrapper.map_timestamp(32), EVT3_TIMESTAMP_PERIOD_US + 32);
+        assert_eq!(mapper.map_cd(2 * PERIOD + 32), 2 * PERIOD + 32);
+        assert_eq!(mapper.map_cd(2 * PERIOD + 32), 2 * PERIOD + 32);
+        assert_eq!(mapper.map_cd(3 * PERIOD + 64), 3 * PERIOD + 64);
+        assert_eq!(mapper.map_trigger(2 * PERIOD + 16), 2 * PERIOD + 16);
+        assert_eq!(mapper.map_trigger(5 * PERIOD + 4), 5 * PERIOD + 4);
     }
 
     #[test]
-    fn unwraps_rollover_monotonically() {
-        let mut unwrapper = Evt3TimestampUnwrapper::default();
-        let before_wrap = EVT3_TIMESTAMP_PERIOD_US - 8;
+    fn aligns_the_first_batch_to_the_nearest_expected_epoch_once() {
+        let mut mapper = Evt3TimestampMapper::with_expected_timestamp(3 * PERIOD + 64);
+        mapper.anchor_batch(None, None);
+        mapper.anchor_batch(Some(32), None);
 
-        assert_eq!(unwrapper.map_timestamp(before_wrap), before_wrap);
-        assert_eq!(unwrapper.map_timestamp(12), EVT3_TIMESTAMP_PERIOD_US + 12);
+        assert_eq!(mapper.map_cd(32), 3 * PERIOD + 32);
+        assert_eq!(mapper.map_cd(32), 3 * PERIOD + 32);
+        mapper.anchor_batch(Some(PERIOD + 32), None);
+        assert_eq!(mapper.map_cd(PERIOD + 32), 4 * PERIOD + 32);
     }
 
     #[test]
-    fn secondary_mapper_follows_cd_epoch_across_rollover() {
-        use super::SecondaryTimestampMapper;
-        let mut cd = Evt3TimestampUnwrapper::default();
-        let mut triggers = SecondaryTimestampMapper::default();
+    fn anchors_to_a_trigger_before_the_batchs_first_cd_event() {
+        let mut mapper = Evt3TimestampMapper::with_expected_timestamp(PERIOD + 16);
+        mapper.anchor_batch(Some(PERIOD + 32), Some(16));
 
-        // CD stream crosses the rollover; the trigger raw timestamps sit on
-        // either side of the wrap within the same packet.
-        let before_wrap = EVT3_TIMESTAMP_PERIOD_US - 8;
-        cd.map_timestamp(before_wrap);
-        assert_eq!(
-            triggers.map_timestamp(before_wrap - 2, cd.reference_timestamp_us()),
-            before_wrap - 2
-        );
-
-        cd.map_timestamp(12); // CD unwraps to period + 12
-        assert_eq!(
-            triggers.map_timestamp(4, cd.reference_timestamp_us()),
-            EVT3_TIMESTAMP_PERIOD_US + 4
-        );
+        assert_eq!(mapper.map_cd(PERIOD + 32), 2 * PERIOD + 32);
+        assert_eq!(mapper.map_trigger(16), PERIOD + 16);
     }
 
     #[test]
-    fn secondary_mapper_does_not_clamp_mid_packet_triggers_to_cd_tail() {
-        use super::SecondaryTimestampMapper;
-        let mut cd = Evt3TimestampUnwrapper::default();
-        let mut triggers = SecondaryTimestampMapper::default();
+    fn trigger_only_batches_anchor_before_the_first_cd_event() {
+        let mut mapper = Evt3TimestampMapper::with_expected_timestamp(4 * PERIOD);
+        mapper.anchor_batch(None, Some(PERIOD + 16));
+        assert_eq!(mapper.map_trigger(PERIOD + 16), 4 * PERIOD + 16);
+        assert_eq!(mapper.map_trigger(3 * PERIOD + 8), 6 * PERIOD + 8);
 
-        // A packet's CD events run to t=5_000, while a trigger fired at
-        // t=1_000 inside the same packet: the trigger must keep its own time.
-        cd.map_timestamp(5_000);
-        assert_eq!(
-            triggers.map_timestamp(1_000, cd.reference_timestamp_us()),
-            1_000
-        );
+        mapper.anchor_batch(Some(4 * PERIOD + 32), None);
+        assert_eq!(mapper.map_cd(4 * PERIOD + 32), 7 * PERIOD + 32);
     }
 
     #[test]
-    fn secondary_mapper_stays_monotonic_without_cd_reference() {
-        use super::SecondaryTimestampMapper;
-        let mut triggers = SecondaryTimestampMapper::default();
-        assert_eq!(triggers.map_timestamp(100, None), 100);
-        assert_eq!(triggers.map_timestamp(50, None), 100);
+    fn clamps_regressions_independently_without_counting_another_rollover() {
+        let mut mapper = Evt3TimestampMapper::default();
+        mapper.anchor_batch(Some(PERIOD + 100), Some(50));
+
+        assert_eq!(mapper.map_cd(PERIOD + 100), PERIOD + 100);
+        assert_eq!(mapper.map_cd(12), PERIOD + 100);
+        assert_eq!(mapper.map_trigger(50), 50);
+        assert_eq!(mapper.map_trigger(20), 50);
+        assert_eq!(mapper.map_cd(PERIOD + 101), PERIOD + 101);
+    }
+
+    #[test]
+    fn does_not_add_an_epoch_already_present_in_native_timestamps() {
+        let mut mapper = Evt3TimestampMapper::with_expected_timestamp(2 * PERIOD + 64);
+        mapper.anchor_batch(Some(2 * PERIOD + 32), None);
+        assert_eq!(mapper.map_cd(2 * PERIOD + 32), 2 * PERIOD + 32);
+        assert_eq!(mapper.map_cd(2 * PERIOD + 33), 2 * PERIOD + 33);
+
+        let mut earlier_hint = Evt3TimestampMapper::with_expected_timestamp(PERIOD);
+        earlier_hint.anchor_batch(Some(2 * PERIOD + 32), None);
+        assert_eq!(earlier_hint.map_cd(2 * PERIOD + 32), 2 * PERIOD + 32);
+    }
+
+    #[test]
+    fn chooses_the_nearest_epoch_with_earlier_ties() {
+        for (expected, offset) in [
+            (PERIOD / 2, 0),
+            (PERIOD / 2 + 1, PERIOD),
+            (2 * PERIOD - 1, 2 * PERIOD),
+        ] {
+            let mut mapper = Evt3TimestampMapper::with_expected_timestamp(expected);
+            mapper.anchor_batch(Some(0), None);
+            assert_eq!(mapper.map_cd(0), offset);
+        }
+    }
+
+    #[test]
+    fn epoch_selection_and_mapping_do_not_overflow() {
+        let mut mapper = Evt3TimestampMapper::with_expected_timestamp(u64::MAX);
+        mapper.anchor_batch(Some(0), None);
+        let offset = u64::MAX - (PERIOD - 1);
+        assert_eq!(mapper.map_cd(0), offset);
+        assert_eq!(mapper.map_cd(PERIOD), u64::MAX);
+        assert_eq!(mapper.map_trigger(u64::MAX), u64::MAX);
     }
 }

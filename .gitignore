@@ -22,3 +22,10 @@
 /.agents/
 /.claude/
 /.opencode/
+
+# Python client build/test output
+__pycache__/
+.pytest_cache/
+*.egg-info/
+/python/build/
+/python/dist/
