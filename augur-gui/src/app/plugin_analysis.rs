@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
@@ -76,6 +76,18 @@ pub(super) fn live_analysis_coverage_text(dispatched: u64, seen: u64) -> String 
         " covering {dispatched} of {seen} accumulation windows ({percent:.0} %), so live series \
          have gaps"
     )
+}
+
+/// Identifies a plugin across sessions: its manifest id, or its folder name for
+/// plugins without one.
+pub(super) fn plugin_key(descriptor: &PluginUiDescriptor) -> String {
+    descriptor.id.clone().unwrap_or_else(|| {
+        descriptor
+            .entry_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    })
 }
 
 pub(super) fn should_dispatch_live_analysis_for_state(
@@ -394,7 +406,6 @@ impl CameraApp {
 
     pub(super) fn reset_analysis(&mut self) {
         self.natural_eof_analysis = None;
-        self.hotpixel_detection.reset();
         self.plugin_context_data.clear();
         self.persistent_context_data.clear();
         self.pending_persistent_updates.clear();
@@ -466,6 +477,7 @@ impl CameraApp {
         if let Some(descriptor) = self.plugin_ui_descriptors.get_mut(index) {
             descriptor.enabled = enabled;
         }
+        self.ui_choices_changed = true;
         self.live_analysis_worker
             .set_plugin_enabled(index, enabled, epoch);
         self.after_live_epoch_bump();
@@ -516,6 +528,82 @@ impl CameraApp {
         let epoch = self.bump_analysis_epoch();
         self.live_analysis_worker.reload_plugin(index, epoch);
         self.after_live_epoch_bump();
+    }
+
+    /// Switch on every loaded plugin that is waiting for it.
+    pub(super) fn enable_requested_plugins(&mut self) {
+        if self.plugins_to_enable.is_empty() {
+            return;
+        }
+        let ready: Vec<(usize, String, bool)> = self
+            .plugin_ui_descriptors
+            .iter()
+            .filter(|descriptor| descriptor.load_error.is_none())
+            .map(|descriptor| (descriptor.index, plugin_key(descriptor), descriptor.enabled))
+            .filter(|(_, key, _)| self.plugins_to_enable.contains(key))
+            .collect();
+        for (index, key, enabled) in ready {
+            self.plugins_to_enable.remove(&key);
+            if !enabled {
+                self.set_plugin_enabled(index, true);
+            }
+        }
+    }
+
+    /// Keys of the plugins that should be on in the next session. A plugin that
+    /// could not be loaded this time keeps its place.
+    pub(super) fn enabled_plugin_keys(&self) -> BTreeSet<String> {
+        self.plugin_ui_descriptors
+            .iter()
+            .filter(|descriptor| descriptor.enabled)
+            .map(plugin_key)
+            .chain(self.plugins_to_enable.iter().cloned())
+            .collect()
+    }
+
+    /// The one entry point to the plugin picker, used in every place.
+    pub(super) fn add_plugins_button(&self, ui: &mut egui::Ui) -> egui::Response {
+        ui.add_enabled(
+            self.plugin_picker.is_available(),
+            egui::Button::new("Add Plugins…"),
+        )
+        .on_hover_text("Choose plugins and install them from GitHub")
+        .on_disabled_hover_text(
+            "Downloads are switched off here. Copy a plugin folder into the plugins folder instead.",
+        )
+    }
+
+    /// Show the plugin picker and load what it installed.
+    pub(super) fn drive_plugin_picker(&mut self, ctx: &egui::Context) {
+        let present: Vec<String> = self
+            .plugin_ui_descriptors
+            .iter()
+            .filter_map(|descriptor| descriptor.id.clone())
+            .collect();
+        if self.plugin_registry_catalog_received {
+            self.plugin_picker.open_on_first_start(&present);
+        }
+        let seen_before = self.plugin_picker.seen();
+        let output = self.plugin_picker.show(ctx, &self.plugins_dir, &present);
+        if self.plugin_picker.seen() != seen_before {
+            self.ui_choices_changed = true;
+        }
+        if !output.installed.is_empty() {
+            self.plugins_to_enable.extend(output.installed);
+            self.plugin_rescan_pending = true;
+        }
+
+        // Loading plugins resets the running analysis and is impossible while a
+        // camera source is open, so it waits until nothing is running.
+        if self.plugin_rescan_pending
+            && self.mode == AppMode::Idle
+            && self.update_blocker().is_none()
+            && !self.camera_configuration_workflow_active()
+        {
+            self.plugin_rescan_pending = false;
+            self.reset_analysis();
+            self.scan_plugins();
+        }
     }
 
     pub(super) fn poll_plugin_updates(&mut self, ctx: &egui::Context) {
@@ -687,13 +775,7 @@ impl CameraApp {
             return;
         };
         let result_epoch = result.epoch;
-        let mut output = result.output;
-        if self.hotpixel_detection.enabled() {
-            if let Some(frame) = &self.latest_frame {
-                self.hotpixel_detection.process_frame(frame, &mut output);
-            }
-        }
-        self.analysis_output = output;
+        self.analysis_output = result.output;
         self.plugin_context_data = result.context_data;
         self.persistent_context_data = result.persistent_data;
         // Keep host-authored updates that are still in flight visible in the
@@ -783,6 +865,7 @@ impl CameraApp {
         if !self.plugin_registry_catalog_received || result.epoch >= current_epoch {
             self.plugin_ui_descriptors = result.ui_descriptors;
             self.plugin_registry_catalog_received = true;
+            self.enable_requested_plugins();
         }
         // Analysis snapshots and status describe worker state computed
         // against a superseded epoch, so they are dropped.
@@ -1161,10 +1244,6 @@ impl CameraApp {
 
     pub(super) fn run_analysis(&mut self, frame: &PreviewFrame) {
         self.analysis_output = AnalysisOutput::default();
-        if self.hotpixel_detection.enabled() {
-            self.hotpixel_detection
-                .process_frame(frame, &mut self.analysis_output);
-        }
         if self.runtime_plugins_enabled() {
             let epoch = self.current_analysis_epoch();
             let stream_metadata_json = self.cached_stream_metadata_json();
@@ -1237,61 +1316,5 @@ impl CameraApp {
             self.mark_host_view_datasets_stale();
             ctx.request_repaint();
         }
-    }
-
-    pub(super) fn latest_detected_hotpixels(&self) -> Vec<(u16, u16)> {
-        self.hotpixel_detection.detected_pixels().to_vec()
-    }
-
-    pub(super) fn copy_detected_hotpixels_to_mask(&mut self) {
-        if self.settings_are_locked() {
-            self.toast_queue.push(
-                "Camera settings are locked by the active configuration session",
-                crate::toast::ToastTone::Warn,
-            );
-            return;
-        }
-
-        let detected = self.latest_detected_hotpixels();
-        if detected.is_empty() {
-            self.analysis_notice = Some("No detected hotpixels are available to copy.".into());
-            self.toast_queue.push(
-                "No hotpixels available to copy",
-                crate::toast::ToastTone::Warn,
-            );
-            return;
-        }
-
-        let max_slots = self.camera_capabilities.pixel_mask.max_slots;
-        let mut added = 0;
-        let mut duplicates = 0;
-        let mut capacity_skipped = 0;
-
-        for pixel in detected {
-            if self.config.pixel_mask.masked_pixels.contains(&pixel) {
-                duplicates += 1;
-                continue;
-            }
-            if max_slots.is_some_and(|limit| self.config.pixel_mask.masked_pixels.len() >= limit) {
-                capacity_skipped += 1;
-                continue;
-            }
-            self.config.pixel_mask.masked_pixels.push(pixel);
-            added += 1;
-        }
-
-        if added > 0 && self.mode != AppMode::Replaying {
-            self.config_dirty = self.controller.is_some();
-        }
-
-        let msg = if capacity_skipped > 0 {
-            format!(
-                "Mask copy: added {added}, duplicates {duplicates}, skipped by mask slot limit {capacity_skipped}."
-            )
-        } else {
-            format!("Mask copy: added {added}, duplicates {duplicates}.")
-        };
-        self.analysis_notice = Some(msg.clone());
-        self.toast_queue.push(msg, crate::toast::ToastTone::Success);
     }
 }

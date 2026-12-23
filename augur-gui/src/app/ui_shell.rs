@@ -1,3 +1,4 @@
+use crate::viewer_tools::ScaleBarPosition;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -21,7 +22,7 @@ use crate::{
     settings::draw_settings,
     viewer_widget::{
         draw_replay_transport, draw_text_placeholder, draw_viewer, draw_viewer_bottom_chrome,
-        draw_viewer_canvas, draw_viewer_top_chrome, replay_speed_matches,
+        draw_viewer_canvas, draw_viewer_title, draw_viewer_top_chrome, replay_speed_matches,
         viewer_bottom_chrome_reserve, AppMode, PreviewTool, ViewerInput, ViewerOutput,
         REPLAY_SPEED_OPTIONS,
     },
@@ -37,7 +38,7 @@ use super::{
 };
 
 impl eframe::App for CameraApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let gui_update_started = Instant::now();
         let ctx = &ui.ctx().clone();
         self.apply_theme_to_ctx(ctx);
@@ -76,6 +77,16 @@ impl eframe::App for CameraApp {
         let mut open_plugins_dir_requested = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
+                if crate::theme::icon_toggle_button(
+                    ui,
+                    self.settings_panel_open,
+                    egui_phosphor::regular::SIDEBAR_SIMPLE,
+                    "Camera settings  (\u{2318}[)",
+                )
+                .clicked()
+                {
+                    self.settings_panel_open = !self.settings_panel_open;
+                }
                 // ── Brand ─────────────────────────────────────────────────────
                 let palette = crate::theme::palette_for_visuals(ui.visuals());
                 if let Some(handle) = &self.brand_logo {
@@ -124,36 +135,10 @@ impl eframe::App for CameraApp {
                         }
                         ui.separator();
                     } else {
-                        let output_enabled = mode != AppMode::Recording;
-                        ui.horizontal(|ui| {
-                            ui.label("Output:");
-                            ui.add_enabled(
-                                output_enabled,
-                                egui::TextEdit::singleline(&mut self.output_path)
-                                    .desired_width(180.0),
-                            );
-                            if ui
-                                .add_enabled(output_enabled, egui::Button::new("Browse…"))
-                                .clicked()
-                            {
-                                self.choose_output_path();
-                                ui.close();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(
-                                output_enabled,
-                                egui::Checkbox::new(
-                                    &mut self.always_timestamp,
-                                    "Always add timestamp",
-                                ),
-                            );
-                        });
-                        ui.separator();
                         if ui
                             .add_enabled(
                                 mode == AppMode::Idle,
-                                egui::Button::new("Open Replay…").shortcut_text("\u{2318}O"),
+                                egui::Button::new("Open Recording…").shortcut_text("\u{2318}O"),
                             )
                             .clicked()
                         {
@@ -446,17 +431,9 @@ impl eframe::App for CameraApp {
                         );
                     }
 
-                    if self.hotpixel_detection.enabled() || has_runtime_plugins {
+                    if has_runtime_plugins {
                         ui.separator();
                         crate::theme::section_subhead(ui, "Live analysis");
-                        let mut hotpixel_enabled = self.hotpixel_detection.enabled();
-                        if ui
-                            .checkbox(&mut hotpixel_enabled, "Hotpixel Detection")
-                            .changed()
-                        {
-                            self.hotpixel_detection.set_enabled(hotpixel_enabled);
-                            analysis_toggle_changed = true;
-                        }
                         let plugin_toggles: Vec<(usize, String, bool)> = self
                             .plugin_ui_descriptors
                             .iter()
@@ -525,14 +502,17 @@ impl eframe::App for CameraApp {
                             .filter(|(_, _, is_virtual)| *is_virtual == virtual_group)
                         {
                             let active = self.active_driver_id.as_deref() == Some(driver_id);
-                            let indicator = if active { "✓ " } else { "" };
+                            let indicator = if active {
+                                format!("{} ", egui_phosphor::regular::CHECK)
+                            } else {
+                                String::new()
+                            };
                             if ui
                                 .add_enabled(
                                     mode == AppMode::Idle,
-                                    egui::Button::new(format!(
-                                        "{indicator}{display_name} ({driver_id})"
-                                    )),
+                                    egui::Button::new(format!("{indicator}{display_name}")),
                                 )
+                                .on_hover_text(format!("Select this source. Driver: {driver_id}"))
                                 .clicked()
                             {
                                 self.probe_camera_driver(Some(driver_id));
@@ -544,9 +524,8 @@ impl eframe::App for CameraApp {
                     if ui
                         .add_enabled(
                             mode == AppMode::Idle
-                                && self.camera_info.is_some()
                                 && !camera_configuration_workflow_active,
-                            egui::Button::new("Preview").shortcut_text("\u{2318}P"),
+                            egui::Button::new("Start Preview").shortcut_text("\u{2318}P"),
                         )
                         .clicked()
                     {
@@ -556,7 +535,6 @@ impl eframe::App for CameraApp {
                     if ui
                         .add_enabled(
                             (mode == AppMode::Idle || mode == AppMode::Previewing)
-                                && self.camera_info.is_some()
                                 && !camera_configuration_workflow_active,
                             egui::Button::new("Record").shortcut_text("\u{2318}R"),
                         )
@@ -581,7 +559,7 @@ impl eframe::App for CameraApp {
                         .add_enabled(
                             (mode == AppMode::Previewing || mode == AppMode::Recording)
                                 && !settings_locked,
-                            crate::theme::primary_button("Apply Settings"),
+                            egui::Button::new("Apply Settings"),
                         )
                         .clicked()
                     {
@@ -1009,17 +987,50 @@ impl eframe::App for CameraApp {
                             viewer.scale_bar_settings.show = scale_bar_show;
                         });
                     }
-                    let mut dark_mode = self.theme_preference.is_dark();
+                    if scale_bar_show {
+                        ui.menu_button("Scale Bar Position", |ui| {
+                            let mut position =
+                                self.with_active_viewer(|viewer| viewer.scale_bar_settings.position);
+                            for (candidate, label) in [
+                                (ScaleBarPosition::TopLeft, "Top left"),
+                                (ScaleBarPosition::TopRight, "Top right"),
+                                (ScaleBarPosition::BottomLeft, "Bottom left"),
+                                (ScaleBarPosition::BottomRight, "Bottom right"),
+                            ] {
+                                if ui.radio_value(&mut position, candidate, label).clicked() {
+                                    self.with_active_viewer_mut(|viewer| {
+                                        viewer.scale_bar_settings.position = position;
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    let mut link_roi = self.with_active_viewer(|viewer| {
+                        viewer.investigation.link_roi_between_2d_and_3d
+                    });
                     if ui
-                        .checkbox(&mut dark_mode, "Dark Mode")
-                        .on_hover_text("Switch between the light and dark GUI themes.")
+                        .checkbox(&mut link_roi, "Link 2D ROI to 3D and Tables        L")
+                        .on_hover_text(
+                            "The selected 2D ROI filters linked tables and marks the focus \
+                             box in 3D.",
+                        )
                         .changed()
                     {
-                        self.set_theme_preference(
-                            ctx,
-                            UiThemePreference::from_dark_mode(dark_mode),
-                        );
+                        self.with_active_viewer_mut(|viewer| {
+                            viewer.investigation.link_roi_between_2d_and_3d = link_roi;
+                        });
+                        self.sync_active_analysis_roi();
                     }
+                    ui.menu_button("Theme", |ui| {
+                        for preference in UiThemePreference::ALL {
+                            if ui
+                                .radio(self.theme_preference == preference, preference.label())
+                                .clicked()
+                            {
+                                self.set_theme_preference(ctx, preference);
+                            }
+                        }
+                    });
                     ui.separator();
                     let window_views: Vec<ResolvedHostView> =
                         self.host_view_registry
@@ -1084,6 +1095,10 @@ impl eframe::App for CameraApp {
 
                 // ── Plugins ───────────────────────────────────────────────────
                 ui.menu_button("Plugins", |ui| {
+                    if self.add_plugins_button(ui).clicked() {
+                        self.plugin_picker.open();
+                        ui.close();
+                    }
                     if ui
                         .button("Plugin Manager…")
                         .clicked()
@@ -1132,6 +1147,16 @@ impl eframe::App for CameraApp {
 
                 // ── Right-aligned status area ────────────────────────────────
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::theme::icon_toggle_button_mirrored(
+                        ui,
+                        self.analysis_panel_open,
+                        egui_phosphor::regular::SIDEBAR_SIMPLE,
+                        "Analysis  (\u{2318}])",
+                    )
+                    .clicked()
+                    {
+                        self.analysis_panel_open = !self.analysis_panel_open;
+                    }
                     let mode_tone = match mode {
                         AppMode::Idle => crate::theme::Tone::Neutral,
                         AppMode::Previewing => crate::theme::Tone::Info,
@@ -1255,23 +1280,14 @@ impl eframe::App for CameraApp {
 
         if self.settings_panel_open {
             egui::Panel::left("settings")
-                .exact_size(224.0)
-                .resizable(false)
-                .show_separator_line(false)
+                .default_size(SETTINGS_PANEL_WIDTH)
+                .size_range(224.0..=400.0)
+                .resizable(true)
+                .frame(crate::theme::column_frame(ui))
                 .show(ui, |ui| {
-                    if crate::theme::panel_header(
-                        ui,
-                        Some(egui_phosphor::regular::SLIDERS_HORIZONTAL),
-                        "Camera Settings",
-                        Some(crate::theme::PanelToggle {
-                            glyph: egui_phosphor::regular::CARET_LEFT,
-                            tooltip: "Collapse settings panel",
-                        }),
-                    ) {
-                        self.settings_panel_open = false;
-                    }
-                    self.draw_capture_controls(ui, mode);
-                    ui.add_space(crate::theme::sp::SP_2);
+                    crate::theme::panel_header(ui, |ui| {
+                        crate::theme::panel_title(ui, "Camera Settings");
+                    });
 
                     // The footer is claimed *before* the scroll area, not
                     // appended after it. `auto_shrink([false, false])` makes the
@@ -1279,68 +1295,53 @@ impl eframe::App for CameraApp {
                     // Apply Settings and the recording lock past the bottom of
                     // the window at 1210x768 — reachable by screen readers,
                     // invisible to everyone else.
-                    if mode != AppMode::Replaying {
+                    if matches!(mode, AppMode::Previewing | AppMode::Recording) {
                         egui::Panel::bottom("settings_footer")
                             .frame(egui::Frame::NONE)
                             .show_separator_line(false)
                             .show(ui, |ui| {
                                 ui.separator();
-                                if matches!(mode, AppMode::Previewing | AppMode::Recording) {
-                                    let dirty = self.config_dirty || self.acq_dirty;
-                                    let apply = ui
-                                        .add_enabled(
-                                            !settings_locked && dirty,
-                                            crate::theme::primary_button("Apply Settings"),
-                                        )
-                                        .on_hover_text(if settings_locked {
-                                            "Settings are locked for this recording"
-                                        } else if dirty {
-                                            "Send the edited settings to the running camera"
-                                        } else {
-                                            "No local edits to send — the camera already \
-                                             runs these settings"
-                                        });
-                                    if apply.clicked() {
-                                        self.apply_runtime_changes();
-                                    }
+                                let dirty = self.config_dirty || self.acq_dirty;
+                                let apply = ui
+                                    .add_enabled(
+                                        !settings_locked && dirty,
+                                        crate::theme::primary_button("Apply Settings")
+                                            .min_size(egui::vec2(ui.available_width(), 26.0)),
+                                    )
+                                    .on_hover_text("Send the edited settings to the running camera")
+                                    .on_disabled_hover_text(if settings_locked {
+                                        "Settings are locked for this recording"
+                                    } else {
+                                        "No local edits to send \u{2014} the camera already \
+                                         runs these settings"
+                                    });
+                                if apply.clicked() {
+                                    self.apply_runtime_changes();
                                 }
-                                ui.checkbox(
-                                    &mut self.lock_settings_while_recording,
-                                    "Lock settings while recording",
-                                );
                             });
                     }
 
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            // Mode note banner — styled as panel-note.
                             match mode {
                                 AppMode::Replaying => {
-                                    ui.vertical(|ui| {
-                                        ui.small("Replay mode — camera controls shown as read-only reference.");
-                                        if let Some(notice) = &self.replay_notice {
-                                            ui.colored_label(ui.visuals().warn_fg_color, notice);
-                                        }
-                                    });
+                                    ui.small("Replay: the settings are shown for reference.");
+                                    if let Some(notice) = &self.replay_notice {
+                                        ui.colored_label(ui.visuals().warn_fg_color, notice);
+                                    }
                                     ui.separator();
                                 }
                                 AppMode::Recording if settings_locked => {
-                                    ui.small("Recording: settings are locked.");
+                                    ui.small("Settings are locked while recording.");
                                     ui.separator();
                                 }
-                                AppMode::Recording => {
-                                    ui.small("Recording: edits stay local until you click Apply Settings.");
-                                    ui.separator();
-                                }
-                                AppMode::Previewing => {
-                                    ui.small("Previewing: edits stay local until you click Apply Settings.");
-                                    ui.separator();
-                                }
-                                AppMode::Idle => {
-                                    ui.small("Idle: edits change the local config for the next recording.");
-                                    ui.separator();
-                                }
+                                _ => {}
+                            }
+
+                            if mode != AppMode::Replaying {
+                                self.draw_recording_section(ui, mode);
+                                ui.separator();
                             }
 
                             let trigger_stats = self
@@ -1373,62 +1374,41 @@ impl eframe::App for CameraApp {
                             }
                         });
                 });
-        } else {
-            egui::Panel::left("settings-collapsed")
-                .exact_size(COLLAPSED_PANEL_WIDTH)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame({
-                    // Zero inner margin: keeps set_min_width(32) within panel_rect
-                    // so allocate_left_panel allocates exactly 32px, not 48px.
-                    let mut f = egui::Frame::side_top_panel(&ctx.style_of(ctx.theme()));
-                    f.inner_margin = egui::Margin::ZERO;
-                    f
-                })
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(crate::theme::sp::SP_2);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("▶")
-                                        .size(14.0)
-                                        .color(ui.visuals().weak_text_color()),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.settings_panel_open = true;
-                        }
-                    });
-                });
         }
 
-        let enabled_plugin_names = self.enabled_plugin_names();
-        let hotpixel_enabled = self.hotpixel_detection.enabled();
-        let has_analysis_extensions = hotpixel_enabled || !enabled_plugin_names.is_empty();
         if self.analysis_panel_open {
             egui::Panel::right("analysis")
                 .default_size(ANALYSIS_PANEL_WIDTH)
-                .min_size(320.0)
-                .max_size(420.0)
+                .size_range(260.0..=520.0)
                 .resizable(true)
-                .show_separator_line(false)
+                .frame(crate::theme::column_frame(ui))
                 .show(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     ui.vertical(|ui| {
-                        if crate::theme::panel_header(
-                            ui,
-                            Some(egui_phosphor::regular::STACK),
-                            "Analysis",
-                            Some(crate::theme::PanelToggle {
-                                glyph: egui_phosphor::regular::CARET_RIGHT,
-                                tooltip: "Collapse analysis panel",
-                            }),
-                        ) {
-                            self.analysis_panel_open = false;
-                        }
+                        crate::theme::panel_header(ui, |ui| {
+                            crate::theme::panel_title(ui, "Analysis");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if crate::theme::icon_button(
+                                    ui,
+                                    egui_phosphor::regular::PUZZLE_PIECE,
+                                    "Plugin Manager",
+                                )
+                                .clicked()
+                                {
+                                    self.plugins_window_open = !self.plugins_window_open;
+                                }
+                                if crate::theme::icon_button(
+                                    ui,
+                                    egui_phosphor::regular::FLASK,
+                                    "Analysis runs: exact, exportable results",
+                                )
+                                .clicked()
+                                {
+                                    self.analysis_runs.panel_open = !self.analysis_runs.panel_open;
+                                }
+                            });
+                        });
+                        self.render_notices_footer(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("analysis_panel_scroll")
                             .hscroll(false)
@@ -1440,8 +1420,8 @@ impl eframe::App for CameraApp {
                             .show(ui, |ui| {
                                 egui::Frame::NONE
                                     .inner_margin(egui::Margin {
-                                        left: crate::theme::sp::SP_3 as i8,
-                                        right: crate::theme::sp::SP_4 as i8,
+                                        left: 0,
+                                        right: crate::theme::sp::SP_2 as i8,
                                         top: 0,
                                         bottom: crate::theme::sp::SP_3 as i8,
                                     })
@@ -1449,103 +1429,15 @@ impl eframe::App for CameraApp {
                                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                         self.render_investigation_inspector(ui);
 
-                                        if has_analysis_extensions {
-                                            ui.separator();
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        egui_phosphor::regular::LIGHTNING,
-                                                    )
-                                                    .size(12.0)
-                                                    .color(
-                                                        crate::theme::palette_for_visuals(
-                                                            ui.visuals(),
-                                                        )
-                                                        .fg_2,
-                                                    ),
-                                                );
-                                                crate::theme::section_subhead(ui, "Extensions");
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if crate::theme::icon_button(
-                                                            ui,
-                                                            egui_phosphor::regular::GEAR,
-                                                            "Plugin Manager",
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            self.plugins_window_open =
-                                                                !self.plugins_window_open;
-                                                        }
-                                                    },
-                                                );
-                                            });
+                                        ui.separator();
+                                        crate::theme::section_subhead(ui, "Extensions");
+                                        if self.plugin_ui_descriptors.is_empty() {
+                                            ui.weak("No plugins are installed.");
+                                            if self.add_plugins_button(ui).clicked() {
+                                                self.plugin_picker.open();
+                                            }
+                                        } else {
                                     ui.add_space(crate::theme::sp::SP_1);
-
-                                    if hotpixel_enabled {
-                                        let mut stage_changed = false;
-                                        ui.push_id("hotpixel_card", |ui| {
-                                            crate::theme::card_frame(ui).show(ui, |ui| {
-                                                // Compact one-row title: eye toggle + plugin name +
-                                                // right-aligned `● active` status chip. Matches the
-                                                // design's `.plugin-card-title` row.
-                                                let row_width = ui.available_width();
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(row_width, 22.0),
-                                                    egui::Layout::left_to_right(egui::Align::Center),
-                                                    |ui| {
-                                                        let palette =
-                                                            crate::theme::palette_for_visuals(
-                                                                ui.visuals(),
-                                                            );
-                                                        if crate::theme::icon_button(
-                                                            ui,
-                                                            egui_phosphor::regular::EYE,
-                                                            "Disable hotpixel detection",
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            self.hotpixel_detection
-                                                                .set_enabled(false);
-                                                            analysis_toggle_changed = true;
-                                                        }
-                                                        ui.add_space(crate::theme::sp::SP_1);
-                                                        ui.label(
-                                                            egui::RichText::new("hotpixel-detection")
-                                                                .strong()
-                                                                .size(13.0)
-                                                                .color(palette.ink),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                crate::theme::chip(
-                                                                    ui,
-                                                                    "\u{25CF} active",
-                                                                    crate::theme::Tone::Success,
-                                                                );
-                                                                if self.hotpixel_detection.is_dirty() {
-                                                                    stage_dirty_badge(ui, true);
-                                                                }
-                                                            },
-                                                        );
-                                                    },
-                                                );
-                                                ui.add_space(crate::theme::sp::SP_1);
-                                                stage_changed =
-                                                    self.hotpixel_detection.render_ui(ui, false);
-                                            });
-                                        });
-                                        analysis_parameter_changed |= stage_changed;
-                                        if !enabled_plugin_names.is_empty() {
-                                            ui.separator();
-                                        }
-                                    }
 
                                     let descriptors = self.plugin_ui_descriptors.clone();
                                     let enabled_ids: Vec<String> = descriptors
@@ -1628,6 +1520,7 @@ impl eframe::App for CameraApp {
                                                                                     "off",
                                                                                     crate::theme::Tone::Neutral,
                                                                                 );
+                                                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                                                 ui.add(
                                                                                     egui::Label::new(
                                                                                         egui::RichText::new(
@@ -1639,6 +1532,7 @@ impl eframe::App for CameraApp {
                                                                                     )
                                                                                     .truncate(),
                                                                                 );
+                                                                                });
                                                                             },
                                                                         );
                                                                     },
@@ -1707,11 +1601,7 @@ impl eframe::App for CameraApp {
                                                                     "\u{25CF} active",
                                                                     crate::theme::Tone::Success,
                                                                 );
-                                                                crate::theme::chip(
-                                                                    ui,
-                                                                    phase_label,
-                                                                    crate::theme::Tone::Info,
-                                                                );
+                                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         egui::RichText::new(
@@ -1722,31 +1612,34 @@ impl eframe::App for CameraApp {
                                                                         .color(p.ink),
                                                                     )
                                                                     .truncate(),
-                                                                );
+                                                                )
+                                                                .on_hover_text(format!(
+                                                                    "{plugin_name} {}\nInput: {phase_label}",
+                                                                    descriptor.version
+                                                                ));
+                                                                });
                                                             },
                                                         );
                                                     },
                                                 );
-                                                ui.horizontal_wrapped(|ui| {
-                                                    crate::theme::chip(
-                                                        ui,
-                                                        &format!("{dataset_count} datasets"),
-                                                        crate::theme::Tone::Neutral,
-                                                    );
-                                                    crate::theme::chip(
-                                                        ui,
-                                                        &format!("{panel_view_count} views"),
-                                                        crate::theme::Tone::Neutral,
-                                                    );
-                                                    crate::theme::chip(
-                                                        ui,
-                                                        &format!(
-                                                            "{} deps",
-                                                            descriptor.dependencies.len()
-                                                        ),
-                                                        crate::theme::Tone::Neutral,
-                                                    );
-                                                });
+                                                if dataset_count + panel_view_count > 0 {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for (count, one, many) in [
+                                                            (dataset_count, "dataset", "datasets"),
+                                                            (panel_view_count, "view", "views"),
+                                                        ] {
+                                                            if count > 0 {
+                                                                let noun =
+                                                                    if count == 1 { one } else { many };
+                                                                crate::theme::chip(
+                                                                    ui,
+                                                                    &format!("{count} {noun}"),
+                                                                    crate::theme::Tone::Neutral,
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                }
                                                 if !descriptor.description.is_empty() {
                                                     ui.weak(&descriptor.description);
                                                 }
@@ -1806,38 +1699,11 @@ impl eframe::App for CameraApp {
                         });
                     });
                 });
-        } else {
-            egui::Panel::right("analysis_collapsed")
-                .exact_size(COLLAPSED_PANEL_WIDTH)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame({
-                    let mut f = egui::Frame::side_top_panel(&ctx.style_of(ctx.theme()));
-                    f.inner_margin = egui::Margin::ZERO;
-                    f
-                })
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(crate::theme::sp::SP_2);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("◀")
-                                        .size(14.0)
-                                        .color(ui.visuals().weak_text_color()),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.analysis_panel_open = true;
-                        }
-                    });
-                });
         }
 
         let mut reload_requested = None;
         let mut rescan_requested = false;
+        let mut add_plugins_requested = false;
         let mut open_dir_requested = false;
         let mut manager_toggle: Option<(usize, bool)> = None;
         let mut plugin_update_check_requested = false;
@@ -1857,7 +1723,7 @@ impl eframe::App for CameraApp {
             .default_width(760.0)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Directory: {plugins_dir_display}"));
+                    add_plugins_requested = self.add_plugins_button(ui).clicked();
                     if ui
                         .add_enabled(
                             !camera_configuration_workflow_active,
@@ -1887,14 +1753,18 @@ impl eframe::App for CameraApp {
                     {
                         plugin_update_check_requested = true;
                     }
-                    if ui.button("Open Plugins Folder").clicked() {
+                    if ui
+                        .button("Open Plugins Folder")
+                        .on_hover_text(&plugins_dir_display)
+                        .clicked()
+                    {
                         open_dir_requested = true;
                     }
                 });
                 ui.separator();
 
                 if manager_descriptors.is_empty() {
-                    ui.label("No plugins found. Build a plugin cdylib and copy it together with plugin.toml into the plugins directory.");
+                    ui.label("No plugins are installed. Click Add Plugins…, or copy a plugin folder into the plugins folder and scan again.");
                     return;
                 }
 
@@ -2018,6 +1888,9 @@ impl eframe::App for CameraApp {
                     });
             });
         self.plugins_window_open = plugins_window_open;
+        if add_plugins_requested {
+            self.plugin_picker.open();
+        }
 
         if plugin_update_check_requested {
             self.plugin_updates.check_all(&self.plugin_ui_descriptors);
@@ -2071,7 +1944,6 @@ impl eframe::App for CameraApp {
             .controller
             .as_ref()
             .and_then(PipelineController::sensor_monitoring);
-        let detected_hotpixels = self.latest_detected_hotpixels();
         let mut main_viewer_output: Option<ViewerOutput> = None;
         let mut main_3d_output = None;
         let mut return_preview_to_main = false;
@@ -2079,11 +1951,21 @@ impl eframe::App for CameraApp {
         let investigation_points_2d = self.build_investigation_points_2d();
         let investigation_scene_3d = self.build_investigation_scene_3d();
         // Auto-fit camera to scene bounds when data first appears
-        if !self.viewer.investigation_3d.auto_fitted && !investigation_scene_3d.is_empty() {
-            self.viewer
-                .investigation_3d
-                .fit_to_scene(&investigation_scene_3d);
-            self.viewer.investigation_3d.auto_fitted = true;
+        if let Some((frame_size, end_us)) = self
+            .latest_frame
+            .as_ref()
+            .map(|frame| ([frame.width, frame.height], frame.window_end_us))
+        {
+            self.with_active_viewer_mut(|viewer| {
+                let history = &viewer.workspace.point_cloud;
+                let history_full = history
+                    .visible_summary_at(end_us)
+                    .retained_time_span_ms
+                    .is_some_and(|retained| retained >= history.time_window_ms * 0.8);
+                viewer
+                    .investigation_3d
+                    .auto_fit(&investigation_scene_3d, frame_size, history_full);
+            });
         }
         self.handle_investigation_shortcuts(ctx, &investigation_scene_3d);
 
@@ -2099,16 +1981,11 @@ impl eframe::App for CameraApp {
                         input.consume_key(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
                     )
                 });
-            if start_preview
-                && mode == AppMode::Idle
-                && self.camera_info.is_some()
-                && !camera_configuration_workflow_active
-            {
+            if start_preview && mode == AppMode::Idle && !camera_configuration_workflow_active {
                 self.start_preview();
             }
             if start_recording
                 && matches!(mode, AppMode::Idle | AppMode::Previewing)
-                && self.camera_info.is_some()
                 && !camera_configuration_workflow_active
             {
                 self.start_recording();
@@ -2141,188 +2018,205 @@ impl eframe::App for CameraApp {
             self.render_host_view_dock(ui);
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.popup_open {
-                let max_image_height = (ui.available_size().y - 56.0).max(180.0);
-                draw_text_placeholder(ui, max_image_height, "Preview open in separate window");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(crate::theme::primary_button("Return preview"))
-                        .clicked()
-                    {
-                        return_preview_to_main = true;
-                    }
+        let virtual_sources = self.virtual_sources();
+        let central_frame = crate::theme::column_frame(ui);
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| {
+                crate::theme::panel_header(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.draw_capture_controls(ui, mode);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            draw_viewer_title(
+                                ui,
+                                mode,
+                                self.camera_info.as_ref(),
+                                &self.config.roi,
+                            );
+                        });
+                    });
                 });
-            } else {
-                let latest_frame_for_hover = self.latest_frame.clone();
-                let main_time_surface_hover_value = self.preview_time_surface_hover_value(
-                    self.viewer.preview_mode,
-                    self.viewer.workspace.hover_sensor,
-                    self.viewer.time_surface_tau_us,
-                    latest_frame_for_hover.as_ref(),
-                );
-                let selected_row = self.viewer.investigation.primary_selection().cloned();
-                let replay_state = self.viewer_replay_state();
-                // Copied out before the closure: calling `self.pixel_scale()`
-                // inside it would borrow all of `*self` for as long as
-                // `make_input` lives.
-                let pixel_scale = self.pixel_scale();
-                let make_input = |viewer_id: &'static str| ViewerInput {
-                    texture: self.texture.as_ref(),
-                    frame: self.latest_frame.as_ref(),
-                    time_surface_hover_value: main_time_surface_hover_value,
-                    overlays: &self.analysis_output.overlays,
-                    camera_info: self.camera_info.as_ref(),
-                    pixel_scale,
-                    config: &self.config,
-                    investigation_points_2d: &investigation_points_2d,
-                    selected_row: selected_row.as_ref(),
-                    mode: self.mode,
-                    settings_locked,
-                    pipeline_stats: pipeline_stats.as_ref(),
-                    sensor_monitoring: sensor_monitoring.as_ref(),
-                    replay: replay_state,
-                    analysis_warnings: &self.analysis_output.warnings,
-                    analysis_notice: self.analysis_notice.as_deref(),
-                    detected_hotpixels: &detected_hotpixels,
-                    config_dirty: self.config_dirty,
-                    acq_dirty: self.acq_dirty,
-                    replay_open_task_active: self.replay_open_task.is_some(),
-                    replay_notice: self.replay_notice.as_deref(),
-                    last_error: self.last_error.as_deref(),
-                    external_streaming,
-                    external_streaming_label,
-                    popup_active: false,
-                    popup_button_tooltip: "Open in separate window",
-                    viewer_id,
-                };
+                if self.popup_open {
+                    let max_image_height = (ui.available_size().y - 56.0).max(180.0);
+                    draw_text_placeholder(ui, max_image_height, "Preview open in separate window");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(crate::theme::primary_button("Return preview"))
+                            .clicked()
+                        {
+                            return_preview_to_main = true;
+                        }
+                    });
+                } else {
+                    let latest_frame_for_hover = self.latest_frame.clone();
+                    let main_time_surface_hover_value = self.preview_time_surface_hover_value(
+                        self.viewer.preview_mode,
+                        self.viewer.workspace.hover_sensor,
+                        self.viewer.time_surface_tau_us,
+                        latest_frame_for_hover.as_ref(),
+                    );
+                    let selected_row = self.viewer.investigation.primary_selection().cloned();
+                    let replay_state = self.viewer_replay_state();
+                    // Copied out before the closure: calling `self.pixel_scale()`
+                    // inside it would borrow all of `*self` for as long as
+                    // `make_input` lives.
+                    let pixel_scale = self.pixel_scale();
+                    let make_input = |viewer_id: &'static str| ViewerInput {
+                        texture: self.texture.as_ref(),
+                        frame: self.latest_frame.as_ref(),
+                        time_surface_hover_value: main_time_surface_hover_value,
+                        overlays: &self.analysis_output.overlays,
+                        camera_info: self.camera_info.as_ref(),
+                        virtual_sources: &virtual_sources,
+                        last_recording: self.last_recording.as_deref(),
+                        pixel_scale,
+                        config: &self.config,
+                        investigation_points_2d: &investigation_points_2d,
+                        selected_row: selected_row.as_ref(),
+                        mode: self.mode,
+                        settings_locked,
+                        pipeline_stats: pipeline_stats.as_ref(),
+                        sensor_monitoring: sensor_monitoring.as_ref(),
+                        replay: replay_state,
+                        analysis_warnings: &self.analysis_output.warnings,
+                        analysis_notice: self.analysis_notice.as_deref(),
+                        config_dirty: self.config_dirty,
+                        acq_dirty: self.acq_dirty,
+                        replay_open_task_active: self.replay_open_task.is_some(),
+                        replay_notice: self.replay_notice.as_deref(),
+                        last_error: self.last_error.as_deref(),
+                        external_streaming,
+                        external_streaming_label,
+                        popup_active: false,
+                        popup_button_tooltip: "Open in separate window",
+                        viewer_id,
+                    };
 
-                let raw_history_anchor_end_us =
-                    self.latest_frame.as_ref().map(|frame| frame.window_end_us);
-                match self.viewer.investigation.layout {
-                    InvestigationLayout::Preview2dOnly => {
-                        main_viewer_output =
-                            Some(draw_viewer(ctx, ui, &mut self.viewer, make_input("main")));
-                    }
-                    InvestigationLayout::Inspection3dOnly => {
-                        let transport_reserve = if replay_state.active { 34.0 } else { 0.0 };
-                        // max_height is the cap for the canvas only; draw_investigation_3d
-                        // adds INVESTIGATION_3D_FOOTER_HEIGHT below it, so both must fit.
-                        let max_3d_height = (ui.available_size().y
-                            - transport_reserve
-                            - INVESTIGATION_3D_FOOTER_HEIGHT)
-                            .clamp(100.0, 800.0 - INVESTIGATION_3D_FOOTER_HEIGHT);
-                        main_3d_output = Some(draw_investigation_3d(
-                            ui,
-                            &mut self.investigation_renderer,
-                            &mut self.viewer.investigation_3d,
-                            Investigation3dViewInput {
-                                viewer_id: "main",
-                                scene: &investigation_scene_3d,
-                                selected: selected_row.as_ref(),
-                                raw_history: Some(&mut self.viewer.workspace.point_cloud),
-                                raw_history_anchor_end_us,
-                                max_height: max_3d_height,
-                            },
-                        ));
-                        if replay_state.active {
-                            draw_replay_transport(
+                    let raw_history_anchor_end_us =
+                        self.latest_frame.as_ref().map(|frame| frame.window_end_us);
+                    match self.viewer.investigation.layout {
+                        InvestigationLayout::Preview2dOnly => {
+                            main_viewer_output =
+                                Some(draw_viewer(ctx, ui, &mut self.viewer, make_input("main")));
+                        }
+                        InvestigationLayout::Inspection3dOnly => {
+                            let bottom_reserve =
+                                viewer_bottom_chrome_reserve(&self.viewer, replay_state);
+                            // max_height is the cap for the canvas only; draw_investigation_3d
+                            // adds INVESTIGATION_3D_FOOTER_HEIGHT below it, so both must fit.
+                            let max_3d_height = (ui.available_size().y
+                                - bottom_reserve
+                                - INVESTIGATION_3D_FOOTER_HEIGHT)
+                                .max(100.0);
+                            main_3d_output = Some(draw_investigation_3d(
+                                ui,
+                                &mut self.investigation_renderer,
+                                &mut self.viewer.investigation_3d,
+                                Investigation3dViewInput {
+                                    viewer_id: "main",
+                                    scene: &investigation_scene_3d,
+                                    selected: selected_row.as_ref(),
+                                    raw_history: Some(&mut self.viewer.workspace.point_cloud),
+                                    raw_history_anchor_end_us,
+                                    max_height: max_3d_height,
+                                },
+                            ));
+                            transport_output.merge(draw_viewer_bottom_chrome(
                                 ui,
                                 &mut self.viewer,
-                                replay_state,
-                                "central_transport",
-                                &mut transport_output,
+                                &make_input("main_3d_bottom"),
+                            ));
+                        }
+                        InvestigationLayout::Split2d3d => {
+                            let mut viewer_output = draw_viewer_top_chrome(
+                                ctx,
+                                ui,
+                                &mut self.viewer,
+                                &make_input("main_split"),
                             );
+                            let bottom_reserve =
+                                viewer_bottom_chrome_reserve(&self.viewer, replay_state);
+                            let split_height = (ui.available_height() - bottom_reserve)
+                                .max(180.0)
+                                .min(ui.available_height());
+                            let split_rect = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(
+                                    ui.available_width().min(ui.clip_rect().width()).max(1.0),
+                                    split_height,
+                                ),
+                            )
+                            .intersect(ui.clip_rect());
+                            let parent_clip = split_rect;
+                            // Cap the 2D pane width to the image's natural display width.
+                            // Once the image is height-limited, no additional whitespace is added.
+                            let max_2d_width = {
+                                let w = self.config.roi.width as f32;
+                                let h = self.config.roi.height as f32;
+                                if h > 0.0 && w > 0.0 {
+                                    Some(split_height * w / h)
+                                } else {
+                                    None
+                                }
+                            };
+                            let (left_rect, right_rect) = show_investigation_split_in_rect(
+                                ui,
+                                "investigation_split",
+                                &mut self.viewer.investigation.split_ratio,
+                                split_rect,
+                                max_2d_width,
+                            );
+                            let canvas_output = show_investigation_pane(
+                                ui,
+                                "main_split_2d_pane",
+                                left_rect,
+                                parent_clip,
+                                |ui| {
+                                    draw_viewer_canvas(
+                                        ui,
+                                        &mut self.viewer,
+                                        &make_input("main_split_canvas"),
+                                        left_rect.height(),
+                                    )
+                                },
+                            );
+                            viewer_output.merge(canvas_output);
+                            let canvas_3d_output = show_investigation_pane(
+                                ui,
+                                "main_split_3d_pane",
+                                right_rect,
+                                parent_clip,
+                                |ui| {
+                                    draw_investigation_3d_canvas(
+                                        ui,
+                                        &mut self.investigation_renderer,
+                                        &mut self.viewer.investigation_3d,
+                                        Investigation3dViewInput {
+                                            viewer_id: "main_split",
+                                            scene: &investigation_scene_3d,
+                                            selected: selected_row.as_ref(),
+                                            raw_history: Some(
+                                                &mut self.viewer.workspace.point_cloud,
+                                            ),
+                                            raw_history_anchor_end_us,
+                                            max_height: right_rect.height(),
+                                        },
+                                    )
+                                },
+                            );
+                            ui.allocate_rect(split_rect, egui::Sense::hover());
+                            viewer_output.merge(draw_viewer_bottom_chrome(
+                                ui,
+                                &mut self.viewer,
+                                &make_input("main_split_bottom"),
+                            ));
+                            main_viewer_output = Some(viewer_output);
+                            main_3d_output = Some(canvas_3d_output.output);
                         }
                     }
-                    InvestigationLayout::Split2d3d => {
-                        let mut viewer_output = draw_viewer_top_chrome(
-                            ctx,
-                            ui,
-                            &mut self.viewer,
-                            &make_input("main_split"),
-                        );
-                        let bottom_reserve =
-                            viewer_bottom_chrome_reserve(&self.viewer, replay_state);
-                        let split_height = (ui.available_height() - bottom_reserve)
-                            .max(180.0)
-                            .min(ui.available_height());
-                        let split_rect = egui::Rect::from_min_size(
-                            ui.cursor().min,
-                            egui::vec2(
-                                ui.available_width().min(ui.clip_rect().width()).max(1.0),
-                                split_height,
-                            ),
-                        )
-                        .intersect(ui.clip_rect());
-                        let parent_clip = split_rect;
-                        // Cap the 2D pane width to the image's natural display width.
-                        // Once the image is height-limited, no additional whitespace is added.
-                        let max_2d_width = {
-                            let w = self.config.roi.width as f32;
-                            let h = self.config.roi.height as f32;
-                            if h > 0.0 && w > 0.0 {
-                                Some(split_height * w / h)
-                            } else {
-                                None
-                            }
-                        };
-                        let (left_rect, right_rect) = show_investigation_split_in_rect(
-                            ui,
-                            "investigation_split",
-                            &mut self.viewer.investigation.split_ratio,
-                            split_rect,
-                            max_2d_width,
-                        );
-                        let canvas_output = show_investigation_pane(
-                            ui,
-                            "main_split_2d_pane",
-                            left_rect,
-                            parent_clip,
-                            |ui| {
-                                draw_viewer_canvas(
-                                    ui,
-                                    &mut self.viewer,
-                                    &make_input("main_split_canvas"),
-                                    left_rect.height(),
-                                )
-                            },
-                        );
-                        viewer_output.merge(canvas_output);
-                        let canvas_3d_output = show_investigation_pane(
-                            ui,
-                            "main_split_3d_pane",
-                            right_rect,
-                            parent_clip,
-                            |ui| {
-                                draw_investigation_3d_canvas(
-                                    ui,
-                                    &mut self.investigation_renderer,
-                                    &mut self.viewer.investigation_3d,
-                                    Investigation3dViewInput {
-                                        viewer_id: "main_split",
-                                        scene: &investigation_scene_3d,
-                                        selected: selected_row.as_ref(),
-                                        raw_history: Some(&mut self.viewer.workspace.point_cloud),
-                                        raw_history_anchor_end_us,
-                                        max_height: right_rect.height(),
-                                    },
-                                )
-                            },
-                        );
-                        ui.allocate_rect(split_rect, egui::Sense::hover());
-                        viewer_output.merge(draw_viewer_bottom_chrome(
-                            ui,
-                            &mut self.viewer,
-                            &make_input("main_split_bottom"),
-                        ));
-                        main_viewer_output = Some(viewer_output);
-                        main_3d_output = Some(canvas_3d_output.output);
-                    }
                 }
-            }
-        });
+            });
 
         if return_preview_to_main {
             self.close_popup_viewer();
@@ -2330,7 +2224,7 @@ impl eframe::App for CameraApp {
 
         if let Some(ref mut output) = main_viewer_output {
             output.merge(transport_output);
-        } else if transport_output.has_replay_actions() {
+        } else if transport_output.requests_root_update() {
             main_viewer_output = Some(transport_output);
         }
         if let Some(output) = main_viewer_output {
@@ -2363,7 +2257,6 @@ impl eframe::App for CameraApp {
 
         if self.popup_open {
             let shared = Arc::clone(&self.popup_shared);
-            let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("popup_preview"),
                 egui::ViewportBuilder::default()
@@ -2371,7 +2264,6 @@ impl eframe::App for CameraApp {
                     .with_inner_size([1280.0, 820.0]),
                 move |ui, class| {
                     let ctx = &ui.ctx().clone();
-                    ctx.set_visuals(viewport_visuals.clone());
                     match class {
                         egui::viewport::ViewportClass::Deferred => {
                             let mut root_repaint_requested = false;
@@ -2388,6 +2280,8 @@ impl eframe::App for CameraApp {
                                         time_surface_hover_value,
                                         overlays,
                                         camera_info,
+                                        virtual_sources,
+                                        last_recording,
                                         pixel_scale,
                                         config,
                                         mode,
@@ -2396,7 +2290,6 @@ impl eframe::App for CameraApp {
                                         replay,
                                         analysis_warnings,
                                         analysis_notice,
-                                        detected_hotpixels,
                                         config_dirty,
                                         acq_dirty,
                                         replay_open_task_active,
@@ -2417,6 +2310,8 @@ impl eframe::App for CameraApp {
                                         time_surface_hover_value: *time_surface_hover_value,
                                         overlays,
                                         camera_info: camera_info.as_ref(),
+                                        virtual_sources,
+                                        last_recording: last_recording.as_deref(),
                                         pixel_scale: *pixel_scale,
                                         config,
                                         investigation_points_2d: investigation_points_2d.as_slice(),
@@ -2428,7 +2323,6 @@ impl eframe::App for CameraApp {
                                         replay: *replay,
                                         analysis_warnings,
                                         analysis_notice: analysis_notice.as_deref(),
-                                        detected_hotpixels,
                                         config_dirty: *config_dirty,
                                         acq_dirty: *acq_dirty,
                                         replay_open_task_active: *replay_open_task_active,
@@ -2594,6 +2488,8 @@ impl eframe::App for CameraApp {
                                             time_surface_hover_value,
                                             overlays,
                                             camera_info,
+                                            virtual_sources,
+                                            last_recording,
                                             pixel_scale,
                                             config,
                                             mode,
@@ -2602,7 +2498,6 @@ impl eframe::App for CameraApp {
                                             replay,
                                             analysis_warnings,
                                             analysis_notice,
-                                            detected_hotpixels,
                                             config_dirty,
                                             acq_dirty,
                                             replay_open_task_active,
@@ -2623,6 +2518,8 @@ impl eframe::App for CameraApp {
                                             time_surface_hover_value: *time_surface_hover_value,
                                             overlays,
                                             camera_info: camera_info.as_ref(),
+                                            virtual_sources,
+                                            last_recording: last_recording.as_deref(),
                                             pixel_scale: *pixel_scale,
                                             config,
                                             investigation_points_2d: investigation_points_2d
@@ -2635,7 +2532,6 @@ impl eframe::App for CameraApp {
                                             replay: *replay,
                                             analysis_warnings,
                                             analysis_notice: analysis_notice.as_deref(),
-                                            detected_hotpixels,
                                             config_dirty: *config_dirty,
                                             acq_dirty: *acq_dirty,
                                             replay_open_task_active: *replay_open_task_active,
@@ -2812,6 +2708,14 @@ impl eframe::App for CameraApp {
         let process_interval = self.active_preview_process_interval();
         self.poll_plugin_updates(ctx);
         self.drive_updates(ctx);
+        self.drive_plugin_picker(ctx);
+        if self.ui_choices_changed && self.plugin_registry_catalog_received {
+            self.ui_choices_changed = false;
+            if let Some(storage) = frame.storage_mut() {
+                eframe::App::save(self, storage);
+                storage.flush();
+            }
+        }
         self.toast_queue.show(ctx);
 
         if self.plugin_recording_finalize_task.is_some() {
@@ -2849,10 +2753,25 @@ impl eframe::App for CameraApp {
             DOCK_ACTIVE_STORAGE_KEY,
             self.dock_active.clone().unwrap_or_default(),
         );
+        // Before the first catalog the list would be empty and forget them all.
+        if self.plugin_registry_catalog_received {
+            let keys: Vec<String> = self.enabled_plugin_keys().into_iter().collect();
+            storage.set_string(ENABLED_PLUGINS_STORAGE_KEY, keys.join("\n"));
+        }
+        storage.set_string(
+            PLUGIN_PICKER_SEEN_STORAGE_KEY,
+            self.plugin_picker.seen().to_string(),
+        );
         storage.set_string(
             DOCK_DEFAULTS_SEEDED_STORAGE_KEY,
             self.dock_defaults_seeded.to_string(),
         );
+    }
+
+    /// Only the choices written in `save` are remembered. Restoring every open
+    /// section and window position would make each start look different.
+    fn persist_egui_memory(&self) -> bool {
+        false
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {

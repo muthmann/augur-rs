@@ -188,9 +188,6 @@ pub(super) fn camera_configuration_snapshot(
 pub(super) fn default_camera_registry() -> CameraDriverRegistry {
     let mut registry = CameraDriverRegistry::new();
     registry.register(Box::new(augur_prophesee::PropheseeDriver));
-    registry.register(Box::new(
-        augur_core::simulated_camera::SimulatedCameraDriver,
-    ));
     registry
 }
 
@@ -868,7 +865,95 @@ impl CameraApp {
                 ),
             HostCommand::RestoreCameraConfiguration => self
                 .execute_plugin_restore_camera_configuration(source_plugin_id, request.request_id),
+            HostCommand::AddToPixelMask { pixels } => match self.add_to_pixel_mask(&pixels) {
+                Ok(outcome) => self.submit_plugin_host_reply(
+                    source_plugin_id,
+                    HostCommandReply {
+                        request_id: request.request_id,
+                        outcome,
+                    },
+                ),
+                Err((code, message)) => {
+                    self.toast_queue
+                        .push(message.clone(), crate::toast::ToastTone::Warn);
+                    self.reject_plugin_host_command(
+                        source_plugin_id,
+                        request.request_id,
+                        code,
+                        message,
+                    );
+                }
+            },
         }
+    }
+
+    /// Add pixels to the mask in the camera settings. The camera itself changes
+    /// only when the user applies the settings.
+    pub(super) fn add_to_pixel_mask(
+        &mut self,
+        pixels: &[(u16, u16)],
+    ) -> Result<HostCommandOutcome, (&'static str, String)> {
+        if self.settings_are_locked() {
+            return Err((
+                "settings_locked",
+                "The camera settings are locked, so no pixels were masked.".into(),
+            ));
+        }
+        if !self.camera_capabilities.pixel_mask.supported {
+            return Err((
+                "pixel_mask_unsupported",
+                "This camera has no hardware pixel mask.".into(),
+            ));
+        }
+        if let Some((x, y)) = pixels
+            .iter()
+            .find(|(x, y)| *x >= self.sensor_width || *y >= self.sensor_height)
+        {
+            return Err((
+                "pixel_outside_sensor",
+                format!("Pixel ({x}, {y}) lies outside the sensor."),
+            ));
+        }
+
+        let max_slots = self.camera_capabilities.pixel_mask.max_slots;
+        let masked = &mut self.config.pixel_mask.masked_pixels;
+        let (mut added, mut already_masked, mut over_limit) = (0, 0, 0);
+        for pixel in pixels {
+            if masked.contains(pixel) {
+                already_masked += 1;
+            } else if max_slots.is_some_and(|limit| masked.len() >= limit) {
+                over_limit += 1;
+            } else {
+                masked.push(*pixel);
+                added += 1;
+            }
+        }
+
+        if added > 0 {
+            self.config_dirty = self.controller.is_some();
+        }
+        let mut message = match added {
+            0 => "No new pixels were added to the mask.".to_owned(),
+            1 => "1 pixel added to the mask.".to_owned(),
+            count => format!("{count} pixels added to the mask."),
+        };
+        if over_limit > 0 {
+            message.push_str(&format!(" {over_limit} did not fit, the mask is full."));
+        }
+        if self.config_dirty && added > 0 {
+            message.push_str(" Click Apply to send it to the camera.");
+        }
+        let tone = if over_limit > 0 {
+            crate::toast::ToastTone::Warn
+        } else {
+            crate::toast::ToastTone::Success
+        };
+        self.toast_queue.push(message, tone);
+        Ok(HostCommandOutcome::PixelMaskUpdated {
+            added,
+            already_masked,
+            over_limit,
+        })
     }
 
     pub(super) fn execute_plugin_apply_camera_configuration(

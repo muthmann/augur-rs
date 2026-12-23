@@ -70,8 +70,8 @@ impl Investigation3dScene {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxisPreset {
     Xy,
-    Xz,
-    Yz,
+    Xt,
+    Yt,
     Isometric,
 }
 
@@ -82,9 +82,13 @@ pub struct Investigation3dState {
     pub distance: f32,
     pub target: [f32; 3],
     pub point_scale: f32,
-    pub preset: AxisPreset,
-    /// Set to true after the first auto-fit. Prevents repeated auto-fits.
-    pub auto_fitted: bool,
+    /// The preset the view shows, or `None` once the user has turned it.
+    pub preset: Option<AxisPreset>,
+    /// What the view was last fitted to on its own: the frame size, and
+    /// whether the event history was already full. See [`Self::auto_fit`].
+    pub auto_fitted: Option<([u16; 2], bool)>,
+    /// Width over height of the canvas.
+    pub aspect: f32,
 }
 
 impl Default for Investigation3dState {
@@ -95,39 +99,56 @@ impl Default for Investigation3dState {
             distance: 12.0,
             target: [0.0, 0.0, 0.0],
             point_scale: DEFAULT_POINT_SCALE,
-            preset: AxisPreset::Isometric,
-            auto_fitted: false,
+            preset: Some(AxisPreset::Isometric),
+            auto_fitted: None,
+            aspect: 1.0,
         }
     }
 }
 
 impl Investigation3dState {
+    /// Look straight at one plane. World axes: `x` right, `y` up, and time along
+    /// `z` with the newest events at the front.
     pub fn set_axis_preset(&mut self, preset: AxisPreset) {
-        self.preset = preset;
-        match preset {
-            AxisPreset::Xy => {
-                self.yaw = 0.0;
-                self.pitch = 0.0;
-            }
-            AxisPreset::Xz => {
-                self.yaw = 0.0;
-                self.pitch = -std::f32::consts::FRAC_PI_2 + 0.001;
-            }
-            AxisPreset::Yz => {
-                self.yaw = std::f32::consts::FRAC_PI_2;
-                self.pitch = 0.0;
-            }
-            AxisPreset::Isometric => {
-                self.yaw = 0.65;
-                self.pitch = 0.52;
-            }
-        }
+        use std::f32::consts::{FRAC_PI_2, PI};
+        self.preset = Some(preset);
+        (self.yaw, self.pitch) = match preset {
+            // From the front, the same picture as the 2D preview.
+            AxisPreset::Xy => (FRAC_PI_2, 0.0),
+            // From below, so `x` runs right and time runs up.
+            AxisPreset::Xt => (FRAC_PI_2, -FRAC_PI_2 + 0.001),
+            // From the left, so time runs right and `y` runs up.
+            AxisPreset::Yt => (PI, 0.0),
+            AxisPreset::Isometric => (0.65, 0.52),
+        };
     }
 
     pub fn reset_camera(&mut self) {
-        let auto_fitted = self.auto_fitted;
-        *self = Self::default();
-        self.auto_fitted = auto_fitted;
+        // Without `auto_fitted`, so the next frame fits the data again.
+        *self = Self {
+            point_scale: self.point_scale,
+            aspect: self.aspect,
+            ..Self::default()
+        };
+    }
+
+    /// Fit once to the first events of a source and once more when its history
+    /// is full, because the cloud grows until then. After that the view belongs
+    /// to the user until a source with another frame size starts.
+    pub fn auto_fit(
+        &mut self,
+        scene: &Investigation3dScene,
+        frame_size: [u16; 2],
+        history_full: bool,
+    ) {
+        let fitted = matches!(
+            self.auto_fitted,
+            Some((size, full)) if size == frame_size && (full || !history_full)
+        );
+        if !fitted && !scene.is_empty() {
+            self.fit_to_scene(scene);
+            self.auto_fitted = Some((frame_size, history_full));
+        }
     }
 
     pub fn focus_on(&mut self, target: [f32; 3]) {
@@ -166,7 +187,7 @@ impl Investigation3dState {
         let fov_y = 45.0_f32.to_radians();
 
         self.target = center;
-        self.distance = (half_extent / (fov_y * 0.5).tan() * 1.15)
+        self.distance = (half_extent / ((fov_y * 0.5).tan() * self.aspect.clamp(0.2, 1.0)) * 1.15)
             .clamp(CAMERA_DISTANCE_MIN, CAMERA_DISTANCE_MAX);
     }
 
@@ -215,6 +236,9 @@ impl Investigation3dState {
             return;
         }
 
+        if delta != Vec2::ZERO {
+            self.preset = None;
+        }
         self.yaw -= delta.x * 0.01;
         self.pitch = (self.pitch + delta.y * 0.01).clamp(-1.52, 1.52);
     }

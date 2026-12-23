@@ -41,7 +41,9 @@ pub struct Investigation3dViewInput<'a> {
 /// Height reserved for the status footer drawn below the 3D canvas.
 /// Callers that control the outer layout (e.g. the replay transport) must
 /// subtract this from their own height budget before passing `max_height`.
-pub const INVESTIGATION_3D_FOOTER_HEIGHT: f32 = 96.0;
+pub const INVESTIGATION_3D_FOOTER_HEIGHT: f32 = 28.0;
+/// The part of it that is spacing around the text row.
+const FOOTER_SPACING: f32 = 10.0;
 
 pub fn draw_investigation_3d(
     ui: &mut egui::Ui,
@@ -86,7 +88,7 @@ pub fn draw_investigation_3d(
         output.response_id,
         scene,
         raw_history_status,
-        footer_height,
+        footer_height - FOOTER_SPACING,
     );
 
     output.output
@@ -125,6 +127,7 @@ pub(crate) fn draw_investigation_3d_canvas(
         egui::Sense::click_and_drag().union(egui::Sense::hover()),
     );
     let response_id = response.id;
+    state.aspect = rect.width() / rect.height().max(1.0);
     response.clone().on_hover_text(
         "Drag to orbit. Shift-drag or right-drag to pan. Scroll to zoom. Double-click to fit the visible cloud.",
     );

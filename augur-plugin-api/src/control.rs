@@ -210,6 +210,13 @@ pub enum HostCommand {
     /// Restore the host configuration that was active before this plugin's
     /// configuration session began. Only the owning plugin may restore it.
     RestoreCameraConfiguration,
+    /// Add pixels to the camera's hardware pixel mask in the host settings.
+    /// The host skips pixels that are already masked and stops at the sensor's
+    /// mask limit. The user still applies the changed settings to the camera.
+    AddToPixelMask {
+        /// Sensor coordinates as `(x, y)`.
+        pixels: Vec<(u16, u16)>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -250,6 +257,12 @@ pub enum HostCommandOutcome {
     CameraConfigurationRestored {
         readback: SensorBiasReadbackV1,
         readback_age_s: f64,
+    },
+    PixelMaskUpdated {
+        added: usize,
+        already_masked: usize,
+        /// Pixels left out because the sensor's mask is full.
+        over_limit: usize,
     },
     Rejected {
         code: String,

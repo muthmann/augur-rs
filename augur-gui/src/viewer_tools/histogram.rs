@@ -1,11 +1,9 @@
-use std::sync::{Arc, Mutex};
-
 use crate::{colormap::Colormap, preview::PreviewMode};
-use egui::{Align2, Color32, Sense};
-use egui_plot::{Bar, BarChart, LineStyle, MarkerShape, Plot, PlotPoint, Points, Text, VLine};
+use egui::{Color32, Sense};
 
-const HISTOGRAM_VIEWPORT_TITLE: &str = "Histogram & Brightness/Contrast - AugurRS";
-const MARKER_HOVER_BINS: f64 = 5.0;
+const PANEL_WIDTH: f32 = 288.0;
+const PLOT_HEIGHT: f32 = 96.0;
+const RAMP_HEIGHT: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContrastMode {
@@ -50,29 +48,21 @@ impl ContrastSettings {
     }
 }
 
-#[derive(Debug)]
+/// The contrast panel: a small floating panel inside the viewer.
+///
+/// It is deliberately not a separate OS window. A child viewport only repaints
+/// on its own schedule, so it stayed blank next to a live preview, and edits
+/// made there raced with the state of the main window.
+#[derive(Debug, Default)]
 pub struct HistogramWindow {
     pub open: bool,
-    shared: Arc<Mutex<HistogramViewportData>>,
-}
-
-impl Default for HistogramWindow {
-    fn default() -> Self {
-        Self {
-            open: false,
-            shared: Arc::new(Mutex::new(HistogramViewportData::default())),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct HistogramViewportData {
-    histogram: Arc<Vec<u64>>,
-    contrast: ContrastSettings,
-    mode: PreviewMode,
-    log_scale: bool,
+    /// Where the panel appears the first time, below its toolbar button.
+    pub(crate) anchor: Option<egui::Pos2>,
+    histogram: Vec<u64>,
     drag_target: Option<MarkerDragTarget>,
-    close_requested: bool,
+    /// Last plotted bin. Kept while dragging so the axis does not move away
+    /// under the pointer.
+    view_max: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +73,7 @@ enum MarkerDragTarget {
 
 impl HistogramWindow {
     pub fn set_histogram(&mut self, histogram: Vec<u64>) {
-        if let Ok(mut data) = self.shared.lock() {
-            data.histogram = Arc::new(histogram);
-        }
+        self.histogram = histogram;
     }
 
     pub fn show(
@@ -94,390 +82,361 @@ impl HistogramWindow {
         contrast: &mut ContrastSettings,
         mode: PreviewMode,
     ) {
-        {
-            let mut data = self.shared.lock().unwrap();
-            data.contrast = contrast.clone();
-            data.mode = mode;
-        }
-
         if !self.open {
-            if let Ok(mut data) = self.shared.lock() {
-                data.close_requested = false;
-                data.drag_target = None;
-            }
+            self.drag_target = None;
             return;
         }
 
-        let shared = Arc::clone(&self.shared);
-        let viewport_id = egui::ViewportId::from_hash_of("viewer_histogram_window");
-        let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
-        ctx.show_viewport_deferred(
-            viewport_id,
-            egui::ViewportBuilder::default()
-                .with_title(HISTOGRAM_VIEWPORT_TITLE)
-                .with_inner_size([560.0, 420.0]),
-            move |ctx, class| {
-                ctx.set_visuals(viewport_visuals.clone());
-                match class {
-                    egui::viewport::ViewportClass::Deferred => {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            render_histogram_viewport(ui, &shared);
-                        });
-                        if ctx.input(|input| input.viewport().close_requested()) {
-                            if let Ok(mut data) = shared.lock() {
-                                data.close_requested = true;
-                            }
-                        }
-                    }
-                    egui::viewport::ViewportClass::EmbeddedWindow => {
-                        let mut open = true;
-                        egui::Window::new(HISTOGRAM_VIEWPORT_TITLE)
-                            .open(&mut open)
-                            .default_size([560.0, 420.0])
-                            .show(ctx, |ui| {
-                                render_histogram_viewport(ui, &shared);
-                            });
-                        if !open {
-                            if let Ok(mut data) = shared.lock() {
-                                data.close_requested = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            },
-        );
-
-        let (close_requested, updated_contrast) = {
-            let mut data = self.shared.lock().unwrap();
-            let result = (data.close_requested, data.contrast.clone());
-            data.close_requested = false;
-            result
-        };
-        self.open = !close_requested;
-        *contrast = updated_contrast;
-    }
-}
-
-fn render_histogram_viewport(ui: &mut egui::Ui, shared: &Arc<Mutex<HistogramViewportData>>) {
-    let mut data = shared.lock().unwrap();
-    let histogram = Arc::clone(&data.histogram);
-    if histogram.is_empty() {
-        ui.weak("No preview frame histogram available yet.");
-        return;
-    }
-
-    // The bins are raw per-pixel values of the *current* preview mode, and what
-    // one bin means changes with that mode. Naming it "intensity" would invite
-    // reading an event count as photometry.
-    let (x_axis_label, quantity_note) = histogram_quantity(data.mode);
-    ui.small(format!(
-        "Distribution of the current preview frame's pixel values. {quantity_note}"
-    ));
-    ui.small("Drag the blue/yellow markers to adjust brightness & contrast.");
-
-    let max_bin = histogram.len().saturating_sub(1);
-    let plot_max = if data.log_scale {
-        histogram
-            .iter()
-            .copied()
-            .max()
-            .map(log_value)
-            .unwrap_or(1.0)
-            .max(1.0)
-    } else {
-        histogram.iter().copied().max().unwrap_or(1) as f64
-    };
-    let bars: Vec<Bar> = histogram
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let height = if data.log_scale {
-                log_value(*value)
-            } else {
-                *value as f64
-            };
-            Bar::new(index as f64, height).width(0.95)
-        })
-        .collect();
-    let y_axis_label = if data.log_scale {
-        "Pixels (log)"
-    } else {
-        "Pixels"
-    };
-    let histogram_for_hover = Arc::clone(&histogram);
-
-    let mut pointer_x = None;
-    let plot_response = Plot::new("preview_histogram_plot")
-        .allow_boxed_zoom(false)
-        .allow_double_click_reset(false)
-        .allow_drag(false)
-        .allow_scroll(false)
-        .allow_zoom(false)
-        .include_x(0.0)
-        .include_x(max_bin as f64)
-        .include_y(0.0)
-        .include_y(plot_max)
-        .x_axis_label(x_axis_label)
-        .y_axis_label(y_axis_label)
-        .label_formatter(move |hover| {
-            let (egui_plot::HoverPosition::NearDataPoint { position, .. }
-            | egui_plot::HoverPosition::Elsewhere { position }) = hover;
-            let bin = position.x.round().clamp(0.0, max_bin as f64) as usize;
-            let count = histogram_for_hover.get(bin).copied().unwrap_or_default();
-            Some(format!("Pixel value: {bin}\nPixels: {count}"))
-        })
-        .height(220.0)
-        .show(ui, |plot_ui| {
-            let hovered_marker = marker_hover(
-                plot_ui.pointer_coordinate().map(|point| point.x),
-                data.contrast.display_min,
-                data.contrast.display_max,
-            );
-            let min_active = hovered_marker == Some(MarkerDragTarget::Min)
-                || data.drag_target == Some(MarkerDragTarget::Min);
-            let max_active = hovered_marker == Some(MarkerDragTarget::Max)
-                || data.drag_target == Some(MarkerDragTarget::Max);
-            let handle_y = plot_max * 0.03;
-            let label_y = plot_max.max(1.0) * 0.98;
-
-            plot_ui.bar_chart(
-                BarChart::new("Histogram", bars).color(Color32::from_rgb(200, 200, 220)),
-            );
-            plot_ui.vline(
-                VLine::new("Min", f64::from(data.contrast.display_min))
-                    .color(if min_active {
-                        Color32::from_rgb(120, 240, 255)
-                    } else {
-                        Color32::from_rgb(0, 220, 255)
-                    })
-                    .width(if min_active { 3.5_f32 } else { 2.0_f32 })
-                    .style(LineStyle::Solid),
-            );
-            plot_ui.vline(
-                VLine::new("Max", f64::from(data.contrast.display_max))
-                    .color(if max_active {
-                        Color32::from_rgb(255, 226, 120)
-                    } else {
-                        Color32::from_rgb(255, 196, 64)
-                    })
-                    .width(if max_active { 3.5_f32 } else { 2.0_f32 })
-                    .style(LineStyle::Solid),
-            );
-            plot_ui.points(
-                Points::new(
-                    "Min handle",
-                    vec![[f64::from(data.contrast.display_min), handle_y]],
-                )
-                .shape(MarkerShape::Down)
-                .radius(if min_active { 8.0_f32 } else { 6.0_f32 })
-                .color(Color32::from_rgb(0, 220, 255)),
-            );
-            plot_ui.points(
-                Points::new(
-                    "Max handle",
-                    vec![[f64::from(data.contrast.display_max), handle_y]],
-                )
-                .shape(MarkerShape::Down)
-                .radius(if max_active { 8.0_f32 } else { 6.0_f32 })
-                .color(Color32::from_rgb(255, 196, 64)),
-            );
-            plot_ui.text(
-                Text::new(
-                    "Min label",
-                    PlotPoint::new(f64::from(data.contrast.display_min), label_y),
-                    format!("Min {}", data.contrast.display_min),
-                )
-                .anchor(Align2::LEFT_TOP)
-                .color(Color32::from_rgb(0, 220, 255)),
-            );
-            plot_ui.text(
-                Text::new(
-                    "Max label",
-                    PlotPoint::new(f64::from(data.contrast.display_max), label_y),
-                    format!("Max {}", data.contrast.display_max),
-                )
-                .anchor(Align2::RIGHT_TOP)
-                .color(Color32::from_rgb(255, 196, 64)),
-            );
-            pointer_x = plot_ui.pointer_coordinate().map(|point| point.x);
-        });
-
-    if let Some(pointer_x) = pointer_x {
-        let hovered_bin = pointer_x.round().clamp(0.0, max_bin as f64) as u16;
-        if plot_response.response.drag_started() {
-            data.drag_target = marker_hover(
-                Some(pointer_x),
-                data.contrast.display_min,
-                data.contrast.display_max,
-            );
+        let mut open = true;
+        let mut window = egui::Window::new(crate::theme::window_title("Contrast"))
+            .id(egui::Id::new("viewer_contrast_panel"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(PANEL_WIDTH)
+            .min_width(PANEL_WIDTH)
+            .resizable(false);
+        if let Some(anchor) = self.anchor {
+            window = window.default_pos(anchor);
         }
-        if plot_response.response.dragged() {
-            match data.drag_target {
-                Some(MarkerDragTarget::Min) => {
-                    let display_max = data.contrast.display_max;
-                    data.contrast.set_manual_range(
-                        hovered_bin.min(display_max.saturating_sub(1)),
-                        display_max,
-                    );
+        window.show(ctx, |ui| self.contents(ui, contrast, mode));
+        self.open = open;
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, contrast: &mut ContrastSettings, mode: PreviewMode) {
+        let palette = crate::theme::palette_for_visuals(ui.visuals());
+        ui.set_width(PANEL_WIDTH);
+        ui.spacing_mut().item_spacing.y = crate::theme::sp::SP_2;
+
+        ui.horizontal(|ui| {
+            let selected = usize::from(contrast.mode == ContrastMode::Manual);
+            match crate::theme::pill_cluster(
+                ui,
+                &["Auto", "Manual"],
+                selected,
+                &[true, true],
+                &[
+                    "Follow the brightness of the current frame",
+                    "Keep the range you set",
+                ],
+            ) {
+                Some(0) => {
+                    contrast.mode = ContrastMode::Auto;
+                    contrast.update_auto_range(&self.histogram);
                 }
-                Some(MarkerDragTarget::Max) => {
-                    let display_min = data.contrast.display_min;
-                    data.contrast.set_manual_range(
-                        display_min,
-                        hovered_bin.max(display_min.saturating_add(1)),
-                    );
-                }
+                Some(_) => contrast.mode = ContrastMode::Manual,
                 None => {}
             }
-        }
-    }
-    if plot_response.response.drag_stopped() {
-        data.drag_target = None;
-    }
-
-    ui.horizontal(|ui| {
-        ui.small(format!(
-            "Display range: {} .. {}",
-            data.contrast.display_min, data.contrast.display_max
-        ));
-        ui.separator();
-        ui.small(match data.contrast.mode {
-            ContrastMode::Auto => "Mode: Auto",
-            ContrastMode::Manual => "Mode: Manual",
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Reset")
+                    .on_hover_text("Back to automatic contrast with default settings")
+                    .clicked()
+                {
+                    *contrast = ContrastSettings::default();
+                    contrast.update_auto_range(&self.histogram);
+                }
+            });
         });
-    });
 
-    ui.horizontal(|ui| {
-        if ui.button("Auto").clicked() {
-            data.contrast.mode = ContrastMode::Auto;
-            data.contrast.update_auto_range(histogram.as_slice());
-        }
-        if ui.button("Reset").clicked() {
-            data.contrast.gamma = 0.5;
-            data.contrast.set_manual_range(0, max_bin.max(1) as u16);
-        }
-        ui.checkbox(&mut data.log_scale, "Log scale");
-    });
+        self.plot(ui, contrast, mode);
 
-    ui.add(
-        egui::Slider::new(&mut data.contrast.gamma, 0.1..=2.0)
-            .text("Gamma")
-            .logarithmic(true),
-    );
-    if data.contrast.mode == ContrastMode::Auto {
-        ui.add(
-            egui::Slider::new(&mut data.contrast.auto_percentile, 90.0..=100.0)
-                .text("Auto percentile"),
-        );
-        data.contrast.update_auto_range(histogram.as_slice());
+        let (quantity, note) = histogram_quantity(mode);
+        let total: u64 = self.histogram.iter().sum();
+        let empty = self.histogram.first().copied().unwrap_or(0);
+        let share = if total == 0 {
+            "No frame yet.".to_owned()
+        } else {
+            format!(
+                "{:.1} % of pixels are empty and not plotted.",
+                empty as f64 * 100.0 / total as f64
+            )
+        };
+        ui.label(
+            egui::RichText::new(format!("{quantity}\n{share}"))
+                .size(11.0)
+                .color(palette.fg_2),
+        )
+        .on_hover_text(note);
+
+        let highest = self.histogram.len().saturating_sub(1).clamp(1, 65_535) as u16;
+        egui::Grid::new("contrast_controls")
+            .num_columns(2)
+            .striped(false)
+            .spacing([crate::theme::sp::SP_3, crate::theme::sp::SP_2])
+            .show(ui, |ui| {
+                ui.label("Range");
+                ui.horizontal(|ui| {
+                    let mut display_min = contrast.display_min;
+                    let mut display_max = contrast.display_max;
+                    let min_changed = ui
+                        .add(egui::DragValue::new(&mut display_min).range(0..=highest - 1))
+                        .on_hover_text("Values up to here are black")
+                        .changed();
+                    ui.label("to");
+                    let max_changed = ui
+                        .add(egui::DragValue::new(&mut display_max).range(1..=highest))
+                        .on_hover_text("Values from here on have full brightness")
+                        .changed();
+                    if min_changed {
+                        contrast.set_manual_range(display_min, contrast.display_max);
+                    } else if max_changed {
+                        contrast.set_manual_range(
+                            contrast.display_min.min(display_max.saturating_sub(1)),
+                            display_max,
+                        );
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Gamma");
+                ui.add(egui::Slider::new(&mut contrast.gamma, 0.1..=2.0).logarithmic(true))
+                    .on_hover_text("Below 1 lifts faint pixels, above 1 suppresses them");
+                ui.end_row();
+
+                if contrast.mode == ContrastMode::Auto {
+                    ui.label("Clip");
+                    let mut clip = 100.0 - contrast.auto_percentile;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut clip, 0.0..=10.0)
+                                .fixed_decimals(1)
+                                .suffix(" %"),
+                        )
+                        .on_hover_text(
+                            "Share of the brightest pixels that may saturate. \
+                             More clipping gives a brighter image.",
+                        )
+                        .changed()
+                    {
+                        contrast.auto_percentile = 100.0 - clip;
+                        contrast.update_auto_range(&self.histogram);
+                    }
+                    ui.end_row();
+                }
+            });
     }
 
-    let gradient_size = egui::vec2(ui.available_width().max(120.0), 12.0);
-    let (gradient_rect, _) = ui.allocate_exact_size(gradient_size, Sense::hover());
-    let gradient_painter = ui.painter_at(gradient_rect);
-    for step in 0..64 {
-        let t0 = step as f32 / 64.0;
-        let t1 = (step + 1) as f32 / 64.0;
-        let x0 = egui::lerp(gradient_rect.left()..=gradient_rect.right(), t0);
-        let x1 = egui::lerp(gradient_rect.left()..=gradient_rect.right(), t1);
-        gradient_painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(x0, gradient_rect.top()),
-                egui::pos2(x1, gradient_rect.bottom()),
-            ),
+    /// Histogram with draggable range markers, and below it the colours that
+    /// the preview assigns to each value.
+    fn plot(&mut self, ui: &mut egui::Ui, contrast: &mut ContrastSettings, mode: PreviewMode) {
+        let palette = crate::theme::palette_for_visuals(ui.visuals());
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), PLOT_HEIGHT + RAMP_HEIGHT + 4.0),
+            Sense::click_and_drag(),
+        );
+        let plot = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), PLOT_HEIGHT));
+        let ramp = egui::Rect::from_min_max(egui::pos2(rect.left(), plot.bottom() + 4.0), rect.max);
+        let painter = ui.painter_at(rect.expand(1.0));
+        painter.rect_filled(plot, 2.0, palette.bg_2);
+
+        let histogram_max = self.histogram.len().saturating_sub(1).clamp(1, 65_535) as u16;
+        if self.drag_target.is_none() {
+            self.view_max = plot_range(&self.histogram, contrast.display_max);
+        }
+        let view_max = self.view_max.max(1);
+        let bin_width = plot.width() / (f32::from(view_max) + 1.0);
+        // A value sits at the centre of its bar.
+        let x_of = |value: u16| plot.left() + (f32::from(value.min(view_max)) + 0.5) * bin_width;
+
+        if response.drag_started() || response.clicked() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let to_min = (pointer.x - x_of(contrast.display_min)).abs();
+                let to_max = (pointer.x - x_of(contrast.display_max)).abs();
+                self.drag_target = Some(if to_min < to_max {
+                    MarkerDragTarget::Min
+                } else {
+                    MarkerDragTarget::Max
+                });
+            }
+        }
+        if let (Some(target), Some(pointer)) = (self.drag_target, response.interact_pointer_pos()) {
+            let value = ((pointer.x - plot.left()) / bin_width)
+                .floor()
+                .clamp(0.0, f32::from(view_max.min(histogram_max))) as u16;
+            match target {
+                MarkerDragTarget::Min => contrast.set_manual_range(
+                    value.min(contrast.display_max.saturating_sub(1)),
+                    contrast.display_max,
+                ),
+                MarkerDragTarget::Max => contrast.set_manual_range(
+                    contrast.display_min,
+                    value.max(contrast.display_min.saturating_add(1)),
+                ),
+            }
+        }
+        if response.drag_stopped() || response.clicked() {
+            self.drag_target = None;
+        }
+
+        // Most pixels of an event frame are empty. Plotted, they would flatten
+        // everything else, so their share is named below.
+        let tallest = self
+            .histogram
+            .iter()
+            .skip(1)
+            .take(usize::from(view_max))
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if tallest > 0 {
+            for (bin, count) in self
+                .histogram
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(usize::from(view_max))
+            {
+                if *count == 0 {
+                    continue;
+                }
+                let height =
+                    (log_value(*count) / log_value(tallest)) as f32 * (plot.height() - 16.0);
+                let left = plot.left() + bin as f32 * bin_width;
+                let gap = if bin_width > 4.0 { 1.0 } else { 0.0 };
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(left, plot.bottom() - height.max(1.0)),
+                        egui::pos2(left + bin_width - gap, plot.bottom()),
+                    ),
+                    0.0,
+                    palette.fg_3,
+                );
+            }
+        }
+        // Everything outside the range is black or saturated.
+        let (min_x, max_x) = (x_of(contrast.display_min), x_of(contrast.display_max));
+        for outside in [
+            egui::Rect::from_min_max(plot.min, egui::pos2(min_x, plot.bottom())),
+            egui::Rect::from_min_max(egui::pos2(max_x, plot.top()), plot.max),
+        ] {
+            painter.rect_filled(outside, 0.0, palette.bg_0.gamma_multiply(0.6));
+        }
+        for (target, x) in [
+            (MarkerDragTarget::Min, min_x),
+            (MarkerDragTarget::Max, max_x),
+        ] {
+            let width = if self.drag_target == Some(target) {
+                2.5
+            } else {
+                1.5
+            };
+            painter.line_segment(
+                [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                egui::Stroke::new(width, palette.accent),
+            );
+            painter.circle_filled(egui::pos2(x, plot.bottom() - 5.0), 4.0, palette.accent);
+        }
+
+        let lanes: &[RampLane] = match mode {
+            PreviewMode::RedBlue | PreviewMode::SignedCount => &[RampLane::On, RampLane::Off],
+            _ => &[RampLane::Single],
+        };
+        let lane_height = ramp.height() / lanes.len() as f32;
+        let steps = 96;
+        for (lane_index, lane) in lanes.iter().enumerate() {
+            let top = ramp.top() + lane_index as f32 * lane_height;
+            for step in 0..steps {
+                let left = ramp.left() + ramp.width() * step as f32 / steps as f32;
+                let right = ramp.left() + ramp.width() * (step + 1) as f32 / steps as f32;
+                let value = ((left + right) * 0.5 - plot.left()) / bin_width - 0.5;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(left, top),
+                        egui::pos2(right, top + lane_height),
+                    ),
+                    0.0,
+                    ramp_color(mode, *lane, display_brightness(contrast, value)),
+                );
+            }
+        }
+        painter.rect_stroke(
+            ramp,
             0.0,
-            gradient_color(data.mode, (t0 + t1) * 0.5),
+            egui::Stroke::new(1.0, palette.line),
+            egui::StrokeKind::Inside,
         );
-    }
-    gradient_painter.rect_stroke(
-        gradient_rect,
-        1.0,
-        egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
-        egui::StrokeKind::Middle,
-    );
-    ui.small(match data.mode {
-        PreviewMode::Intensity(colormap) => format!("{} display ramp", colormap.label()),
-        mode => mode.ramp_label().to_owned(),
-    });
 
-    let mut display_min = data.contrast.display_min;
-    let mut display_max = data.contrast.display_max.max(display_min.saturating_add(1));
-    ui.horizontal(|ui| {
-        ui.add(egui::Slider::new(&mut display_min, 0..=max_bin as u16).text("Min"));
-        ui.add(egui::Slider::new(&mut display_max, 1..=max_bin.max(1) as u16).text("Max"));
-    });
-    if display_min != data.contrast.display_min || display_max != data.contrast.display_max {
-        data.contrast.set_manual_range(display_min, display_max);
+        response
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text("Drag the markers to set the darkest and brightest value");
     }
 }
 
-/// The x-axis label and the sentence that says what one bin actually counts.
+/// The last bin worth plotting. Event counts rarely exceed a handful per
+/// pixel, so a fixed 0–255 axis would squeeze the data into its first
+/// few pixels. Steps keep the axis still while a live frame fluctuates.
+fn plot_range(histogram: &[u64], display_max: u16) -> u16 {
+    let highest = histogram.len().saturating_sub(1).clamp(1, 65_535) as u16;
+    let active = histogram.get(1..).unwrap_or_default();
+    // Without the few hot pixels that would stretch the axis on their own.
+    let data_max = percentile_bin(active, 99.9).saturating_add(1);
+    let needed = data_max.max(display_max.saturating_add(1));
+    [8, 16, 32, 64, 128]
+        .into_iter()
+        .find(|step| *step >= needed)
+        .unwrap_or(highest)
+        .min(highest)
+}
+
+/// Same mapping as the preview shaders: linear in the range, then gamma.
+fn display_brightness(contrast: &ContrastSettings, value: f32) -> f32 {
+    let min = f32::from(contrast.display_min);
+    let span = (f32::from(contrast.display_max) - min).max(1.0);
+    ((value - min) / span)
+        .clamp(0.0, 1.0)
+        .powf(contrast.gamma.max(0.01))
+}
+
+/// What one histogram bin counts, as a short caption and a full explanation.
 ///
 /// The preview is an event map, so the bin index is an event count (or a decay
 /// value in the time-surface mode) — never a photometric intensity.
 fn histogram_quantity(mode: PreviewMode) -> (&'static str, &'static str) {
     match mode {
         PreviewMode::SignedCount => (
-            "Pixel value (|ON \u{2212} OFF| events)",
-            "One bin is the net polarity magnitude accumulated by a pixel in the current window.",
+            "Pixel value: |ON \u{2212} OFF| events per frame",
+            "One bin is the net polarity magnitude accumulated by a pixel in the current window. \
+             Bar heights are logarithmic.",
         ),
         PreviewMode::TimeSurface => (
-            "Pixel value (time-surface decay, 0\u{2013}255)",
-            "One bin is a pixel's exponential decay value since its last event, not an event count.",
+            "Pixel value: time-surface decay, 0\u{2013}255",
+            "One bin is a pixel's exponential decay value since its last event, not an event \
+             count. Bar heights are logarithmic.",
         ),
         PreviewMode::RedBlue | PreviewMode::Intensity(_) => (
-            "Pixel value (ON+OFF events)",
+            "Pixel value: ON + OFF events per frame",
             "One bin is the total event count a pixel accumulated in the current window \u{2014} \
-             not a photometric intensity.",
+             not a photometric intensity. Bar heights are logarithmic.",
         ),
     }
 }
 
-fn marker_hover(
-    pointer_x: Option<f64>,
-    display_min: u16,
-    display_max: u16,
-) -> Option<MarkerDragTarget> {
-    let pointer_x = pointer_x?;
-    let min_delta = (pointer_x - f64::from(display_min)).abs();
-    let max_delta = (pointer_x - f64::from(display_max)).abs();
-    if min_delta.min(max_delta) > MARKER_HOVER_BINS {
-        return None;
-    }
-    Some(nearest_marker(
-        pointer_x.round() as u16,
-        display_min,
-        display_max,
-    ))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RampLane {
+    Single,
+    On,
+    Off,
 }
 
-fn nearest_marker(value: u16, display_min: u16, display_max: u16) -> MarkerDragTarget {
-    let min_delta = value.abs_diff(display_min);
-    let max_delta = value.abs_diff(display_max);
-    if min_delta <= max_delta {
-        MarkerDragTarget::Min
-    } else {
-        MarkerDragTarget::Max
-    }
-}
-
-fn gradient_color(mode: PreviewMode, value: f32) -> Color32 {
+fn ramp_color(mode: PreviewMode, lane: RampLane, brightness: f32) -> Color32 {
     match mode {
         PreviewMode::RedBlue => {
-            if value < 0.5 {
-                let channel = ((value * 2.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-                Color32::from_rgb(0, 0, channel)
+            let [r, g, b] = if lane == RampLane::Off {
+                crate::theme::POLARITY_OFF_RGB
             } else {
-                let channel = (((value - 0.5) * 2.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-                Color32::from_rgb(channel, 0, channel)
-            }
+                crate::theme::POLARITY_ON_RGB
+            };
+            let scale = |channel: u8| (f32::from(channel) * brightness).round() as u8;
+            Color32::from_rgb(scale(r), scale(g), scale(b))
         }
-        PreviewMode::SignedCount => Colormap::BlueWhiteRed.lookup(value),
-        PreviewMode::Intensity(colormap) => colormap.lookup(value),
+        PreviewMode::SignedCount => Colormap::BlueWhiteRed.lookup(if lane == RampLane::Off {
+            0.5 - 0.5 * brightness
+        } else {
+            0.5 + 0.5 * brightness
+        }),
+        PreviewMode::Intensity(colormap) => colormap.lookup(brightness),
         PreviewMode::TimeSurface => {
-            let channel = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-            Color32::from_gray(channel)
+            Color32::from_gray((brightness.clamp(0.0, 1.0) * 255.0).round() as u8)
         }
     }
 }
@@ -514,7 +473,10 @@ fn log_value(value: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{histogram_quantity, ContrastMode, ContrastSettings};
+    use super::{
+        display_brightness, histogram_quantity, plot_range, ContrastMode, ContrastSettings,
+        HistogramWindow,
+    };
     use crate::{colormap::Colormap, preview::PreviewMode};
 
     #[test]
@@ -551,5 +513,94 @@ mod tests {
         assert_eq!(settings.display_min, 9);
         assert_eq!(settings.display_max, 10);
         assert_eq!(settings.mode, ContrastMode::Manual);
+    }
+
+    #[test]
+    fn axis_follows_sparse_event_counts_instead_of_the_full_bin_range() {
+        let mut histogram = vec![0u64; 256];
+        histogram[0] = 900_000;
+        histogram[1] = 30_000;
+        histogram[2] = 4_000;
+        histogram[3] = 500;
+        // One hot pixel must not stretch the axis.
+        histogram[255] = 1;
+        assert_eq!(plot_range(&histogram, 2), 8);
+        // A range marker is always on the axis, with room to drag it further.
+        assert_eq!(plot_range(&histogram, 8), 16);
+        assert_eq!(plot_range(&histogram, 255), 255);
+        assert_eq!(plot_range(&[], 1), 1);
+    }
+
+    #[test]
+    fn ramp_uses_the_display_mapping() {
+        let contrast = ContrastSettings {
+            mode: ContrastMode::Manual,
+            display_min: 2,
+            display_max: 6,
+            gamma: 0.5,
+            ..ContrastSettings::default()
+        };
+        assert_eq!(display_brightness(&contrast, 0.0), 0.0);
+        assert_eq!(display_brightness(&contrast, 3.0), 0.5);
+        assert_eq!(display_brightness(&contrast, 9.0), 1.0);
+    }
+
+    fn pointer(pos: egui::Pos2, pressed: Option<bool>) -> egui::RawInput {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// The old window discarded every edit: it copied the caller's settings
+    /// over its own before reading them back.
+    #[test]
+    fn dragging_a_marker_changes_the_callers_settings() {
+        let ctx = egui::Context::default();
+        let mut window = HistogramWindow {
+            open: true,
+            anchor: Some(egui::pos2(20.0, 20.0)),
+            ..Default::default()
+        };
+        let mut histogram = vec![0u64; 256];
+        histogram[0] = 1_000;
+        histogram[1] = 100;
+        histogram[5] = 50;
+        window.set_histogram(histogram);
+        let mut contrast = ContrastSettings {
+            display_max: 5,
+            ..ContrastSettings::default()
+        };
+        let mut frame = |input: egui::RawInput, contrast: &mut ContrastSettings| {
+            let _ = ctx.run_ui(input, |ui| {
+                window.show(&ui.ctx().clone(), contrast, PreviewMode::RedBlue);
+            });
+        };
+        // Two frames to lay the window out, then drag across the plot. The
+        // rows above it are at most 70 px tall and the plot is 96 px.
+        let start = egui::pos2(260.0, 130.0);
+        let end = egui::pos2(180.0, 130.0);
+        frame(pointer(start, None), &mut contrast);
+        frame(pointer(start, None), &mut contrast);
+        frame(pointer(start, Some(true)), &mut contrast);
+        frame(pointer(end, None), &mut contrast);
+        let dragged = contrast.clone();
+        frame(pointer(end, Some(false)), &mut contrast);
+        assert_eq!(dragged.mode, ContrastMode::Manual);
+        assert!(dragged.display_max < 5, "{dragged:?}");
+        assert_eq!(contrast, dragged, "releasing must keep the range");
     }
 }

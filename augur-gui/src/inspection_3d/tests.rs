@@ -1,4 +1,4 @@
-use super::{renderer::WgpuInvestigation3dRenderer, *};
+use super::{renderer::WgpuInvestigation3dRenderer, scene::AxisPreset, *};
 use egui_wgpu::wgpu;
 
 fn fixture(count: usize) -> Investigation3dScene {
@@ -77,6 +77,21 @@ fn gpu_instances_survive_idle_orbit_resize_and_popup_but_change_for_data_and_sel
 }
 
 #[test]
+fn unkeyed_points_are_not_highlighted_when_nothing_is_selected() {
+    let Some(render_state) = crate::preview_renderer::test_render_state() else {
+        eprintln!("no GPU adapter; skipped");
+        return;
+    };
+    let mut renderer = WgpuInvestigation3dRenderer::new(render_state).unwrap();
+    let mut scene = fixture(2);
+    // Raw events carry no row key; only plugin rows do.
+    scene.layers[0].points[0].item_key = None;
+    let camera = Investigation3dState::default();
+    renderer.render(&scene, &camera, [64, 64], None).unwrap();
+    assert!(renderer.instance_scratch.iter().all(|p| p.selected == 0.0));
+}
+
+#[test]
 #[ignore = "release CPU+GPU comparison; run explicitly with --release --ignored --nocapture"]
 fn retained_3d_performance_comparison() {
     let Some(render_state) = crate::preview_renderer::test_render_state() else {
@@ -123,5 +138,64 @@ fn retained_3d_performance_comparison() {
             started.elapsed().as_secs_f64() * 10000.0,
             renderer.instance_upload_bytes - initial_bytes
         );
+    }
+}
+
+#[test]
+fn view_fits_a_new_source_again_but_never_overrides_the_user() {
+    let scene = |x: f32| {
+        Investigation3dScene::new(
+            vec![Investigation3dLayer {
+                id: "raw".into(),
+                title: "Raw".into(),
+                visible: true,
+                points: [-x, x]
+                    .into_iter()
+                    .map(|x| Investigation3dPoint {
+                        position: [x, 0.0, 0.0],
+                        color: [255; 4],
+                        size: 1.0,
+                        item_key: None,
+                        label: "point".into(),
+                    })
+                    .collect(),
+            }],
+            None,
+        )
+    };
+    let mut state = Investigation3dState::default();
+    state.auto_fit(&scene(1.0), [1280, 720], false);
+    let first = state.distance;
+    state.auto_fit(&scene(4.0), [1280, 720], true);
+    assert!(state.distance > first, "the full history is larger");
+
+    state.distance = 7.0;
+    state.auto_fit(&scene(4.0), [1280, 720], true);
+    state.auto_fit(&scene(4.0), [1280, 720], false);
+    assert_eq!(state.distance, 7.0, "the user zoomed");
+
+    state.auto_fit(&scene(2.0), [320, 240], true);
+    assert_ne!(state.distance, 7.0, "another source started");
+}
+
+#[test]
+fn axis_presets_show_the_plane_they_name() {
+    let (x, y, newer) = (glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z);
+    for (preset, right, up) in [
+        (AxisPreset::Xy, x, y),
+        (AxisPreset::Xt, x, newer),
+        (AxisPreset::Yt, newer, y),
+    ] {
+        let mut state = Investigation3dState::default();
+        state.set_axis_preset(preset);
+        let (_, screen_right, screen_up) = state.camera_basis();
+        assert!(
+            screen_right.dot(right) > 0.999,
+            "{preset:?}: {screen_right}"
+        );
+        assert!(screen_up.dot(up) > 0.999, "{preset:?}: {screen_up}");
+
+        state.apply_drag(glam::Vec2::new(20.0, 0.0), false);
+        assert_eq!(state.preset, None, "a turned view is no longer {preset:?}");
     }
 }

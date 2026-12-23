@@ -4,7 +4,6 @@ use egui_phosphor::regular as phosphor;
 use crate::{
     colormap::Colormap,
     preview::{reset_preview_render_cache, PreviewMode},
-    viewer_tools::ScaleBarPosition,
 };
 
 use super::{
@@ -20,167 +19,103 @@ pub(super) fn replay_transport_reserve(replay: ViewerReplayState) -> f32 {
     }
 }
 
-pub(super) fn draw_display_strip(
+/// Preview mode and what belongs to it: how the pixels are coloured.
+fn draw_display_controls(
     ui: &mut egui::Ui,
     state: &mut ViewerState,
     input: &ViewerInput<'_>,
     output: &mut ViewerOutput,
-    _max_height: f32,
 ) {
-    ui.push_id((input.viewer_id, "display_strip"), |ui| {
-        let palette = crate::theme::palette_for_visuals(ui.visuals());
-        let frame = egui::Frame::NONE
-            .fill(palette.bg_1)
-            .inner_margin(egui::Margin::symmetric(10, 4))
-            .stroke(egui::Stroke::new(1.0, palette.line));
-        frame.show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                    // Group 1 — preview mode
-                    ui.label(egui::RichText::new("Mode").size(11.0).strong());
-                    let previous_preview_mode = state.preview_mode;
-                    egui::ComboBox::from_id_salt((input.viewer_id, "preview_mode"))
-                        .width(140.0)
-                        .selected_text(match state.preview_mode {
-                            PreviewMode::Intensity(colormap) => {
-                                format!("Intensity / {}", colormap.label())
-                            }
-                            mode => mode.label().to_owned(),
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.preview_mode,
-                                PreviewMode::RedBlue,
-                                PreviewMode::RedBlue.label(),
-                            );
-                            ui.selectable_value(
-                                &mut state.preview_mode,
-                                PreviewMode::SignedCount,
-                                PreviewMode::SignedCount.label(),
-                            );
-                            ui.selectable_value(
-                                &mut state.preview_mode,
-                                PreviewMode::TimeSurface,
-                                PreviewMode::TimeSurface.label(),
-                            );
-                            ui.separator();
-                            for colormap in Colormap::ALL {
-                                ui.selectable_value(
-                                    &mut state.preview_mode,
-                                    PreviewMode::Intensity(colormap),
-                                    format!("Intensity / {}", colormap.label()),
-                                );
-                            }
-                        });
-                    output.preview_mode_changed |=
-                        state.preview_mode != previous_preview_mode;
-                    if output.preview_mode_changed {
-                        reset_preview_render_cache();
-                    }
+    let previous_preview_mode = state.preview_mode;
+    egui::ComboBox::from_id_salt((input.viewer_id, "preview_mode"))
+        .width(128.0)
+        .height(360.0)
+        .selected_text(match state.preview_mode {
+            PreviewMode::Intensity(colormap) => format!("Intensity / {}", colormap.label()),
+            mode => mode.label().to_owned(),
+        })
+        .show_ui(ui, |ui| {
+            for mode in [
+                PreviewMode::RedBlue,
+                PreviewMode::SignedCount,
+                PreviewMode::TimeSurface,
+            ] {
+                ui.selectable_value(&mut state.preview_mode, mode, mode.label());
+            }
+            ui.separator();
+            for colormap in Colormap::ALL {
+                ui.selectable_value(
+                    &mut state.preview_mode,
+                    PreviewMode::Intensity(colormap),
+                    format!("Intensity / {}", colormap.label()),
+                );
+            }
+        })
+        .response
+        .on_hover_text("Preview mode: how events become pixel colours");
+    if state.preview_mode != previous_preview_mode {
+        output.preview_mode_changed = true;
+        reset_preview_render_cache();
+    }
 
-                    crate::theme::toolbar_separator(ui);
+    if state.preview_mode == PreviewMode::TimeSurface {
+        let mut tau_ms = state.time_surface_tau_us as f64 / 1_000.0;
+        let response = ui
+            .add(
+                egui::DragValue::new(&mut tau_ms)
+                    .range(1.0..=1_000.0)
+                    .speed(1.0)
+                    .max_decimals(1)
+                    .prefix("decay ")
+                    .suffix(" ms"),
+            )
+            .on_hover_text("Time constant of the exponential decay. Drag or click to edit.");
+        if response.changed() {
+            state.time_surface_tau_us = (tau_ms * 1_000.0).round().max(1.0) as u64;
+            output.time_surface_tau_changed = true;
+        }
+        if input
+            .frame
+            .is_some_and(|frame| !frame.raw_events_available())
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, phosphor::WARNING)
+                .on_hover_text(
+                    "Time Surface needs raw preview events. The preview shows grayscale \
+                     intensity until a frame with raw events arrives.",
+                );
+        }
+    }
 
-                    // Group 2 — scale bar
-                    ui.checkbox(&mut state.scale_bar_settings.show, "Scale bar");
-                    if state.scale_bar_settings.show {
-                        egui::ComboBox::from_id_salt((
-                            input.viewer_id,
-                            "scale_bar_position",
-                        ))
-                        .width(100.0)
-                        .selected_text(match state.scale_bar_settings.position {
-                            ScaleBarPosition::TopLeft => "Top left",
-                            ScaleBarPosition::TopRight => "Top right",
-                            ScaleBarPosition::BottomLeft => "Bottom left",
-                            ScaleBarPosition::BottomRight => "Bottom right",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.scale_bar_settings.position,
-                                ScaleBarPosition::TopLeft,
-                                "Top left",
-                            );
-                            ui.selectable_value(
-                                &mut state.scale_bar_settings.position,
-                                ScaleBarPosition::TopRight,
-                                "Top right",
-                            );
-                            ui.selectable_value(
-                                &mut state.scale_bar_settings.position,
-                                ScaleBarPosition::BottomLeft,
-                                "Bottom left",
-                            );
-                            ui.selectable_value(
-                                &mut state.scale_bar_settings.position,
-                                ScaleBarPosition::BottomRight,
-                                "Bottom right",
-                            );
-                        });
-                    }
-
-                            crate::theme::toolbar_separator(ui);
-                            let mut tau_ms = state.time_surface_tau_us as f64 / 1_000.0;
-                            ui.label(
-                                egui::RichText::new("Decay \u{03C4} [ms]")
-                                    .size(11.0)
-                                    .strong(),
-                            );
-                            let response = ui.add(
-                                egui::Slider::new(&mut tau_ms, 1.0..=1_000.0)
-                                    .logarithmic(true)
-                                    .show_value(true),
-                            );
-                            if response.changed() {
-                                state.time_surface_tau_us =
-                                    (tau_ms * 1_000.0).round().max(1.0) as u64;
-                                output.time_surface_tau_changed = true;
-                            }
-                            if matches!(state.preview_mode, PreviewMode::TimeSurface)
-                                && input
-                                    .frame
-                                    .is_some_and(|frame| !frame.raw_events_available())
-                            {
-                                ui.small(
-                                    "Time Surface needs raw preview events. Augur will fall back to grayscale intensity until a raw-event frame is available.",
-                                );
-                            }
-
-                            crate::theme::toolbar_separator(ui);
-                            let ann_count = state.annotation_manager.annotations().len();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Annotations: {} shape{}",
-                                    ann_count,
-                                    if ann_count == 1 { "" } else { "s" }
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.fg_2),
-                            );
-                    });
-                });
-        });
-    });
+    let contrast = crate::theme::icon_toggle_button(
+        ui,
+        state.histogram_window.open,
+        phosphor::CIRCLE_HALF,
+        "Contrast",
+    );
+    state.histogram_window.anchor = Some(contrast.rect.left_bottom() + egui::vec2(0.0, 10.0));
+    if contrast.clicked() {
+        state.histogram_window.open = !state.histogram_window.open;
+        output.histogram_visibility_changed = true;
+    }
 }
 
 pub(super) fn draw_status_footer(
     ui: &mut egui::Ui,
     state: &mut ViewerState,
     input: &ViewerInput<'_>,
-    output: &mut ViewerOutput,
-    max_height: f32,
 ) {
     let emphasize_details = input.config_dirty
         || input.acq_dirty
-        || !input.analysis_warnings.is_empty()
+        || input
+            .analysis_warnings
+            .iter()
+            .any(|warning| warning.severity != AnalysisSeverity::Info)
         || input.replay_open_task_active
         || input.last_error.is_some();
 
     ui.push_id((input.viewer_id, "status_footer"), |ui| {
-        egui::ScrollArea::vertical()
-            .max_height(max_height)
+        let content = egui::ScrollArea::vertical()
+            .max_height(super::STATUS_FOOTER_MAX_HEIGHT)
             .auto_shrink([true, true])
             .show(ui, |ui| {
                 crate::theme::constrain_section_width(ui);
@@ -195,17 +130,6 @@ pub(super) fn draw_status_footer(
                     preview_polarity_split(input.frame).as_ref(),
                     input.sensor_monitoring,
                 );
-                if let Some(hover_summary) = preview_hover_status_text(state, input) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(
-                            egui::RichText::new(hover_summary)
-                                .monospace()
-                                .size(11.0)
-                                .color(crate::theme::palette_for_visuals(ui.visuals()).fg_2),
-                        );
-                    });
-                }
                 if state.workspace.tool == PreviewTool::Ruler {
                     if let Some(measurement) = state.ruler_tool.measurement(input.pixel_scale) {
                         let reading = ui.small(measurement.label());
@@ -224,14 +148,6 @@ pub(super) fn draw_status_footer(
 
                         if let Some(stats) = input.pipeline_stats {
                             rendered_anything = true;
-                            ui.label(format!(
-                                "{:.2} Mev/s  |  {:.2} MB/s  |  {:02}:{:02}:{:02} elapsed",
-                                stats.mev_per_s,
-                                stats.mb_per_s,
-                                (stats.elapsed_s as u64) / 3600,
-                                (stats.elapsed_s as u64 % 3600) / 60,
-                                stats.elapsed_s as u64 % 60
-                            ));
                             ui.small(format!(
                                 "Preview drops: {} packets / {} frames  |  Preview queues HW: {} / {}  |  Disk queue HW: {}  |  Disk wait/write: {:.1} / {:.1} ms",
                                 stats.preview_packet_drops,
@@ -298,24 +214,6 @@ pub(super) fn draw_status_footer(
                                     format!("{}: {}", warning.source, warning.message),
                                 );
                             }
-
-                            if !input.detected_hotpixels.is_empty() {
-                                let can_copy = !input.settings_locked;
-                                if ui
-                                    .add_enabled(
-                                        can_copy,
-                                        egui::Button::new("Mask detected hotpixels"),
-                                    )
-                                    .clicked()
-                                {
-                                    output.mask_hotpixels_clicked = true;
-                                }
-                                if !can_copy {
-                                    ui.label(
-                                        "Unlock runtime settings to copy detections into the DEM mask.",
-                                    );
-                                }
-                            }
                         }
 
                         if let Some(notice) = input.analysis_notice {
@@ -358,6 +256,14 @@ pub(super) fn draw_status_footer(
                         }
                     });
             });
+        let needed = content
+            .content_size
+            .y
+            .clamp(super::STATUS_FOOTER_MIN_HEIGHT, super::STATUS_FOOTER_MAX_HEIGHT);
+        if (needed - state.status_footer_height).abs() > 0.5 {
+            state.status_footer_height = needed;
+            ui.ctx().request_repaint();
+        }
     });
 }
 
@@ -545,33 +451,6 @@ pub(super) fn preview_frame_status_summary(frame: Option<&PreviewFrame>) -> Opti
     ))
 }
 
-pub(super) fn preview_hover_status_text(
-    state: &ViewerState,
-    input: &ViewerInput<'_>,
-) -> Option<String> {
-    let (x, y) = state.workspace.hover_sensor?;
-    let frame = input.frame?;
-    let width = usize::from(frame.width.max(1));
-    let idx = usize::from(y) * width + usize::from(x);
-    if idx >= frame.pixels.len() {
-        return None;
-    }
-
-    Some(match state.preview_mode {
-        PreviewMode::TimeSurface => {
-            let value = input
-                .time_surface_hover_value
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "n/a".to_owned());
-            format!("x {x}, y {y} | Value: {value} Total: {}", frame.pixels[idx])
-        }
-        _ => format!(
-            "x {x}, y {y} | ON: {} OFF: {} Total: {}",
-            frame.pixels_on[idx], frame.pixels_off[idx], frame.pixels[idx]
-        ),
-    })
-}
-
 pub(super) fn draw_preview_toolbar(
     ui: &mut egui::Ui,
     state: &mut ViewerState,
@@ -579,13 +458,8 @@ pub(super) fn draw_preview_toolbar(
     input: &ViewerInput<'_>,
 ) -> ViewerOutput {
     let selected_annotation = state.annotation_manager.selected_id();
-    let workspace = &mut state.workspace;
-    let line_profile_tool = &mut state.line_profile_tool;
-    let ruler_tool = &mut state.ruler_tool;
-    let histogram_open = &mut state.histogram_window.open;
 
     let mut output = ViewerOutput::default();
-    let palette = crate::theme::palette_for_visuals(ui.visuals());
     let toolbar_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 8.0;
     let (toolbar_rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), toolbar_height),
@@ -598,6 +472,10 @@ pub(super) fn draw_preview_toolbar(
             .max_height(toolbar_height)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                let workspace = &mut state.workspace;
+                let line_profile_tool = &mut state.line_profile_tool;
+                let ruler_tool = &mut state.ruler_tool;
+
                 // Group 1 — selection & annotation tools
                 if crate::theme::icon_toggle_button(
                     ui,
@@ -722,18 +600,10 @@ pub(super) fn draw_preview_toolbar(
 
                 crate::theme::toolbar_separator(ui);
 
-                // Group 3 — histogram & popout
-                if crate::theme::icon_toggle_button(
-                    ui,
-                    *histogram_open,
-                    phosphor::CHART_BAR,
-                    "Histogram & Brightness/Contrast",
-                )
-                .clicked()
-                {
-                    *histogram_open = !*histogram_open;
-                    output.histogram_visibility_changed = true;
-                }
+                // Group 3 — how the pixels are shown
+                draw_display_controls(ui, state, input, &mut output);
+
+                crate::theme::toolbar_separator(ui);
                 if crate::theme::icon_toggle_button(
                     ui,
                     popup_active,
@@ -748,13 +618,6 @@ pub(super) fn draw_preview_toolbar(
                 });
             });
     });
-    ui.painter_at(toolbar_rect).text(
-        toolbar_rect.right_center() - egui::vec2(crate::theme::sp::SP_3, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        "Hover for pixel values  \u{00B7}  Esc clears tool",
-        egui::FontId::proportional(10.0),
-        palette.fg_3,
-    );
 
     output
 }
@@ -783,70 +646,145 @@ pub(super) fn toolbar_icon(symbol: &str) -> egui::RichText {
     egui::RichText::new(symbol).size(18.0)
 }
 
+/// The idle canvas: one click from here to a running preview.
 pub(super) fn draw_empty_preview_placeholder(
     ui: &mut egui::Ui,
     max_image_height: f32,
-    mode: AppMode,
-    camera_detected: bool,
+    input: &ViewerInput<'_>,
 ) -> ViewerOutput {
     let mut output = ViewerOutput::default();
-    if mode != AppMode::Idle {
+    if input.mode != AppMode::Idle {
+        let events_arrive = input
+            .pipeline_stats
+            .is_some_and(|stats| stats.events_total > 0);
         draw_text_placeholder(
             ui,
             max_image_height,
-            empty_preview_message(mode, camera_detected),
+            empty_preview_message(input.mode, events_arrive),
         );
         return output;
     }
 
+    let palette = crate::theme::palette_for_visuals(ui.visuals());
+    let source = input.camera_info.map(|info| info.model.as_str());
     let available = egui::vec2(ui.available_width(), max_image_height);
     ui.allocate_ui_with_layout(
         available,
         egui::Layout::top_down(egui::Align::Center),
         |ui| {
-            ui.add_space((available.y - 150.0).max(24.0) * 0.5);
-            ui.heading(if camera_detected {
-                "Camera detected"
-            } else {
-                "No camera detected"
+            ui.set_min_height(available.y);
+            ui.add_space((available.y - 120.0).max(24.0) * 0.5);
+            ui.heading(match source {
+                Some(source) => format!("{source} is ready"),
+                None => "Nothing is running yet".to_owned(),
             });
             ui.add_space(6.0);
-            ui.label(if camera_detected {
-                "Start a live preview or begin recording."
-            } else {
-                "Probe the camera here, or open an existing recording."
-            });
+            match (input.last_error, input.last_recording) {
+                (Some(error), _) => ui.colored_label(ui.visuals().error_fg_color, error),
+                (None, Some(path)) => ui
+                    .colored_label(
+                        palette.fg_2,
+                        format!(
+                            "Saved {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    )
+                    .on_hover_text(path.display().to_string()),
+                (None, None) => ui.colored_label(
+                    palette.fg_2,
+                    if input.virtual_sources.is_empty() {
+                        "Start the camera, or open an existing recording."
+                    } else {
+                        "Start the camera or a simulation, or open an existing recording."
+                    },
+                ),
+            };
             ui.add_space(14.0);
+
+            const RECORD: &str = "Record";
+            const SIMULATION: &str = "Start Simulation";
+            const REPLAY_LAST: &str = "Replay";
+            const REPLAY: &str = "Open Recording…";
+            let start = if source.is_some() {
+                "Start Preview"
+            } else {
+                "Start Camera"
+            };
             // `horizontal_centered` centres vertically, not horizontally, which
             // left this row hanging at the far left under a centred heading.
             // Measure the row and allocate it at that width instead.
-            let labels: &[&str] = if camera_detected {
-                &["Start Preview", "Record", "Open Replay…"]
-            } else {
-                &["Probe Camera", "Open Replay…"]
-            };
-            let row_width = crate::theme::button_row_width(ui, labels);
-            crate::theme::centered_row(ui, row_width, |ui| {
-                if camera_detected {
-                    if ui
-                        .add(crate::theme::primary_button("Start Preview"))
-                        .clicked()
-                    {
-                        output.start_preview = true;
-                    }
-                    if ui.button("Record").clicked() {
-                        output.start_recording = true;
-                    }
-                } else if ui
-                    .add(crate::theme::primary_button("Probe Camera"))
-                    .clicked()
-                {
-                    output.probe_camera = true;
+            let mut labels = vec![start];
+            if source.is_some() {
+                labels.push(RECORD);
+            }
+            if !input.virtual_sources.is_empty() {
+                labels.push(SIMULATION);
+            }
+            let mut file_labels = Vec::new();
+            if input.last_recording.is_some() {
+                file_labels.push(REPLAY_LAST);
+            }
+            file_labels.push(REPLAY);
+
+            let start_buttons = |ui: &mut egui::Ui, output: &mut ViewerOutput| {
+                if ui.add(crate::theme::primary_button(start)).clicked() {
+                    output.start_preview = true;
                 }
-                if ui.button("Open Replay…").clicked() {
+                if source.is_some() && ui.button(RECORD).clicked() {
+                    output.start_recording = true;
+                }
+                match input.virtual_sources {
+                    [] => {}
+                    [(driver_id, name)] => {
+                        if ui.button(SIMULATION).on_hover_text(name).clicked() {
+                            output.start_source = Some(driver_id.clone());
+                        }
+                    }
+                    several => {
+                        ui.menu_button(SIMULATION, |ui| {
+                            for (driver_id, name) in several {
+                                if ui.button(name).clicked() {
+                                    output.start_source = Some(driver_id.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                }
+            };
+            let file_buttons = |ui: &mut egui::Ui, output: &mut ViewerOutput| {
+                if input.last_recording.is_some()
+                    && ui
+                        .button(REPLAY_LAST)
+                        .on_hover_text("Replay the recording you just made")
+                        .clicked()
+                {
+                    output.replay_last = true;
+                }
+                if ui.button(REPLAY).clicked() {
                     output.open_replay = true;
                 }
-            });
+            };
+
+            // One row when it fits, otherwise the recordings go below: a button
+            // cut off at the pane edge cannot be read.
+            let all: Vec<&str> = labels.iter().chain(&file_labels).copied().collect();
+            let row_width = crate::theme::button_row_width(ui, &all);
+            if row_width <= ui.available_width() {
+                crate::theme::centered_row(ui, row_width, |ui| {
+                    start_buttons(ui, &mut output);
+                    file_buttons(ui, &mut output);
+                });
+            } else {
+                let start_width = crate::theme::button_row_width(ui, &labels);
+                crate::theme::centered_row(ui, start_width, |ui| {
+                    start_buttons(ui, &mut output);
+                });
+                let file_width = crate::theme::button_row_width(ui, &file_labels);
+                crate::theme::centered_row(ui, file_width, |ui| {
+                    file_buttons(ui, &mut output);
+                });
+            }
         },
     );
     output
@@ -854,21 +792,18 @@ pub(super) fn draw_empty_preview_placeholder(
 
 pub(super) fn preview_heading(mode: AppMode) -> &'static str {
     match mode {
+        AppMode::Idle => "Preview",
+        AppMode::Previewing => "Live Preview",
+        AppMode::Recording => "Recording",
         AppMode::Replaying => "Replay",
-        _ => "Live Preview",
     }
 }
 
-pub(super) fn empty_preview_message(mode: AppMode, camera_detected: bool) -> &'static str {
+pub(super) fn empty_preview_message(mode: AppMode, events_arrive: bool) -> &'static str {
     match mode {
-        AppMode::Idle if camera_detected => {
-            "Camera detected. Start Preview or Record, or open a replay file."
-        }
-        AppMode::Idle => "No camera detected. Probe the camera, or open a replay file.",
-        AppMode::Replaying => {
-            "No replay frame yet. Use the timeline or wait for playback to decode the next frame."
-        }
-        _ => "No preview yet. Probe the camera, then click Preview or Record.",
+        _ if events_arrive => "Collecting events for the first image.",
+        AppMode::Replaying => "Waiting for the first frame of the recording.",
+        _ => "Waiting for the first frame.",
     }
 }
 
@@ -999,6 +934,8 @@ pub(crate) fn draw_replay_transport(
         if has_duration {
             crate::theme::toolbar_separator(ui);
 
+            // The thumb reaches past the end of its track.
+            const THUMB_CLEARANCE: f32 = 6.0;
             let time_width = ui
                 .ctx()
                 .fonts_mut(|f| {
@@ -1010,7 +947,8 @@ pub(crate) fn draw_replay_transport(
                 })
                 .size()
                 .x
-                + ui.spacing().item_spacing.x * 2.0;
+                + ui.spacing().item_spacing.x * 2.0
+                + THUMB_CLEARANCE;
 
             let mb_width = {
                 let small_font = egui::TextStyle::Small.resolve(ui.style());
@@ -1068,6 +1006,7 @@ pub(crate) fn draw_replay_transport(
                 egui::Stroke::new(2.0, palette.ink),
             );
 
+            ui.add_space(THUMB_CLEARANCE);
             ui.label(&time_text);
         }
 

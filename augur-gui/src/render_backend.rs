@@ -1,6 +1,6 @@
 use eframe::{egui_wgpu, NativeOptions, Renderer};
 
-use crate::app::CameraApp;
+use crate::{app::CameraApp, Overlay};
 
 const APP_TITLE: &str = "AugurRS — Event-Based Vision Workbench";
 
@@ -68,23 +68,59 @@ impl ActiveRendererInfo {
     }
 }
 
-pub fn run_camera_app() -> eframe::Result<()> {
+type CreateOverlay<'a> = &'a dyn Fn(&egui::Context) -> Overlay;
+
+pub fn run_camera_app(overlay: Option<CreateOverlay<'_>>) -> eframe::Result<()> {
     match RendererPreference::from_env() {
-        RendererPreference::Glow => run_with_renderer(Renderer::Glow),
-        RendererPreference::Wgpu => run_with_renderer(Renderer::Wgpu),
-        RendererPreference::Auto => run_with_renderer(Renderer::Wgpu).or_else(|err| {
+        RendererPreference::Glow => run_with_renderer(Renderer::Glow, overlay),
+        RendererPreference::Wgpu => run_with_renderer(Renderer::Wgpu, overlay),
+        RendererPreference::Auto => run_with_renderer(Renderer::Wgpu, overlay).or_else(|err| {
             eprintln!("WGPU startup failed, retrying with glow compatibility backend: {err}");
-            run_with_renderer(Renderer::Glow)
+            run_with_renderer(Renderer::Glow, overlay)
         }),
     }
 }
 
-fn run_with_renderer(renderer: Renderer) -> eframe::Result<()> {
+fn run_with_renderer(renderer: Renderer, overlay: Option<CreateOverlay<'_>>) -> eframe::Result<()> {
     eframe::run_native(
         APP_TITLE,
         build_native_options(renderer),
-        Box::new(|cc| Ok(Box::new(CameraApp::new(cc)))),
+        Box::new(|cc| {
+            let app = CameraApp::new(cc);
+            Ok(match overlay {
+                None => Box::new(app),
+                Some(create) => Box::new(WithOverlay {
+                    app,
+                    overlay: create(&cc.egui_ctx),
+                }),
+            })
+        }),
     )
+}
+
+/// Forwards every `eframe::App` method that `CameraApp` implements.
+struct WithOverlay {
+    app: CameraApp,
+    overlay: Overlay,
+}
+
+impl eframe::App for WithOverlay {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        (self.overlay)(ui.ctx());
+        self.app.ui(ui, frame);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.app.save(storage);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        self.app.persist_egui_memory()
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        self.app.clear_color(visuals)
+    }
 }
 
 fn load_icon() -> egui::IconData {
@@ -103,6 +139,9 @@ fn load_icon() -> egui::IconData {
 fn build_native_options(renderer: Renderer) -> NativeOptions {
     let mut options = NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            // Names the folder of the stored interface state, and matches
+            // `StartupWMClass` in the Linux desktop entry.
+            .with_app_id("AugurRS")
             .with_inner_size([1400.0, 860.0])
             .with_resizable(true)
             .with_icon(load_icon()),

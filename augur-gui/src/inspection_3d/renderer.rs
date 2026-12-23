@@ -349,7 +349,9 @@ impl WgpuInvestigation3dRenderer {
                         position: point.position,
                         color: point.color,
                         size: point.size.max(0.75),
-                        selected: if point.item_key.as_ref() == selected {
+                        // Raw events have no key, so `None == None` must not
+                        // count as a selection.
+                        selected: if selected.is_some() && point.item_key.as_ref() == selected {
                             1.0
                         } else {
                             0.0

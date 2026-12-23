@@ -8,7 +8,7 @@ mod tests;
 mod ui_shell;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -40,7 +40,6 @@ use crate::{
     analysis_runs::AnalysisRunsState,
     export_dialog::ExportDialog,
     host_views::{HostViewRenderState, ResolvedHostView, ResolvedHostViewRegistry},
-    hotpixel::BuiltInHotpixelDetection,
     inspection_3d::{Investigation3dRenderer, Investigation3dScene},
     investigation::{Investigation2dPoint, InvestigationLayout, InvestigationState},
     preview_perf::{PerfMetricSnapshot, PreviewPerfStats},
@@ -59,15 +58,19 @@ use camera_session::{
 use capture_replay::{derived_replay_preview_interval_ms, ReplayFrameSnapshot};
 use host_view_dock::{HostDatasetCacheEntry, HostViewWindowChannels};
 
-pub(super) const COLLAPSED_PANEL_WIDTH: f32 = 32.0;
-pub(super) const ANALYSIS_PANEL_WIDTH: f32 = 336.0;
+pub(super) const SETTINGS_PANEL_WIDTH: f32 = 256.0;
+pub(super) const ANALYSIS_PANEL_WIDTH: f32 = 300.0;
 pub(super) const EVENT_STORE_MEBIBYTE: usize = 1024 * 1024;
 pub(crate) const PANEL_ROUNDING: f32 = 6.0;
-pub(super) const UI_THEME_STORAGE_KEY: &str = "augur_gui.theme_preference";
+// Not `augur_gui.theme_preference`: older versions stored the theme they had
+// detected at the first start there, as if the user had chosen it.
+pub(super) const UI_THEME_STORAGE_KEY: &str = "augur_gui.theme";
 pub(super) const DOCK_HEIGHT_STORAGE_KEY: &str = "augur_gui.dock_height";
 pub(super) const DOCK_OPEN_STORAGE_KEY: &str = "augur_gui.dock_open";
 pub(super) const DOCK_TABS_STORAGE_KEY: &str = "augur_gui.dock_tabs";
 pub(super) const DOCK_ACTIVE_STORAGE_KEY: &str = "augur_gui.dock_active";
+pub(super) const ENABLED_PLUGINS_STORAGE_KEY: &str = "augur_gui.enabled_plugins";
+pub(super) const PLUGIN_PICKER_SEEN_STORAGE_KEY: &str = "augur_gui.plugin_picker_seen";
 pub(super) const DOCK_DEFAULTS_SEEDED_STORAGE_KEY: &str = "augur_gui.dock_defaults_seeded";
 pub(super) const DOCK_DEFAULT_HEIGHT: f32 = 220.0;
 pub(super) const DOCK_MIN_HEIGHT: f32 = 120.0;
@@ -97,43 +100,50 @@ pub(super) fn short_source_label(path_or_label: &str) -> String {
         .unwrap_or_else(|| path_or_label.to_owned())
 }
 
-pub(super) fn camera_source_label(info: &DeviceInfo) -> String {
-    let bus = info.compatible.as_deref().unwrap_or(&info.model);
-    if bus == info.model {
-        bus.to_owned()
-    } else {
-        format!("{bus} / {}", info.model)
+/// Where recordings go until the user picks a place.
+///
+/// A start from a terminal uses the current folder. A double-clicked app has
+/// the root of the file system as its current folder, which is not writable.
+pub(super) fn default_recording_dir(cwd: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    match (cwd, home) {
+        (Some(cwd), _) if cwd.parent().is_some() => cwd,
+        (_, Some(home)) => home.join("AugurRS"),
+        (Some(cwd), None) => cwd,
+        (None, None) => PathBuf::from("."),
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) fn camera_source_label(info: &DeviceInfo) -> String {
+    // Not `info.compatible`: that is the raw list of driver match strings.
+    info.model.clone()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum UiThemePreference {
-    Dark,
+    #[default]
+    System,
     Light,
+    Dark,
 }
 
 impl UiThemePreference {
-    pub(super) fn from_dark_mode(dark_mode: bool) -> Self {
-        if dark_mode {
-            Self::Dark
-        } else {
-            Self::Light
-        }
-    }
+    pub(super) const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
-    pub(super) fn is_dark(self) -> bool {
-        matches!(self, Self::Dark)
-    }
-
-    pub(super) fn theme_mode(self) -> crate::theme::ThemeMode {
+    pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Dark => crate::theme::ThemeMode::Dark,
-            Self::Light => crate::theme::ThemeMode::Light,
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
         }
     }
 
-    pub(super) fn visuals(self) -> egui::Visuals {
-        crate::theme::visuals(self.theme_mode())
+    /// The pinned theme, or `None` to follow the desktop.
+    pub(super) fn theme_mode(self) -> Option<crate::theme::ThemeMode> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(crate::theme::ThemeMode::Light),
+            Self::Dark => Some(crate::theme::ThemeMode::Dark),
+        }
     }
 }
 
@@ -267,6 +277,8 @@ pub(super) struct PopupSharedData {
     pub(super) time_surface_hover_value: Option<u8>,
     pub(super) overlays: Vec<Overlay>,
     pub(super) camera_info: Option<DeviceInfo>,
+    pub(super) virtual_sources: Vec<(String, String)>,
+    pub(super) last_recording: Option<PathBuf>,
     pub(super) pixel_scale: PixelScale,
     pub(super) config: CameraConfig,
     pub(super) mode: AppMode,
@@ -275,7 +287,6 @@ pub(super) struct PopupSharedData {
     pub(super) replay: ViewerReplayState,
     pub(super) analysis_warnings: Vec<AnalysisWarning>,
     pub(super) analysis_notice: Option<String>,
-    pub(super) detected_hotpixels: Vec<(u16, u16)>,
     pub(super) config_dirty: bool,
     pub(super) acq_dirty: bool,
     pub(super) replay_open_task_active: bool,
@@ -302,6 +313,8 @@ impl Default for PopupSharedData {
             time_surface_hover_value: None,
             overlays: Vec::new(),
             camera_info: None,
+            virtual_sources: Vec::new(),
+            last_recording: None,
             pixel_scale: PixelScale::default(),
             config: CameraConfig::default(),
             mode: AppMode::Idle,
@@ -310,7 +323,6 @@ impl Default for PopupSharedData {
             replay: ViewerReplayState::default(),
             analysis_warnings: Vec::new(),
             analysis_notice: None,
-            detected_hotpixels: Vec::new(),
             config_dirty: false,
             acq_dirty: false,
             replay_open_task_active: false,
@@ -394,7 +406,6 @@ pub struct CameraApp {
     pub(super) replay_notice: Option<String>,
     pub(super) replay_open_task: Option<ReplayOpenTask>,
     pub(super) saved_live_state: Option<SavedLiveState>,
-    pub(super) hotpixel_detection: BuiltInHotpixelDetection,
     pub(super) plugins_dir: PathBuf,
     pub(super) plugin_camera_sources: Vec<augur_runtime::PluginCameraSourceSummary>,
     pub(super) plugin_ui_descriptors: Vec<PluginUiDescriptor>,
@@ -456,6 +467,10 @@ pub struct CameraApp {
     pub(super) profile_name: String,
     pub(super) settings_panel_open: bool,
     pub(super) analysis_panel_open: bool,
+    /// The recording finished last, for replaying it with one click.
+    pub(super) last_recording: Option<PathBuf>,
+    /// Whether the notices line below the analysis panel is expanded.
+    pub(super) notices_open: bool,
     pub(super) plugins_window_open: bool,
     pub(super) mask_x: u16,
     pub(super) mask_y: u16,
@@ -522,6 +537,15 @@ pub struct CameraApp {
     pub(super) toast_queue: crate::toast::ToastQueue,
     pub(super) updates: crate::updates::Updates,
     pub(super) plugin_updates: crate::updates::PluginUpdates,
+    pub(super) plugin_picker: crate::plugin_picker::PluginPicker,
+    /// Keys of plugins to switch on once they are loaded: those that were on in
+    /// the last session and those just installed. See [`plugin_key`].
+    pub(super) plugins_to_enable: BTreeSet<String>,
+    /// A plugin was installed and is loaded as soon as nothing is running.
+    pub(super) plugin_rescan_pending: bool,
+    /// Store the interface choices in this frame. The regular save only runs on
+    /// a clean exit or while the interface is repainting.
+    pub(super) ui_choices_changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -544,20 +568,13 @@ impl CameraApp {
         plugins_dir: PathBuf,
         automatic_update_check: bool,
     ) -> Self {
-        let mut fonts = egui::FontDefinitions::default();
-        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-        cc.egui_ctx.set_fonts(fonts);
-        let theme_preference = cc
+        cc.egui_ctx.set_fonts(crate::theme::font_definitions());
+        let theme_preference: UiThemePreference = cc
             .storage
             .and_then(|storage| storage.get_string(UI_THEME_STORAGE_KEY))
             .and_then(|value| serde_json::from_str(&value).ok())
-            .unwrap_or_else(|| {
-                UiThemePreference::from_dark_mode(
-                    cc.egui_ctx.style_of(cc.egui_ctx.theme()).visuals.dark_mode,
-                )
-            });
-        cc.egui_ctx.set_visuals(theme_preference.visuals());
-        cc.egui_ctx.all_styles_mut(crate::theme::apply_style);
+            .unwrap_or_default();
+        crate::theme::apply_mode(&cc.egui_ctx, theme_preference.theme_mode());
 
         // Load the owl brand mark once. Falls back to None if the asset is
         // missing — the menubar wordmark still renders without it.
@@ -597,6 +614,18 @@ impl CameraApp {
             .map(|s| s == "true")
             .unwrap_or(false);
 
+        // Plugins keep their on/off state across restarts. They are switched on
+        // as soon as the worker reports them loaded.
+        let plugins_to_enable: BTreeSet<String> = cc
+            .storage
+            .and_then(|s| s.get_string(ENABLED_PLUGINS_STORAGE_KEY))
+            .map(|s| s.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let plugin_picker_seen = cc
+            .storage
+            .and_then(|s| s.get_string(PLUGIN_PICKER_SEEN_STORAGE_KEY))
+            .is_some_and(|s| s == "true");
+
         let camera_registry = default_camera_registry();
         let camera_capabilities = camera_registry.default_capabilities();
         let default_config = CameraConfig::for_capabilities(&camera_capabilities);
@@ -621,7 +650,10 @@ impl CameraApp {
 
         let mut app = Self {
             config: default_config,
-            output_path: format!("./output_{}.raw", format_timestamp_now()),
+            output_path: default_recording_dir(std::env::current_dir().ok(), dirs::home_dir())
+                .join(format!("output_{}.raw", format_timestamp_now()))
+                .display()
+                .to_string(),
             always_timestamp: false,
             replay_path: None,
             mode: AppMode::Idle,
@@ -656,7 +688,6 @@ impl CameraApp {
             replay_notice: None,
             replay_open_task: None,
             saved_live_state: None,
-            hotpixel_detection: BuiltInHotpixelDetection::default(),
             plugins_dir,
             plugin_camera_sources: Vec::new(),
             plugin_ui_descriptors: Vec::new(),
@@ -703,6 +734,8 @@ impl CameraApp {
             profile_name: String::new(),
             settings_panel_open: true,
             analysis_panel_open: true,
+            last_recording: None,
+            notices_open: false,
             plugins_window_open: false,
             mask_x: 0,
             mask_y: 0,
@@ -745,6 +778,13 @@ impl CameraApp {
             toast_queue: crate::toast::ToastQueue::default(),
             updates: crate::updates::Updates::new(),
             plugin_updates: crate::updates::PluginUpdates::new(),
+            // Automated runs count as seen, so no window covers the interface.
+            plugin_picker: crate::plugin_picker::PluginPicker::new(
+                plugin_picker_seen || !automatic_update_check,
+            ),
+            plugins_to_enable,
+            plugin_rescan_pending: false,
+            ui_choices_changed: false,
         };
         // Runs on a background thread, at most once a day, and only if the user
         // has not turned it off. Never blocks startup.
@@ -765,8 +805,7 @@ impl CameraApp {
     }
 
     pub(super) fn apply_theme_to_ctx(&self, ctx: &egui::Context) {
-        ctx.set_visuals(self.theme_preference.visuals());
-        ctx.all_styles_mut(crate::theme::apply_style);
+        crate::theme::apply_mode(ctx, self.theme_preference.theme_mode());
     }
 
     pub(super) fn set_theme_preference(
@@ -776,6 +815,7 @@ impl CameraApp {
     ) {
         if self.theme_preference != theme_preference {
             self.theme_preference = theme_preference;
+            self.ui_choices_changed = true;
             self.apply_theme_to_ctx(ctx);
             ctx.request_repaint();
         }
@@ -1022,15 +1062,6 @@ pub(super) fn load_brand_logo(ctx: &egui::Context) -> Option<egui::TextureHandle
         color_image,
         egui::TextureOptions::LINEAR,
     ))
-}
-
-pub(super) fn stage_dirty_badge(ui: &mut egui::Ui, dirty: bool) {
-    let (text, tone) = if dirty {
-        ("dirty", crate::theme::Tone::Warn)
-    } else {
-        ("ready", crate::theme::Tone::Success)
-    };
-    crate::theme::chip(ui, text, tone);
 }
 
 pub(super) fn shortcut_hint(ui: &mut egui::Ui, key: &str, label: &str) {

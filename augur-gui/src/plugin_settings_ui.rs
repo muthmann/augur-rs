@@ -86,10 +86,8 @@ fn render_setting_item(
         } => {
             let mut value = stored_value.and_then(Value::as_f64).unwrap_or(*default);
             crate::theme::field_label(ui, &item.label, suffix.as_deref());
-            let mut slider = egui::Slider::new(&mut value, *min..=*max);
-            if let Some(sfx) = suffix {
-                slider = slider.suffix(sfx.as_str());
-            }
+            // The label already names the unit.
+            let slider = egui::Slider::new(&mut value, *min..=*max);
             let response = ui.push_id(widget_id, |ui| ui.add(slider)).inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if response.changed() {
@@ -107,10 +105,8 @@ fn render_setting_item(
         } => {
             let mut value = stored_value.and_then(Value::as_i64).unwrap_or(*default);
             crate::theme::field_label(ui, &item.label, suffix.as_deref());
-            let mut slider = egui::Slider::new(&mut value, *min..=*max);
-            if let Some(sfx) = suffix {
-                slider = slider.suffix(sfx.as_str());
-            }
+            // The label already names the unit.
+            let slider = egui::Slider::new(&mut value, *min..=*max);
             let response = ui.push_id(widget_id, |ui| ui.add(slider)).inner;
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if response.changed() {

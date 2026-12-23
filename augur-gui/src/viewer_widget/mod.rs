@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use augur_core::{
     analysis::{AnalysisWarning, Overlay},
     camera::DeviceInfo,
@@ -28,7 +30,7 @@ pub(crate) use chrome::{draw_replay_transport, replay_speed_matches};
 
 use canvas::{draw_preview_canvas, PreviewCanvasOptions};
 use chrome::{
-    draw_display_strip, draw_empty_preview_placeholder, draw_preview_toolbar, draw_status_footer,
+    draw_empty_preview_placeholder, draw_preview_toolbar, draw_status_footer,
     handle_replay_shortcuts, preview_heading, replay_transport_reserve,
 };
 
@@ -157,8 +159,10 @@ pub(crate) struct ViewerOutput {
     pub(crate) time_surface_tau_changed: bool,
     pub(crate) popup_toggled: bool,
     pub(crate) return_from_external: bool,
-    pub(crate) mask_hotpixels_clicked: bool,
-    pub(crate) probe_camera: bool,
+    /// Open the recording that was just made.
+    pub(crate) replay_last: bool,
+    /// Open this driver and start its preview.
+    pub(crate) start_source: Option<String>,
     pub(crate) open_replay: bool,
     pub(crate) start_preview: bool,
     pub(crate) start_recording: bool,
@@ -183,8 +187,8 @@ impl ViewerOutput {
     pub(crate) fn requests_root_update(&self) -> bool {
         self.popup_toggled
             || self.return_from_external
-            || self.mask_hotpixels_clicked
-            || self.probe_camera
+            || self.start_source.is_some()
+            || self.replay_last
             || self.open_replay
             || self.start_preview
             || self.start_recording
@@ -200,15 +204,6 @@ impl ViewerOutput {
             || self.needs_preview_refresh()
     }
 
-    pub(crate) fn has_replay_actions(&self) -> bool {
-        self.replay_toggle_pause
-            || self.replay_restart
-            || self.replay_stop
-            || self.replay_step_frames.is_some()
-            || self.replay_seek_to.is_some()
-            || self.replay_set_speed.is_some()
-    }
-
     pub(crate) fn merge(&mut self, other: Self) {
         self.roi_committed |= other.roi_committed;
         if other.new_roi.is_some() {
@@ -220,8 +215,8 @@ impl ViewerOutput {
         self.time_surface_tau_changed |= other.time_surface_tau_changed;
         self.popup_toggled |= other.popup_toggled;
         self.return_from_external |= other.return_from_external;
-        self.mask_hotpixels_clicked |= other.mask_hotpixels_clicked;
-        self.probe_camera |= other.probe_camera;
+        self.replay_last |= other.replay_last;
+        self.start_source = other.start_source.or(self.start_source.take());
         self.open_replay |= other.open_replay;
         self.start_preview |= other.start_preview;
         self.start_recording |= other.start_recording;
@@ -246,6 +241,11 @@ impl ViewerOutput {
     }
 }
 
+/// Statistics row plus the closed diagnostics header.
+const STATUS_FOOTER_MIN_HEIGHT: f32 = 56.0;
+/// More than this scrolls.
+const STATUS_FOOTER_MAX_HEIGHT: f32 = 220.0;
+
 #[derive(Debug)]
 pub(crate) struct ViewerState {
     pub(crate) investigation: InvestigationState,
@@ -260,6 +260,9 @@ pub(crate) struct ViewerState {
     pub(crate) scale_bar_settings: ScaleBarSettings,
     pub(crate) annotation_manager: AnnotationManager,
     pub(super) replay_seek_drag: Option<f32>,
+    /// Height the status rows needed last frame, so that opened diagnostics
+    /// shrink the image instead of being cut off below it.
+    pub(super) status_footer_height: f32,
 }
 
 impl Default for ViewerState {
@@ -277,6 +280,7 @@ impl Default for ViewerState {
             scale_bar_settings: ScaleBarSettings::default(),
             annotation_manager: AnnotationManager::default(),
             replay_seek_drag: None,
+            status_footer_height: STATUS_FOOTER_MIN_HEIGHT,
         }
     }
 }
@@ -395,6 +399,9 @@ pub(crate) struct ViewerInput<'a> {
     pub(crate) time_surface_hover_value: Option<u8>,
     pub(crate) overlays: &'a [Overlay],
     pub(crate) camera_info: Option<&'a DeviceInfo>,
+    /// Driver id and name of the installed simulations and other virtual sources.
+    pub(crate) virtual_sources: &'a [(String, String)],
+    pub(crate) last_recording: Option<&'a Path>,
     pub(crate) pixel_scale: PixelScale,
     pub(crate) config: &'a CameraConfig,
     pub(crate) investigation_points_2d: &'a [Investigation2dPoint],
@@ -406,7 +413,6 @@ pub(crate) struct ViewerInput<'a> {
     pub(crate) replay: ViewerReplayState,
     pub(crate) analysis_warnings: &'a [AnalysisWarning],
     pub(crate) analysis_notice: Option<&'a str>,
-    pub(crate) detected_hotpixels: &'a [(u16, u16)],
     pub(crate) config_dirty: bool,
     pub(crate) acq_dirty: bool,
     pub(crate) replay_open_task_active: bool,
@@ -448,58 +454,48 @@ pub(crate) fn draw_viewer_top_chrome(
         handle_replay_shortcuts(ctx, input.replay, &mut output);
     }
 
-    // Viewer head row: compact title + bus / resolution / firmware meta,
-    // matching the design's `.viewer-head` strip
-    // (`Viewer  EVK3 / IMX636  1280 × 720  firmware 3.2.3`).
-    let palette = crate::theme::palette_for_visuals(ui.visuals());
-    let head_height = ui.spacing().interact_size.y.max(20.0);
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), head_height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = crate::theme::sp::SP_2;
-            ui.label(
-                egui::RichText::new(preview_heading(input.mode))
-                    .size(13.0)
-                    .strong()
-                    .color(palette.ink),
-            );
-            if input.mode == AppMode::Replaying {
-                ui.label(
-                    egui::RichText::new("\u{2014}")
-                        .size(11.0)
-                        .color(palette.fg_3),
-                );
-            }
-            if let Some(info) = input.camera_info {
-                let bus = info.compatible.as_deref().unwrap_or(&info.model);
-                let firmware = info.firmware.as_deref().unwrap_or("\u{2014}");
-                let resolution = format!(
-                    "{} \u{00D7} {}",
-                    input.config.roi.width, input.config.roi.height
-                );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{bus}  \u{00B7}  {resolution}  \u{00B7}  firmware {firmware}"
-                    ))
-                    .monospace()
-                    .size(11.0)
-                    .color(palette.fg_2),
-                );
-            }
-            // No layout-shortcut hint here: the 2D / Split / 3D pill cluster in
-            // the menu bar is the control itself and carries the shortcut in
-            // its hover text, so repeating it beside the title was noise.
-        },
-    );
-    ui.separator();
+    // In the main window the application draws the head itself, because it also
+    // holds the capture controls.
+    if input.popup_active {
+        crate::theme::panel_header(ui, |ui| {
+            draw_viewer_title(ui, input.mode, input.camera_info, &input.config.roi);
+        });
+    }
     output.merge(draw_preview_toolbar(ui, state, input.popup_active, input));
 
     output
 }
 
-pub(crate) fn viewer_bottom_chrome_reserve(_state: &ViewerState, replay: ViewerReplayState) -> f32 {
-    56.0 + 42.0 + replay_transport_reserve(replay)
+/// What the viewer shows and where it comes from, for a panel header.
+pub(crate) fn draw_viewer_title(
+    ui: &mut egui::Ui,
+    mode: AppMode,
+    camera_info: Option<&DeviceInfo>,
+    roi: &RoiConfig,
+) {
+    let palette = crate::theme::palette_for_visuals(ui.visuals());
+    crate::theme::panel_title(ui, preview_heading(mode));
+    if let Some(info) = camera_info {
+        let mut parts = vec![
+            info.model.clone(),
+            format!("{} \u{00D7} {}", roi.width, roi.height),
+        ];
+        if let Some(firmware) = &info.firmware {
+            parts.push(format!("firmware {firmware}"));
+        }
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(parts.join("  \u{00B7}  "))
+                    .size(11.0)
+                    .color(palette.fg_2),
+            )
+            .truncate(),
+        );
+    }
+}
+
+pub(crate) fn viewer_bottom_chrome_reserve(state: &ViewerState, replay: ViewerReplayState) -> f32 {
+    state.status_footer_height + 6.0 + replay_transport_reserve(replay)
 }
 
 pub(crate) fn draw_viewer_canvas(
@@ -517,6 +513,7 @@ pub(crate) fn draw_viewer_canvas(
         }
     } else if let (Some(texture), Some(frame)) = (input.texture, input.frame) {
         let scale_bar_settings = state.scale_bar_settings.clone();
+        let time_surface = state.preview_mode == PreviewMode::TimeSurface;
         output.merge(draw_preview_canvas(
             ui,
             texture,
@@ -532,16 +529,12 @@ pub(crate) fn draw_viewer_canvas(
                 investigation_points: input.investigation_points_2d,
                 selected_row: input.selected_row,
                 max_height: max_image_height,
+                time_surface_value: input.time_surface_hover_value.filter(|_| time_surface),
             },
         ));
     } else {
         state.workspace.hover_sensor = None;
-        output.merge(draw_empty_preview_placeholder(
-            ui,
-            max_image_height,
-            input.mode,
-            input.camera_info.is_some(),
-        ));
+        output.merge(draw_empty_preview_placeholder(ui, max_image_height, input));
     }
     output
 }
@@ -552,10 +545,9 @@ pub(crate) fn draw_viewer_bottom_chrome(
     input: &ViewerInput<'_>,
 ) -> ViewerOutput {
     let mut output = ViewerOutput::default();
-    draw_display_strip(ui, state, input, &mut output, 0.0);
     draw_replay_transport(ui, state, input.replay, input.viewer_id, &mut output);
     ui.add_space(2.0);
-    draw_status_footer(ui, state, input, &mut output, 56.0);
+    draw_status_footer(ui, state, input);
     output
 }
 

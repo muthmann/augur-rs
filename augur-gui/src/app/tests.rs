@@ -6,7 +6,7 @@ use crate::host_views::{HostDatasetSnapshot, HostWindowFrameData, SeriesWindowVi
 use augur_core::io::replay_pipeline_config;
 use augur_runtime::{LiveAnalysisJob, LiveHostDatasetSnapshot, LivePluginHostSnapshot};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     path::PathBuf,
     sync::{
@@ -299,7 +299,7 @@ fn plugin_camera_source_sync_rebuilds_registry_and_retires_missing_selection() {
         .expect("source driver is registered");
     assert_eq!(driver.display_name(), "Example Source");
     assert!(!driver.is_virtual());
-    assert!(app.camera_registry.driver("simulated").is_some());
+    assert!(app.camera_registry.driver("simulated").is_none());
     assert!(app.camera_registry.driver("prophesee-evk4").is_some());
 
     app.active_driver_id = Some(source.driver_id().to_owned());
@@ -309,10 +309,10 @@ fn plugin_camera_source_sync_rebuilds_registry_and_retires_missing_selection() {
     assert_eq!(app.active_driver_id, None);
     assert!(app.camera_info.is_none());
 
-    app.active_driver_id = Some("simulated".into());
+    app.active_driver_id = Some("prophesee-evk4".into());
     app.camera_info = Some(augur_core::camera::DeviceInfo::default());
     app.sync_plugin_camera_sources(vec![source]);
-    assert_eq!(app.active_driver_id.as_deref(), Some("simulated"));
+    assert_eq!(app.active_driver_id.as_deref(), Some("prophesee-evk4"));
     assert!(app.camera_info.is_some());
 
     drop(app);
@@ -457,13 +457,13 @@ fn replay_close_revalidates_saved_driver_and_does_not_restore_removed_source() {
     app.saved_live_state = Some(SavedLiveState {
         config: app.config.clone(),
         mask_file: app.mask_file.clone(),
-        active_driver_id: Some("simulated".into()),
-        active_source_is_virtual: true,
-        active_source_decoded_recording: true,
+        active_driver_id: Some("prophesee-evk4".into()),
+        active_source_is_virtual: false,
+        active_source_decoded_recording: false,
         camera_info: Some(augur_core::camera::DeviceInfo::default()),
     });
     app.restore_saved_live_state();
-    assert_eq!(app.active_driver_id.as_deref(), Some("simulated"));
+    assert_eq!(app.active_driver_id.as_deref(), Some("prophesee-evk4"));
     assert!(app.camera_info.is_some());
 
     drop(app);
@@ -538,6 +538,32 @@ fn decoded_replay_uses_sidecar_provenance_and_legacy_unknown() {
 
     drop(app);
     let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_double_clicked_app_records_to_the_home_folder() {
+    let home = Some(PathBuf::from("/home/someone"));
+    assert_eq!(
+        default_recording_dir(Some(PathBuf::from("/")), home.clone()),
+        PathBuf::from("/home/someone/AugurRS")
+    );
+    assert_eq!(
+        default_recording_dir(Some(PathBuf::from("/data/run")), home),
+        PathBuf::from("/data/run")
+    );
+}
+
+/// "Start Simulation" must not be a dead end behind a probe step, and a source
+/// that cannot be opened must not stay selected.
+#[test]
+fn one_click_starts_a_virtual_source_and_forgets_a_missing_one() {
+    let (mut app, directory) = camera_app_for_test();
+    app.start_source_preview("no-such-source");
+    assert_eq!(app.mode, AppMode::Idle);
+    assert_eq!(app.active_driver_id, None);
+    assert!(app.last_error.is_some());
+    drop(app);
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -2809,4 +2835,92 @@ fn performance_idle_gui_notifications() {
     let stop_latency = stop_at.elapsed();
     eprintln!("gui_idle paused={paused} dataset={dataset} elapsed={elapsed:?} callbacks={callbacks} gui_updates={updates} update_age={update_age:?} stop_latency={stop_latency:?} before_cpu_time_rss={before:?} after_cpu_time_rss={after:?}");
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn every_idle_layout_offers_a_way_to_start() {
+    let (mut app, directory) = camera_app_for_test();
+    app.texture = None;
+    app.latest_frame = None;
+    for (layout, canvas) in [
+        (InvestigationLayout::Preview2dOnly, true),
+        (InvestigationLayout::Split2d3d, true),
+        // Nothing in the 3D scene starts a camera, so the header must.
+        (InvestigationLayout::Inspection3dOnly, false),
+    ] {
+        app.viewer.investigation.layout = layout;
+        assert_eq!(app.canvas_cta_visible(AppMode::Idle), canvas, "{layout:?}");
+    }
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn plugins_can_add_pixels_to_the_mask_up_to_the_sensor_limit() {
+    use augur_plugin_api::HostCommandOutcome;
+
+    let (mut app, _directory) = camera_app_for_test();
+    app.camera_capabilities.pixel_mask.supported = true;
+    app.camera_capabilities.pixel_mask.max_slots = Some(3);
+    app.config.pixel_mask.masked_pixels = vec![(1, 1)];
+
+    let outcome = app.add_to_pixel_mask(&[(1, 1), (2, 1), (3, 1), (4, 1)]);
+    assert_eq!(
+        outcome,
+        Ok(HostCommandOutcome::PixelMaskUpdated {
+            added: 2,
+            already_masked: 1,
+            over_limit: 1,
+        })
+    );
+    assert_eq!(
+        app.config.pixel_mask.masked_pixels,
+        [(1, 1), (2, 1), (3, 1)]
+    );
+
+    let outside = (app.sensor_width, 0);
+    assert_eq!(
+        app.add_to_pixel_mask(&[outside]).unwrap_err().0,
+        "pixel_outside_sensor"
+    );
+    app.mode = AppMode::Replaying;
+    assert_eq!(
+        app.add_to_pixel_mask(&[(5, 5)]).unwrap_err().0,
+        "settings_locked"
+    );
+    app.mode = AppMode::Idle;
+    app.camera_capabilities.pixel_mask.supported = false;
+    assert_eq!(
+        app.add_to_pixel_mask(&[(5, 5)]).unwrap_err().0,
+        "pixel_mask_unsupported"
+    );
+    assert_eq!(app.config.pixel_mask.masked_pixels.len(), 3);
+}
+
+#[test]
+fn plugins_keep_their_enabled_state_across_sessions() {
+    let (mut app, _directory) = camera_app_for_test();
+    let mut on = plugin_ui_descriptor("was-on");
+    on.enabled = false;
+    let mut off = plugin_ui_descriptor("was-off");
+    off.enabled = false;
+    off.index = 1;
+    app.plugin_ui_descriptors = vec![on, off];
+    app.plugins_to_enable = ["org.example.was-on", "org.example.missing"]
+        .map(str::to_owned)
+        .into();
+
+    app.enable_requested_plugins();
+
+    assert!(app.plugin_ui_descriptors[0].enabled);
+    assert!(!app.plugin_ui_descriptors[1].enabled);
+    // A plugin that is not loaded right now is still remembered.
+    let expected: BTreeSet<String> = ["org.example.was-on", "org.example.missing"]
+        .map(str::to_owned)
+        .into();
+    assert_eq!(app.enabled_plugin_keys(), expected);
+
+    app.set_plugin_enabled(0, false);
+    assert!(!app.enabled_plugin_keys().contains("org.example.was-on"));
 }

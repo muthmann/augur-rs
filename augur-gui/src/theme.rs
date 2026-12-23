@@ -12,6 +12,21 @@
 use egui::epaint::Shadow;
 use egui::{Color32, CornerRadius, Stroke, Vec2};
 
+/// Fonts used by the whole GUI: egui's defaults, the Phosphor icons, and Hack
+/// as the last proportional fallback. Ubuntu-Light and the emoji fonts carry
+/// no arrows or `▸`/`●`, so without Hack those render as empty boxes in
+/// ordinary labels and tooltips.
+pub fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("Hack".to_owned());
+    fonts
+}
+
 /// 4-based spacing scale (px). Matches `--aug-sp-*`.
 #[allow(dead_code)]
 pub mod sp {
@@ -164,11 +179,16 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// Raw event ON colour (warm amber). RGBA32 with the same alpha the painter
-/// uses for marker overlays. Theme-stable — events encode data.
-pub const RAW_EVENT_ON_RGBA: [u8; 4] = [0xff, 0xba, 0x5c, 240];
-/// Raw event OFF colour (cool teal). Theme-stable.
-pub const RAW_EVENT_OFF_RGBA: [u8; 4] = [0x5c, 0xd6, 0xc9, 220];
+/// Raw event ON colour in the 3D view and the layer list. The same hue as the
+/// 2D polarity preview, so ON looks the same in both halves of the split view.
+/// Theme-stable: events encode data.
+pub const RAW_EVENT_ON_RGBA: [u8; 4] = with_alpha(POLARITY_ON_RGB, 240);
+/// Raw event OFF colour. Theme-stable.
+pub const RAW_EVENT_OFF_RGBA: [u8; 4] = with_alpha(POLARITY_OFF_RGB, 220);
+
+const fn with_alpha([r, g, b]: [u8; 3], a: u8) -> [u8; 4] {
+    [r, g, b, a]
+}
 
 /// Polarity-mode ON (hot magenta). Replaces the generic red half of the
 /// red/blue cliché when rendering the polarity preview.
@@ -411,77 +431,67 @@ pub fn primary_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(Palette::light().ink)
 }
 
-/// A button that takes the primary ink fill only when it really is the
-/// primary action on screen.
-///
-/// Use it where the same action appears twice — the capture card and the
-/// canvas call to action, for instance — so the design's one-primary-per-
-/// surface rule survives the duplication.
-pub fn action_button(primary: bool, text: &str) -> egui::Button<'_> {
-    if primary {
-        primary_button(text)
-    } else {
-        egui::Button::new(text)
-    }
+/// Button that starts or stops a recording, in the recording colour.
+pub fn record_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).color(Color32::WHITE))
+        .fill(Palette::light().status_record)
 }
 
-/// Phosphor glyph used by [`panel_header`] for its trailing collapse
-/// toggle. Caller picks the side: the design uses `CARET_LEFT` on the
-/// right edge of the left settings panel and `CARET_RIGHT` on the left
-/// edge of the right analysis panel.
-#[derive(Debug, Clone, Copy)]
-pub struct PanelToggle<'a> {
-    pub glyph: &'a str,
-    pub tooltip: &'a str,
+/// Title of a floating tool panel. The default heading size is meant for
+/// documents and dwarfs a small panel.
+pub fn window_title(text: &str) -> egui::RichText {
+    egui::RichText::new(text).size(13.0).strong()
 }
 
-/// Render a panel-header row: optional phosphor glyph + uppercase tracked
-/// title, optional trailing icon-button that collapses the panel. The row
-/// is **flat** (no fill) so it reads as part of the panel body, with a
-/// single bottom hairline matching the design's `.panel-header`. Returns
-/// `true` when the toggle button was clicked.
-///
-/// Callers should mount this as the first row inside a `SidePanel`'s
-/// body — the bottom hairline doubles as the divider above the panel
-/// content, so callers don't need to add their own `ui.separator()`.
-pub fn panel_header(
-    ui: &mut egui::Ui,
-    glyph: Option<&str>,
-    text: &str,
-    toggle: Option<PanelToggle<'_>>,
-) -> bool {
-    let p = palette_for_visuals(ui.visuals());
-    let mut toggle_clicked = false;
+/// Height of the header row of every column. The settings panel, the viewer and
+/// the analysis panel share it, so their hairlines form one line.
+pub const PANEL_HEAD_HEIGHT: f32 = 34.0;
+
+/// Frame for a column that starts with a [`panel_header`]: no margin at the
+/// top, so the header sits at the same height everywhere.
+pub fn column_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::NONE
+        .fill(ui.visuals().panel_fill)
         .inner_margin(egui::Margin {
             left: sp::SP_3 as i8,
             right: sp::SP_3 as i8,
-            top: sp::SP_2 as i8,
+            top: 0,
             bottom: sp::SP_2 as i8,
         })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
+}
+
+/// Header row of a column with a hairline across the full column width. Mount
+/// it first inside a panel that uses [`column_frame`].
+pub fn panel_header<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let line = palette_for_visuals(ui.visuals()).line;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), PANEL_HEAD_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter().hline(
+        ui.clip_rect().x_range(),
+        rect.bottom(),
+        Stroke::new(1.0, line),
+    );
+    let inner = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
                 ui.spacing_mut().item_spacing.x = sp::SP_2;
-                if let Some(glyph) = glyph {
-                    ui.label(egui::RichText::new(glyph).size(13.0).color(p.fg_2));
-                }
-                ui.label(
-                    egui::RichText::new(text.to_uppercase())
-                        .size(11.0)
-                        .strong()
-                        .color(p.ink),
-                );
-                if let Some(toggle) = toggle {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, toggle.glyph, toggle.tooltip).clicked() {
-                            toggle_clicked = true;
-                        }
-                    });
-                }
-            });
-        });
-    ui.separator();
-    toggle_clicked
+                add_contents(ui)
+            },
+        )
+        .inner;
+    ui.add_space(sp::SP_1);
+    inner
+}
+
+/// Title of a side panel, for use inside [`panel_header`].
+pub fn panel_title(ui: &mut egui::Ui, text: &str) {
+    let ink = palette_for_visuals(ui.visuals()).ink;
+    ui.label(egui::RichText::new(text).size(13.0).strong().color(ink));
 }
 
 /// Compact icon-only button rendered as a single phosphor glyph with a
@@ -493,6 +503,10 @@ pub fn icon_button(ui: &mut egui::Ui, glyph: &str, tooltip: &str) -> egui::Respo
     let p = palette_for_visuals(ui.visuals());
     let size = egui::vec2(22.0, 22.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    // The glyph is only painted, so screen readers and inspection tools need a name.
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
     let bg = if response.is_pointer_button_down_on() {
         p.bg_3
     } else if response.hovered() {
@@ -917,9 +931,22 @@ pub fn icon_toggle_button(
     glyph: &str,
     tooltip: &str,
 ) -> egui::Response {
+    toggle_button(ui, active, glyph, tooltip, false)
+}
+
+fn toggle_button(
+    ui: &mut egui::Ui,
+    active: bool,
+    glyph: &str,
+    tooltip: &str,
+    mirrored: bool,
+) -> egui::Response {
     let p = palette_for_visuals(ui.visuals());
     let size = egui::vec2(22.0, 22.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, tooltip)
+    });
 
     let bg = if active {
         p.accent_weak
@@ -950,7 +977,16 @@ pub fn icon_toggle_button(
         rect.center().x - galley.size().x * 0.5,
         rect.center().y - galley.size().y * 0.5,
     );
-    painter.galley(pos, galley, fg);
+    if mirrored {
+        // The sidebar glyph is symmetric under a half turn except for the side
+        // its bar is on, so turning it mirrors it.
+        painter.add(
+            egui::epaint::TextShape::new(pos, galley, fg)
+                .with_angle_and_anchor(std::f32::consts::PI, egui::Align2::CENTER_CENTER),
+        );
+    } else {
+        painter.galley(pos, galley, fg);
+    }
 
     let response = if !tooltip.is_empty() {
         response.on_hover_text(tooltip)
@@ -958,6 +994,17 @@ pub fn icon_toggle_button(
         response
     };
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// [`icon_toggle_button`] with a horizontally mirrored glyph, for the control
+/// of the right-hand panel.
+pub fn icon_toggle_button_mirrored(
+    ui: &mut egui::Ui,
+    active: bool,
+    glyph: &str,
+    tooltip: &str,
+) -> egui::Response {
+    toggle_button(ui, active, glyph, tooltip, true)
 }
 
 /// Vertical toolbar separator — 1px wide, 18px tall, `line` colour,
@@ -985,4 +1032,77 @@ pub fn apply_style(style: &mut egui::Style) {
     s.icon_width_inner = 8.0;
     s.icon_spacing = sp::SP_1;
     s.combo_width = 140.0;
+}
+
+/// Style both themes of `ctx` and make `mode` the active one. `None` follows
+/// the appearance of the desktop, also when it changes while the app runs.
+pub fn apply_mode(ctx: &egui::Context, mode: Option<ThemeMode>) {
+    ctx.set_visuals_of(egui::Theme::Light, visuals(ThemeMode::Light));
+    ctx.set_visuals_of(egui::Theme::Dark, visuals(ThemeMode::Dark));
+    ctx.all_styles_mut(apply_style);
+    ctx.set_theme(match mode {
+        None => egui::ThemePreference::System,
+        Some(ThemeMode::Light) => egui::ThemePreference::Light,
+        Some(ThemeMode::Dark) => egui::ThemePreference::Dark,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proportional_font_covers_ui_symbols() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(super::font_definitions());
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let font = egui::FontId::proportional(13.0);
+        // `has_glyph` reports false for every glyph that shares a face with
+        // egui's replacement character (NotoEmoji here), so `◀▶❄` are left out.
+        let symbols = format!("←↑→↓≈−⌘▸●□◯○…µ{}", egui_phosphor::regular::CHECK);
+        for symbol in symbols.chars() {
+            assert!(
+                ctx.fonts_mut(|fonts| fonts.has_glyph(&font, symbol)),
+                "{symbol:?} has no proportional glyph"
+            );
+        }
+    }
+
+    #[test]
+    fn chosen_theme_survives_a_desktop_appearance_change() {
+        for (mode, desktop) in [
+            (ThemeMode::Light, egui::Theme::Dark),
+            (ThemeMode::Dark, egui::Theme::Light),
+        ] {
+            let ctx = egui::Context::default();
+            apply_mode(&ctx, Some(mode));
+            let input = egui::RawInput {
+                system_theme: Some(desktop),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |_| {});
+            let active = ctx.style_of(ctx.theme()).visuals.clone();
+            assert_eq!(active.dark_mode, mode.is_dark());
+            assert_eq!(active.panel_fill, visuals(mode).panel_fill);
+        }
+    }
+
+    #[test]
+    fn system_theme_follows_the_desktop_while_running() {
+        let ctx = egui::Context::default();
+        apply_mode(&ctx, None);
+        for (desktop, mode) in [
+            (egui::Theme::Light, ThemeMode::Light),
+            (egui::Theme::Dark, ThemeMode::Dark),
+            (egui::Theme::Light, ThemeMode::Light),
+        ] {
+            let input = egui::RawInput {
+                system_theme: Some(desktop),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |_| {});
+            let active = ctx.style_of(ctx.theme()).visuals.clone();
+            assert_eq!(active.panel_fill, visuals(mode).panel_fill);
+        }
+    }
 }

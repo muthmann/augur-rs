@@ -79,7 +79,11 @@ pub(super) fn draw_3d_canvas_overlay(
     );
 
     let content_rect = tray_rect.shrink2(egui::vec2(6.0, 4.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+    // A child of its own instead of a scope: a scope moves the cursor of the
+    // parent up to the tray, and everything below the canvas is drawn over it.
+    let mut tray = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+    {
+        let ui = &mut tray;
         // The overlay styling and the control row are shared between the
         // scrolling single-row tray and the wrapped two-row tray, so both
         // are bound once and consumed by exactly one branch below.
@@ -104,15 +108,21 @@ pub(super) fn draw_3d_canvas_overlay(
         };
         let controls = |ui: &mut egui::Ui| {
             let presets = [
-                AxisPreset::Isometric,
-                AxisPreset::Xy,
-                AxisPreset::Xz,
-                AxisPreset::Yz,
+                (AxisPreset::Isometric, "ISO", "Angled view"),
+                (AxisPreset::Xy, "XY", "Front view, like the 2D preview"),
+                (
+                    AxisPreset::Xt,
+                    "XT",
+                    "x to the right, time up (newest on top)",
+                ),
+                (
+                    AxisPreset::Yt,
+                    "YT",
+                    "Time to the right (newest on the right), y up",
+                ),
             ];
-            let labels = ["ISO", "XY", "XT", "YT"];
-            let selected = presets.iter().position(|p| *p == state.preset).unwrap_or(0);
-            for (i, label) in labels.iter().enumerate() {
-                let is_selected = i == selected;
+            for (preset, label, tooltip) in presets {
+                let is_selected = state.preset == Some(preset);
                 let fill = if is_selected {
                     egui::Color32::from_white_alpha(42)
                 } else {
@@ -129,7 +139,7 @@ pub(super) fn draw_3d_canvas_overlay(
                 if ui
                     .add(
                         egui::Button::new(
-                            egui::RichText::new(*label)
+                            egui::RichText::new(label)
                                 .monospace()
                                 .size(11.0)
                                 .color(egui::Color32::WHITE),
@@ -138,49 +148,11 @@ pub(super) fn draw_3d_canvas_overlay(
                         .stroke(stroke)
                         .min_size(egui::vec2(27.0, 22.0)),
                     )
+                    .on_hover_text(tooltip)
                     .clicked()
                 {
-                    state.set_axis_preset(presets[i]);
+                    state.set_axis_preset(preset);
                 }
-            }
-            crate::theme::toolbar_separator(ui);
-            ui.label("Pt");
-            ui.add_sized(
-                egui::vec2(50.0, 18.0),
-                egui::Slider::new(&mut state.point_scale, 2.0..=24.0)
-                    .logarithmic(true)
-                    .show_value(false),
-            )
-            .on_hover_text("Rendered point size.");
-            if let Some(history) = raw_history {
-                ui.label("Hist");
-                ui.add_sized(
-                    egui::vec2(58.0, 18.0),
-                    egui::Slider::new(&mut history.time_window_ms, 5.0..=5_000.0)
-                        .logarithmic(true)
-                        .show_value(false),
-                )
-                .on_hover_text("Raw-event history span shown in 3D.");
-                let status = RawHistoryFooterStatus::from_state(history, raw_history_anchor_end_us);
-                ui.monospace(format!(
-                    "{:.0} ms",
-                    status.retained_ms.unwrap_or(status.requested_ms)
-                ));
-                ui.label("Max pts");
-                ui.scope(|ui| {
-                    ui.visuals_mut().extreme_bg_color =
-                        egui::Color32::from_rgba_premultiplied(10, 14, 18, 210);
-                    ui.visuals_mut().widgets.inactive.bg_fill = egui::Color32::from_white_alpha(18);
-                    ui.visuals_mut().widgets.hovered.bg_fill = egui::Color32::from_white_alpha(34);
-                    ui.visuals_mut().widgets.active.bg_fill = egui::Color32::from_white_alpha(46);
-                    ui.add_sized(
-                        egui::vec2(68.0, 18.0),
-                        egui::DragValue::new(&mut history.point_limit)
-                            .range(1_000..=100_000)
-                            .speed(1_000.0),
-                    )
-                    .on_hover_text("Maximum raw-event points sampled into the 3D view.");
-                });
             }
             crate::theme::toolbar_separator(ui);
             // Use explicit fills so these buttons are legible on the dark
@@ -192,6 +164,58 @@ pub(super) fn draw_3d_canvas_overlay(
                     .size(11.0)
                     .color(egui::Color32::WHITE)
             };
+            let point_limit = raw_history.map(|history| {
+                ui.label(btn_text("History"));
+                ui.add_sized(
+                    egui::vec2(58.0, 18.0),
+                    egui::Slider::new(&mut history.time_window_ms, 5.0..=5_000.0)
+                        .logarithmic(true)
+                        .show_value(false),
+                )
+                .on_hover_text("How far back in time the 3D view reaches");
+                let status = RawHistoryFooterStatus::from_state(history, raw_history_anchor_end_us);
+                ui.monospace(format!(
+                    "{:.0} ms",
+                    status.retained_ms.unwrap_or(status.requested_ms)
+                ));
+                &mut history.point_limit
+            });
+            // The popup uses the theme of the app, not the dark tray.
+            egui::containers::menu::MenuButton::from_button(
+                egui::Button::new(btn_text("Points"))
+                    .fill(btn_fill)
+                    .stroke(btn_stroke)
+                    .min_size(egui::vec2(0.0, 22.0)),
+            )
+            .config(
+                egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
+            .ui(ui, |ui| {
+                ui.set_visuals(ui.ctx().style_of(ui.ctx().theme()).visuals.clone());
+                egui::Grid::new("point_settings")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Size");
+                        ui.add(
+                            egui::Slider::new(&mut state.point_scale, 2.0..=24.0)
+                                .logarithmic(true)
+                                .fixed_decimals(0),
+                        );
+                        ui.end_row();
+                        if let Some(point_limit) = point_limit {
+                            ui.label("Maximum");
+                            ui.add(
+                                egui::DragValue::new(point_limit)
+                                    .range(1_000..=100_000)
+                                    .speed(1_000.0),
+                            )
+                            .on_hover_text("More events than this are sampled down");
+                            ui.end_row();
+                        }
+                    });
+            });
+            crate::theme::toolbar_separator(ui);
             if ui
                 .add(
                     egui::Button::new(btn_text("Reset"))
@@ -199,7 +223,7 @@ pub(super) fn draw_3d_canvas_overlay(
                         .stroke(btn_stroke)
                         .min_size(egui::vec2(0.0, 22.0)),
                 )
-                .on_hover_text("Reset orbit camera and view controls.")
+                .on_hover_text("Back to the default view")
                 .clicked()
             {
                 state.reset_camera();
@@ -212,21 +236,21 @@ pub(super) fn draw_3d_canvas_overlay(
                         .stroke(btn_stroke)
                         .min_size(egui::vec2(0.0, 22.0)),
                 )
-                .on_hover_text("Frame all visible 3D data.")
+                .on_hover_text("Frame all visible points  (double-click)")
                 .clicked()
             {
                 state.fit_to_scene(scene);
             }
-            if ui
-                .add_enabled(
-                    selected_focus_target.is_some(),
-                    egui::Button::new(btn_text("Focus"))
-                        .fill(btn_fill)
-                        .stroke(btn_stroke)
-                        .min_size(egui::vec2(0.0, 22.0)),
-                )
-                .on_hover_text("Center the selected point in 3D.")
-                .clicked()
+            if selected_focus_target.is_some()
+                && ui
+                    .add(
+                        egui::Button::new(btn_text("Focus"))
+                            .fill(btn_fill)
+                            .stroke(btn_stroke)
+                            .min_size(egui::vec2(0.0, 22.0)),
+                    )
+                    .on_hover_text("Center the selected point  (F)")
+                    .clicked()
             {
                 output.focus_target = selected_focus_target;
             }
@@ -263,19 +287,7 @@ pub(super) fn draw_3d_canvas_overlay(
         if !wrapped {
             ui.memory_mut(|mem| mem.data.insert_temp(tray_width_id, content_w + 12.0));
         }
-    });
-
-    let help_rect = egui::Rect::from_min_size(
-        rect.left_bottom() + egui::vec2(10.0, -28.0),
-        egui::vec2((rect.width() - 20.0).max(160.0), 20.0),
-    );
-    ui.painter_at(rect).text(
-        help_rect.left_top(),
-        egui::Align2::LEFT_TOP,
-        "orbit \u{00B7} pan \u{00B7} zoom \u{00B7} F focus \u{00B7} double-click reset",
-        egui::FontId::proportional(11.0),
-        egui::Color32::from_white_alpha(190),
-    );
+    }
 }
 
 pub(super) fn draw_3d_status_footer(
@@ -283,7 +295,7 @@ pub(super) fn draw_3d_status_footer(
     response_id: egui::Id,
     scene: &Investigation3dScene,
     raw_history_status: Option<RawHistoryFooterStatus>,
-    max_height: f32,
+    height: f32,
 ) {
     let visible_layers: Vec<_> = scene
         .layers
@@ -297,89 +309,47 @@ pub(super) fn draw_3d_status_footer(
         .map(|focus| focus.label.as_str());
 
     ui.push_id(response_id.with("footer"), |ui| {
-        egui::ScrollArea::vertical()
-            .max_height(max_height)
-            .auto_shrink([true, true])
-            .show(ui, |ui| {
-                crate::theme::constrain_section_width(ui);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let mut first = true;
-                    draw_inline_separator(ui, &mut first);
-                    ui.small(format!("Layers: {}", visible_layers.len()));
-                    draw_inline_separator(ui, &mut first);
-                    ui.small(format!("Points: {}", scene.visible_point_count()));
+        let row = ui.horizontal(|ui| {
+            ui.set_height(height);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let mut first = true;
+            draw_inline_separator(ui, &mut first);
+            ui.small(format!("Layers: {}", visible_layers.len()));
+            draw_inline_separator(ui, &mut first);
+            ui.small(format!("Points: {}", scene.visible_point_count()));
 
-                    if let Some(status) = raw_history_status {
-                        draw_inline_separator(ui, &mut first);
-                        ui.small(format!(
-                            "History: {:.1}/{:.0} ms",
-                            status.retained_ms.unwrap_or(0.0),
-                            status.requested_ms
-                        ));
-                    }
+            if let Some(status) = raw_history_status {
+                draw_inline_separator(ui, &mut first);
+                ui.small(format!(
+                    "History: {:.1}/{:.0} ms",
+                    status.retained_ms.unwrap_or(0.0),
+                    status.requested_ms
+                ));
+            }
 
-                    if let Some(label) = focus_label {
-                        draw_inline_separator(ui, &mut first);
-                        ui.small(format!("Focus: {label}"));
-                    }
-                });
-
-                egui::CollapsingHeader::new("View details")
-                    .id_salt("investigation_3d_view_details")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        crate::theme::constrain_section_width(ui);
-                        ui.small(format!(
-                            "Layers: {}{}",
-                            visible_layers.len(),
-                            if visible_layers.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" ({})", visible_layers.join(", "))
-                            }
-                        ));
-                        if let Some(status) = raw_history_status {
-                            let retained_label = status.retained_ms.unwrap_or(0.0);
-                            let suffix = if status.sample_count > 0
-                                && retained_label + f32::EPSILON < status.requested_ms
-                            {
-                                " from the current buffer"
-                            } else {
-                                ""
-                            };
-                            ui.small(format!(
-                                "History: requested {:.0} ms, retained {:.1} ms{}, sample {} / {} points.",
-                                status.requested_ms,
-                                retained_label,
-                                suffix,
-                                status.sample_count,
-                                status.point_limit
-                            ));
-                        }
-                        if let Some(label) = focus_label {
-                            ui.small(format!("Focus volume: {label}"));
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "Orientation: sensor X points right, sensor Y points up to match the 2D preview, and older events extend deeper into the cloud.",
-                                )
-                                .small(),
-                            )
-                            .wrap(),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "Controls: drag to orbit, Shift/right-drag to pan, scroll to zoom, double-click to fit.",
-                                )
-                                .small(),
-                            )
-                            .wrap(),
-                        );
-                    });
-            });
+            if let Some(label) = focus_label {
+                draw_inline_separator(ui, &mut first);
+                ui.small(format!("Focus: {label}"));
+            }
+        });
+        row.response.on_hover_ui(|ui| {
+            if !visible_layers.is_empty() {
+                ui.label(format!("Layers: {}", visible_layers.join(", ")));
+            }
+            if let Some(status) = raw_history_status {
+                ui.label(format!(
+                    "History: requested {:.0} ms, retained {:.1} ms, showing {} of at most {} points.",
+                    status.requested_ms,
+                    status.retained_ms.unwrap_or(0.0),
+                    status.sample_count,
+                    status.point_limit
+                ));
+            }
+            ui.label(
+                "Sensor X points right and sensor Y points up, as in the 2D preview. \
+                 Older events lie deeper in the cloud.",
+            );
+        });
     });
 }
 

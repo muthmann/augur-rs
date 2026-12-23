@@ -134,6 +134,13 @@ pub(super) fn show_investigation_split(
     result
 }
 
+struct Notice {
+    severity: augur_core::analysis::AnalysisSeverity,
+    glyph: &'static str,
+    color: egui::Color32,
+    text: String,
+}
+
 pub(super) fn show_investigation_split_in_rect(
     ui: &mut egui::Ui,
     id_source: impl std::hash::Hash + std::fmt::Debug,
@@ -381,6 +388,9 @@ impl CameraApp {
             let mgr = &viewer.annotation_manager;
             (mgr.annotations().to_vec(), mgr.selected_id())
         });
+        if annotations.is_empty() {
+            return;
+        }
         let count_text = format!("{}", annotations.len());
         crate::theme::collapse(
             ui,
@@ -389,124 +399,117 @@ impl CameraApp {
             true,
             Some(&count_text),
             |ui| {
-                if annotations.is_empty() {
-                    ui.small("No annotations. Use Rect / Ellipse / Line / Ruler in the toolbar.");
-                } else {
-                    let mut clicked_annotation = None;
-                    let mut delete_annotation = None;
-                    for (index, annotation) in annotations.iter().enumerate() {
-                        let selected = selected_id == Some(annotation.id);
-                        let p = crate::theme::palette_for_visuals(ui.visuals());
-                        let row_response = ui
-                            .push_id(("annotation_row", annotation.id), |ui| {
-                                let row_rect = ui
-                                    .allocate_ui_with_layout(
-                                        egui::vec2(ui.available_width(), 22.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.style_mut().wrap_mode =
-                                                Some(egui::TextWrapMode::Extend);
-                                            ui.spacing_mut().item_spacing.x =
-                                                crate::theme::sp::SP_2;
-                                            ui.label(
-                                                egui::RichText::new(format!("#{}", index + 1))
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(p.fg_3),
-                                            );
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(9.0, 9.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                crate::theme::radius::R_1,
-                                                annotation.color,
-                                            );
-                                            let (kind, geom) = match &annotation.shape {
-                                                crate::viewer_tools::AnnotationShape::Rectangle {
-                                                    min,
-                                                    max,
-                                                } => (
-                                                    "rect",
-                                                    format!("{}×{}", max.0 - min.0, max.1 - min.1),
-                                                ),
-                                                crate::viewer_tools::AnnotationShape::Ellipse {
-                                                    center: _,
-                                                    radius_x,
-                                                    radius_y,
-                                                } => (
-                                                    "ellipse",
-                                                    format!("{}×{}", radius_x * 2, radius_y * 2),
-                                                ),
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(kind)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(p.fg_1),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if crate::theme::icon_button(
-                                                        ui,
-                                                        egui_phosphor::regular::X,
-                                                        "Delete annotation",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        delete_annotation = Some(annotation.id);
-                                                    }
-                                                    ui.label(
-                                                        egui::RichText::new(geom)
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(p.fg_2),
-                                                    );
-                                                },
-                                            );
-                                        },
-                                    )
-                                    .response
-                                    .rect;
-                                ui.interact(
-                                    row_rect,
-                                    ui.id().with("annotation_row_click"),
-                                    egui::Sense::click(),
+                let mut clicked_annotation = None;
+                let mut delete_annotation = None;
+                for (index, annotation) in annotations.iter().enumerate() {
+                    let selected = selected_id == Some(annotation.id);
+                    let p = crate::theme::palette_for_visuals(ui.visuals());
+                    let row_response = ui
+                        .push_id(("annotation_row", annotation.id), |ui| {
+                            let row_rect = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 22.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                        ui.spacing_mut().item_spacing.x = crate::theme::sp::SP_2;
+                                        ui.label(
+                                            egui::RichText::new(format!("#{}", index + 1))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.fg_3),
+                                        );
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(9.0, 9.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            crate::theme::radius::R_1,
+                                            annotation.color,
+                                        );
+                                        let (kind, geom) = match &annotation.shape {
+                                            crate::viewer_tools::AnnotationShape::Rectangle {
+                                                min,
+                                                max,
+                                            } => (
+                                                "rect",
+                                                format!("{}×{}", max.0 - min.0, max.1 - min.1),
+                                            ),
+                                            crate::viewer_tools::AnnotationShape::Ellipse {
+                                                center: _,
+                                                radius_x,
+                                                radius_y,
+                                            } => (
+                                                "ellipse",
+                                                format!("{}×{}", radius_x * 2, radius_y * 2),
+                                            ),
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(kind)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.fg_1),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if crate::theme::icon_button(
+                                                    ui,
+                                                    egui_phosphor::regular::X,
+                                                    "Delete annotation",
+                                                )
+                                                .clicked()
+                                                {
+                                                    delete_annotation = Some(annotation.id);
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(geom)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(p.fg_2),
+                                                );
+                                            },
+                                        );
+                                    },
                                 )
-                            })
-                            .inner;
-                        if selected {
-                            ui.painter()
-                                .rect_filled(row_response.rect, 0.0, p.accent_weak);
+                                .response
+                                .rect;
+                            ui.interact(
+                                row_rect,
+                                ui.id().with("annotation_row_click"),
+                                egui::Sense::click(),
+                            )
+                        })
+                        .inner;
+                    if selected {
+                        ui.painter()
+                            .rect_filled(row_response.rect, 0.0, p.accent_weak);
+                    }
+                    if row_response.clicked() {
+                        clicked_annotation = Some(annotation.id);
+                    }
+                }
+                if let Some(id) = clicked_annotation {
+                    self.with_active_viewer_mut(|viewer| {
+                        viewer.annotation_manager.select(id);
+                    });
+                }
+                if let Some(id) = delete_annotation {
+                    self.with_active_viewer_mut(|viewer| {
+                        viewer.annotation_manager.select(id);
+                        if let Some(aid) = viewer.annotation_manager.delete_selected() {
+                            viewer.workspace.clear_crop_target_if_annotation(aid);
                         }
-                        if row_response.clicked() {
-                            clicked_annotation = Some(annotation.id);
-                        }
-                    }
-                    if let Some(id) = clicked_annotation {
-                        self.with_active_viewer_mut(|viewer| {
-                            viewer.annotation_manager.select(id);
-                        });
-                    }
-                    if let Some(id) = delete_annotation {
-                        self.with_active_viewer_mut(|viewer| {
-                            viewer.annotation_manager.select(id);
-                            if let Some(aid) = viewer.annotation_manager.delete_selected() {
-                                viewer.workspace.clear_crop_target_if_annotation(aid);
-                            }
-                        });
-                    }
+                    });
                 }
             },
         );
     }
 
-    /// One-line provenance row: says whether the workspace currently shows
-    /// approximate live output, a run's exact results, or a synchronous
-    /// current-frame recompute.
-    pub(super) fn render_workspace_data_source(&mut self, ui: &mut egui::Ui) {
+    /// Says where the plugin results on screen come from. Nothing is shown
+    /// while there are no results: an empty badge only raised questions.
+    fn render_results_source(&mut self, ui: &mut egui::Ui) {
         let (chip_text, tone, hover) = match self.runtime_snapshot_source {
             Some(RuntimeSnapshotSource::Run(id)) => {
                 let run = self.analysis_runs.run(id);
@@ -522,63 +525,61 @@ impl CameraApp {
                     format!("Exact results from a deterministic analysis run{detail}."),
                 )
             }
+            // The worker also runs for the built-in hot-pixel detection.
+            Some(RuntimeSnapshotSource::Worker) if self.enabled_plugin_names().is_empty() => return,
             Some(RuntimeSnapshotSource::Worker) => (
                 "Live preview \u{2248}".to_owned(),
                 crate::theme::Tone::Info,
-                "Approximate live plugin output — result cadence can lag under load. \
+                "Approximate live plugin output \u{2014} result cadence can lag under load. \
                  Run an analysis for exact results."
                     .to_owned(),
             ),
-            None => (
-                "No plugin data".to_owned(),
-                crate::theme::Tone::Neutral,
-                "Enable a plugin for a live preview, or run an analysis for exact results."
-                    .to_owned(),
-            ),
+            None => return,
         };
-        let mut open_runs = false;
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Data source")
+                egui::RichText::new("Results from")
                     .size(11.0)
                     .color(crate::theme::palette_for_visuals(ui.visuals()).fg_2),
             );
             crate::theme::chip(ui, &chip_text, tone);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::theme::icon_button(
-                    ui,
-                    egui_phosphor::regular::FLASK,
-                    "Analysis runs — exact, exportable results",
-                )
-                .clicked()
-                {
-                    open_runs = true;
-                }
-            });
         })
         .response
         .on_hover_text(hover);
-        if open_runs {
-            self.analysis_runs.panel_open = true;
-        }
-        ui.add_space(crate::theme::sp::SP_1);
+        ui.separator();
+    }
+
+    /// The selected table row or 3D point. Only there while something is
+    /// selected.
+    fn render_selection(&mut self, ui: &mut egui::Ui) {
+        let Some((row_id, layer)) = self.with_active_viewer(|viewer| {
+            let selected = viewer.investigation.primary_selection()?;
+            let layer = viewer
+                .investigation
+                .layer_styles
+                .iter()
+                .find(|(id, _)| selected.dataset_id.contains(id.as_str()))
+                .map(|(_, style)| style.title.clone())
+                .unwrap_or_else(|| selected.dataset_id.clone());
+            Some((selected.row_id.to_string(), layer))
+        }) else {
+            return;
+        };
+        crate::theme::inspector_row(ui, "Selected", &format!("row #{row_id} \u{00B7} {layer}"));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = crate::theme::sp::SP_2;
+            shortcut_hint(ui, "F", "focus 3D");
+            shortcut_hint(ui, "Esc", "clear");
+        });
+        ui.separator();
     }
 
     pub(super) fn render_investigation_inspector(&mut self, ui: &mut egui::Ui) {
-        self.render_workspace_data_source(ui);
-        let (
-            mut link_roi_between_2d_and_3d,
-            _active_roi,
-            selected_row,
-            hovered_row,
-            focused_layers,
-            mut layer_ids,
-        ) = self.with_active_viewer(|viewer| {
+        self.render_results_source(ui);
+        self.render_selection(ui);
+
+        let (focused_layers, mut layer_ids) = self.with_active_viewer(|viewer| {
             (
-                viewer.investigation.link_roi_between_2d_and_3d,
-                viewer.investigation.active_analysis_roi.clone(),
-                viewer.investigation.primary_selection().cloned(),
-                viewer.investigation.hovered_row.clone(),
                 viewer.investigation.focused_layers.clone(),
                 viewer
                     .investigation
@@ -590,68 +591,8 @@ impl CameraApp {
         });
         layer_ids.sort();
 
-        crate::theme::collapse(ui, "ws_workspace", "Workspace", true, None, |ui| {
-            let link_changed = ui.horizontal(|ui| {
-                let resp = ui
-                    .checkbox(&mut link_roi_between_2d_and_3d, "Link 2D ROI \u{2192} 3D & tables")
-                    .on_hover_text(
-                        "Use the selected 2D ROI to drive linked table filtering and the highlighted 3D focus box.",
-                    );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    shortcut_hint(ui, "L", "");
-                });
-                resp.changed()
-            }).inner;
-            if link_changed {
-                self.with_active_viewer_mut(|viewer| {
-                    viewer.investigation.link_roi_between_2d_and_3d = link_roi_between_2d_and_3d;
-                });
-                self.sync_active_analysis_roi();
-            }
-
-            let selected_text = if let Some(selected) = &selected_row {
-                let layer_title = self.with_active_viewer(|viewer| {
-                    viewer
-                        .investigation
-                        .layer_styles
-                        .iter()
-                        .find(|(id, _)| selected.dataset_id.contains(id.as_str()))
-                        .map(|(_, s)| s.title.clone())
-                });
-                let label = layer_title.unwrap_or_else(|| selected.dataset_id.clone());
-                format!("row #{} \u{00B7} {}", selected.row_id, label)
-            } else {
-                "\u{2014}".to_owned()
-            };
-            crate::theme::inspector_row(ui, "Selected", &selected_text);
-
-            let hovered_text = if let Some(hovered) = &hovered_row {
-                format!("row #{}", hovered.row_id)
-            } else {
-                "\u{2014}".to_owned()
-            };
-            crate::theme::inspector_row(ui, "Hover", &hovered_text);
-            ui.add_space(crate::theme::sp::SP_1);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = crate::theme::sp::SP_2;
-                shortcut_hint(ui, "F", "focus 3D");
-                shortcut_hint(ui, "Esc", "clear");
-                shortcut_hint(ui, "Del", "remove");
-            });
-        });
-
-        ui.separator();
-        self.render_annotations_section(ui);
-
-        ui.separator();
-        self.render_investigation_actions(ui);
-
-        ui.separator();
-        // Flatten the layer list: raw events and analysis layers share one
-        // ordered list; the right-of-header counter shows visible/total. The
-        // verbose paragraphs and the "Show all layers" button were removed —
-        // visibility per row is the eye toggle, isolation is in the per-row
-        // overflow menu (DOTS_THREE).
+        // Raw events and analysis layers share one ordered list; the counter
+        // on the right of the header shows visible/total.
         let visible_total = self.with_active_viewer(|viewer| {
             layer_ids
                 .iter()
@@ -673,107 +614,141 @@ impl CameraApp {
             Some(&layer_count_chip),
             |ui| {
                 if layer_ids.is_empty() {
-                    ui.small("No layers yet.");
+                    ui.small("Layers appear with the first events.");
                 } else {
                     self.render_investigation_layer_cards(ui, &layer_ids);
                 }
                 if !focused_layers.is_empty() {
                     ui.add_space(crate::theme::sp::SP_1);
-                    let mut iter = focused_layers.iter();
-                    if let Some(first) = iter.next() {
-                        let mut text = format!("Isolated: {first}");
-                        for id in iter {
-                            text.push_str(", ");
-                            text.push_str(id);
-                        }
-                        ui.small(text);
-                    }
+                    let isolated: Vec<_> = focused_layers.iter().map(String::as_str).collect();
+                    ui.small(format!("Isolated: {}", isolated.join(", ")));
                 }
             },
         );
 
-        ui.separator();
-        let warning_count = self.analysis_output.warnings.len();
+        self.render_annotations_section(ui);
+        self.render_investigation_actions(ui);
+    }
+
+    /// Problems and notes, most severe first.
+    fn notices(&self, visuals: &egui::Visuals) -> Vec<Notice> {
+        use augur_core::analysis::AnalysisSeverity;
+        use egui_phosphor::regular as ph;
+
+        let palette = crate::theme::palette_for_visuals(visuals);
+        let error = |glyph, text: &str| Notice {
+            severity: AnalysisSeverity::Error,
+            glyph,
+            color: palette.status_error,
+            text: text.to_owned(),
+        };
+        let mut notices = Vec::new();
+        if let Some(text) = &self.last_error {
+            notices.push(error(ph::WARNING_OCTAGON, text));
+        }
         // A plugin that failed to load is a broken capability, not a Plugin
-        // Manager detail. Leaving it out let this panel say "All clear" while
-        // an ABI mismatch sat one window away.
-        let plugin_failures = self.plugin_load_failures();
-        let notice_count = warning_count
-            + usize::from(self.last_error.is_some())
-            + usize::from(self.analysis_notice.is_some())
-            + self.host_view_resolution_warnings.len()
-            + plugin_failures.len();
-        let count_text = format!("{notice_count}");
-        crate::theme::collapse(
-            ui,
-            "ws_status_warnings",
-            "Status & warnings",
-            true,
-            Some(&count_text),
-            |ui| {
-                if let Some(error) = &self.last_error {
-                    notice_row(
-                        ui,
-                        egui_phosphor::regular::WARNING_OCTAGON,
-                        ui.visuals().error_fg_color,
-                        error,
-                    );
+        // Manager detail, so an ABI mismatch must not stay one window away.
+        for text in &self.plugin_load_failures() {
+            notices.push(error(ph::PLUG, text));
+        }
+        for warning in &self.analysis_output.warnings {
+            let (glyph, color) = match warning.severity {
+                AnalysisSeverity::Info => (ph::INFO, palette.status_info),
+                AnalysisSeverity::Warning => (ph::WARNING, palette.status_warn),
+                AnalysisSeverity::Error => (ph::WARNING_OCTAGON, palette.status_error),
+            };
+            notices.push(Notice {
+                severity: warning.severity,
+                glyph,
+                color,
+                text: format!("{} \u{00B7} {}", warning.source, warning.message),
+            });
+        }
+        for text in &self.host_view_resolution_warnings {
+            notices.push(Notice {
+                severity: AnalysisSeverity::Warning,
+                glyph: ph::WARNING,
+                color: palette.status_warn,
+                text: text.clone(),
+            });
+        }
+        if let Some(text) = &self.analysis_notice {
+            notices.push(Notice {
+                severity: AnalysisSeverity::Info,
+                glyph: ph::INFO,
+                color: palette.fg_2,
+                text: text.clone(),
+            });
+        }
+        notices.sort_by_key(|notice| match notice.severity {
+            AnalysisSeverity::Error => 0,
+            AnalysisSeverity::Warning => 1,
+            AnalysisSeverity::Info => 2,
+        });
+        notices
+    }
+
+    /// One line at the bottom of the analysis panel, only while there is
+    /// something to say. A click lists all notices.
+    pub(super) fn render_notices_footer(&mut self, ui: &mut egui::Ui) {
+        let notices = self.notices(ui.visuals());
+        let Some(worst) = notices.first() else {
+            return;
+        };
+        egui::Panel::bottom("analysis_notices")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.separator();
+                let summary = match notices.len() {
+                    _ if self.notices_open => "Notices".to_owned(),
+                    1 => worst.text.clone(),
+                    count => format!("{count} notices"),
+                };
+                let caret = if self.notices_open {
+                    egui_phosphor::regular::CARET_DOWN
+                } else {
+                    egui_phosphor::regular::CARET_UP
+                };
+                let row = ui
+                    .horizontal(|ui| {
+                        ui.colored_label(worst.color, worst.glyph);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.weak(caret);
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(summary).size(11.0))
+                                            .selectable(false)
+                                            .truncate(),
+                                    );
+                                },
+                            );
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                row.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Notices")
+                });
+                if row.clicked() {
+                    self.notices_open = !self.notices_open;
                 }
-                for failure in &plugin_failures {
-                    notice_row(
-                        ui,
-                        egui_phosphor::regular::PLUG,
-                        ui.visuals().error_fg_color,
-                        failure,
-                    );
-                }
-                if warning_count == 0 && self.last_error.is_none() && plugin_failures.is_empty() {
-                    ui.small("All clear.");
-                } else if warning_count > 0 {
-                    use egui_phosphor::regular as ph;
-                    for warning in self.analysis_output.warnings.iter().take(8) {
-                        let (color, glyph) = match warning.severity {
-                            augur_core::analysis::AnalysisSeverity::Info => (
-                                crate::theme::palette_for_visuals(ui.visuals()).status_info,
-                                ph::INFO,
-                            ),
-                            augur_core::analysis::AnalysisSeverity::Warning => {
-                                (ui.visuals().warn_fg_color, ph::WARNING)
+                if self.notices_open {
+                    egui::ScrollArea::vertical()
+                        .id_salt("analysis_notices_scroll")
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for notice in &notices {
+                                notice_row(ui, notice.glyph, notice.color, &notice.text);
                             }
-                            augur_core::analysis::AnalysisSeverity::Error => {
-                                (ui.visuals().error_fg_color, ph::WARNING_OCTAGON)
-                            }
-                        };
-                        notice_row(
-                            ui,
-                            glyph,
-                            color,
-                            &format!("{} \u{00B7} {}", warning.source, warning.message),
-                        );
-                    }
-                    let remaining = warning_count.saturating_sub(8);
-                    if remaining > 0 {
-                        ui.small(format!("{remaining} more \u{2014} see Diagnostics."));
-                    }
+                        });
                 }
-                if let Some(notice) = &self.analysis_notice {
-                    notice_row(
-                        ui,
-                        egui_phosphor::regular::INFO,
-                        ui.visuals().weak_text_color(),
-                        notice,
-                    );
-                }
-                for warning in &self.host_view_resolution_warnings {
-                    notice_row(
-                        ui,
-                        egui_phosphor::regular::WARNING,
-                        ui.visuals().warn_fg_color,
-                        warning,
-                    );
-                }
-            },
-        );
+                ui.add_space(crate::theme::sp::SP_1);
+            });
     }
 
     pub(super) fn render_investigation_layer_cards(
@@ -955,7 +930,6 @@ impl CameraApp {
             .controller
             .as_ref()
             .map(PipelineController::stats_snapshot);
-        let detected_hotpixels = self.latest_detected_hotpixels();
         let latest_frame_for_hover = self.latest_frame.clone();
         let (popup_preview_mode, popup_tau_us, popup_hover_sensor) = {
             let data = self.popup_shared.lock().unwrap();
@@ -982,6 +956,8 @@ impl CameraApp {
         data.time_surface_hover_value = popup_time_surface_hover_value;
         data.overlays = self.analysis_output.overlays.clone();
         data.camera_info = self.camera_info.clone();
+        data.virtual_sources = self.virtual_sources();
+        data.last_recording = self.last_recording.clone();
         data.pixel_scale = self.pixel_scale();
         data.config = self.config.clone();
         data.mode = self.mode;
@@ -990,7 +966,6 @@ impl CameraApp {
         data.replay = self.viewer_replay_state();
         data.analysis_warnings = self.analysis_output.warnings.clone();
         data.analysis_notice = self.analysis_notice.clone();
-        data.detected_hotpixels = detected_hotpixels;
         data.config_dirty = self.config_dirty;
         data.acq_dirty = self.acq_dirty;
         data.replay_open_task_active = self.replay_open_task.is_some();
@@ -1029,11 +1004,13 @@ impl CameraApp {
             }
         }
 
-        if output.mask_hotpixels_clicked {
-            self.copy_detected_hotpixels_to_mask();
+        if output.replay_last {
+            if let Some(path) = self.last_recording.clone() {
+                self.open_replay_path(path);
+            }
         }
-        if output.probe_camera {
-            self.probe_camera();
+        if let Some(driver_id) = output.start_source {
+            self.start_source_preview(&driver_id);
         }
         if output.open_replay {
             self.open_replay_file();

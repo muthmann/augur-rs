@@ -1930,7 +1930,6 @@ impl CameraApp {
                     );
                     let shared_for_viewport = Arc::clone(&shared);
                     let window_title = title.clone();
-                    let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
                     ctx.show_viewport_deferred(
                         viewport_id,
                         egui::ViewportBuilder::default()
@@ -1938,7 +1937,6 @@ impl CameraApp {
                             .with_inner_size([1100.0, 760.0]),
                         move |ui, class| {
                             let ctx = &ui.ctx().clone();
-                            ctx.set_visuals(viewport_visuals.clone());
                             match class {
                                 egui::viewport::ViewportClass::Deferred => {
                                     egui::CentralPanel::default().show(ui, |ui| {
@@ -2107,7 +2105,6 @@ impl CameraApp {
                     let shared_for_viewport = Arc::clone(&shared);
                     let view_id = view.descriptor.id.clone();
                     let window_title = title.clone();
-                    let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
                     ctx.show_viewport_deferred(
                         viewport_id,
                         egui::ViewportBuilder::default()
@@ -2115,7 +2112,6 @@ impl CameraApp {
                             .with_inner_size([1200.0, 860.0]),
                         move |ui, class| {
                             let ctx = &ui.ctx().clone();
-                            ctx.set_visuals(viewport_visuals.clone());
                             match class {
                                 egui::viewport::ViewportClass::Deferred => {
                                     egui::CentralPanel::default().show(ui, |ui| {
@@ -2227,7 +2223,6 @@ impl CameraApp {
                     let shared_for_viewport = Arc::clone(&shared);
                     let view_id = view.descriptor.id.clone();
                     let window_title = title.clone();
-                    let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
                     ctx.show_viewport_deferred(
                         viewport_id,
                         egui::ViewportBuilder::default()
@@ -2235,7 +2230,6 @@ impl CameraApp {
                             .with_inner_size([1100.0, 760.0]),
                         move |ui, class| {
                             let ctx = &ui.ctx().clone();
-                            ctx.set_visuals(viewport_visuals.clone());
                             match class {
                                 egui::viewport::ViewportClass::Deferred => {
                                     egui::CentralPanel::default().show(ui, |ui| {
@@ -2355,7 +2349,6 @@ impl CameraApp {
                     let shared_for_viewport = Arc::clone(&shared);
                     let view_id = view.descriptor.id.clone();
                     let window_title = title.clone();
-                    let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
                     ctx.show_viewport_deferred(
                         viewport_id,
                         egui::ViewportBuilder::default()
@@ -2363,7 +2356,6 @@ impl CameraApp {
                             .with_inner_size([1100.0, 760.0]),
                         move |ui, class| {
                             let ctx = &ui.ctx().clone();
-                            ctx.set_visuals(viewport_visuals.clone());
                             match class {
                                 egui::viewport::ViewportClass::Deferred => {
                                     egui::CentralPanel::default().show(ui, |ui| {
@@ -2464,7 +2456,6 @@ impl CameraApp {
                     let shared_for_viewport = Arc::clone(&shared);
                     let view_id = view.descriptor.id.clone();
                     let window_title = title.clone();
-                    let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
                     ctx.show_viewport_deferred(
                         viewport_id,
                         egui::ViewportBuilder::default()
@@ -2472,7 +2463,6 @@ impl CameraApp {
                             .with_inner_size([1100.0, 760.0]),
                         move |ui, class| {
                             let ctx = &ui.ctx().clone();
-                            ctx.set_visuals(viewport_visuals.clone());
                             match class {
                                 egui::viewport::ViewportClass::Deferred => {
                                     egui::CentralPanel::default().show(ui, |ui| {

@@ -402,6 +402,12 @@ impl CameraApp {
         let extension = if decoded_recording { "es" } else { "raw" };
         let default_name = format!("output_{}.{extension}", format_timestamp_now());
         let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
+        if let Some(folder) = Path::new(self.output_path.trim())
+            .parent()
+            .filter(|folder| folder.is_dir())
+        {
+            dialog = dialog.set_directory(folder);
+        }
         if decoded_recording {
             dialog = dialog
                 .add_filter("Event Stream (.es)", &["es"])
@@ -415,149 +421,158 @@ impl CameraApp {
     }
 
     /// True while the central canvas is showing its empty-state call to
-    /// action. That placeholder carries the same buttons as the capture card,
-    /// so the card steps down to secondary styling and the screen keeps a
-    /// single ink-filled primary.
+    /// action. The viewer header then leaves its own capture buttons out.
     pub(super) fn canvas_cta_visible(&self, mode: AppMode) -> bool {
-        mode == AppMode::Idle && !(self.texture.is_some() && self.latest_frame.is_some())
+        // The 3D scene has no empty state of its own.
+        mode == AppMode::Idle
+            && self.with_active_viewer(|viewer| viewer.investigation.layout.shows_2d())
+            && !(self.texture.is_some() && self.latest_frame.is_some())
     }
 
+    /// Start, record and stop, in the header above the image they act on.
+    /// Laid out right to left, so the most important button comes first.
     pub(super) fn draw_capture_controls(&mut self, ui: &mut egui::Ui, mode: AppMode) {
-        // One primary per surface: yield the ink fill to the canvas CTA while
-        // it is on screen, take it back once the canvas shows a live preview.
-        let is_primary = !self.canvas_cta_visible(mode);
-        let configuration_workflow_active = self.camera_configuration_workflow_active();
-        crate::theme::card_frame(ui).show(ui, |ui| {
-            crate::theme::section_subhead(ui, "Capture");
-            ui.small(&self.camera_status);
-            ui.add_space(crate::theme::sp::SP_2);
+        let ready = !self.camera_configuration_workflow_active();
+        match mode {
+            // The empty canvas offers the same actions, larger.
+            AppMode::Idle if self.canvas_cta_visible(mode) => {}
+            AppMode::Idle => {
+                if ui
+                    .add_enabled(ready, crate::theme::primary_button("Start Preview"))
+                    .clicked()
+                {
+                    self.start_preview();
+                }
+                if ui.add_enabled(ready, egui::Button::new("Record")).clicked() {
+                    self.start_recording();
+                }
+            }
+            AppMode::Previewing => {
+                if ui
+                    .add_enabled(
+                        ready,
+                        crate::theme::record_button(&format!(
+                            "{} Record",
+                            egui_phosphor::regular::RECORD
+                        )),
+                    )
+                    .on_hover_text(format!("Record to {}", self.output_path.trim()))
+                    .clicked()
+                {
+                    self.start_recording();
+                }
+                if ui.add_enabled(ready, egui::Button::new("Stop")).clicked() {
+                    self.stop_pipeline();
+                }
+            }
+            AppMode::Recording => {
+                if ui
+                    .add(crate::theme::record_button(&format!(
+                        "{} Stop Recording",
+                        egui_phosphor::regular::STOP
+                    )))
+                    .clicked()
+                {
+                    self.stop_pipeline();
+                }
+            }
+            AppMode::Replaying => {
+                if ui.button("Close Replay").clicked() {
+                    self.stop_pipeline();
+                }
+            }
+        }
+    }
 
-            crate::theme::wrap_row(ui, |ui| match mode {
-                AppMode::Idle if self.camera_info.is_none() => {
-                    if ui
-                        .add(crate::theme::action_button(is_primary, "Probe Camera"))
-                        .clicked()
-                    {
-                        self.probe_camera();
-                    }
-                }
-                AppMode::Idle => {
-                    if ui
-                        .add_enabled(
-                            !configuration_workflow_active,
-                            crate::theme::action_button(is_primary, "Start Preview"),
-                        )
-                        .clicked()
-                    {
-                        self.start_preview();
-                    }
-                    if ui
-                        .add_enabled(!configuration_workflow_active, egui::Button::new("Record"))
-                        .clicked()
-                    {
-                        self.start_recording();
-                    }
-                }
-                AppMode::Previewing => {
-                    if ui
-                        .add_enabled(
-                            !configuration_workflow_active,
-                            crate::theme::primary_button("Record"),
-                        )
-                        .clicked()
-                    {
-                        self.start_recording();
-                    }
-                    if ui
-                        .add_enabled(
-                            !configuration_workflow_active,
-                            egui::Button::new("Stop Preview"),
-                        )
-                        .clicked()
-                    {
-                        self.stop_pipeline();
-                    }
-                }
-                AppMode::Recording => {
-                    if ui
-                        .add(crate::theme::primary_button("Stop Recording"))
-                        .clicked()
-                    {
-                        self.stop_pipeline();
-                    }
-                }
-                AppMode::Replaying => {
-                    ui.weak("Replay mode");
-                }
-            });
+    /// Where a recording goes and what is stored with it.
+    pub(super) fn draw_recording_section(&mut self, ui: &mut egui::Ui, mode: AppMode) {
+        let editable = mode != AppMode::Recording;
+        crate::theme::collapse(ui, "settings_recording", "Recording", true, None, |ui| {
+            let path = PathBuf::from(self.output_path.trim());
+            let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let mut name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
 
-            // No second Apply Settings here: the panel footer owns it and is
-            // now reliably on screen. This copy existed because the footer used
-            // to be pushed out of the window.
-            if mode != AppMode::Replaying {
-                ui.separator();
-                ui.label("Recording file");
-                ui.horizontal(|ui| {
-                    // Fill the card instead of a fixed 130 px: the old width
-                    // clipped the path mid-string and left dead space beside
-                    // the browse button.
-                    let browse_width = crate::theme::button_width(ui, "…");
-                    let field_width =
-                        (ui.available_width() - browse_width - ui.spacing().item_spacing.x)
-                            .max(0.0);
-                    ui.add_enabled(
-                        mode != AppMode::Recording,
-                        egui::TextEdit::singleline(&mut self.output_path)
-                            .desired_width(field_width),
-                    );
+            crate::theme::field_label(ui, "File name", None);
+            if ui
+                .add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut name).desired_width(ui.available_width()),
+                )
+                .changed()
+            {
+                // A separator would silently move the recording elsewhere.
+                let name = name.replace(['/', '\\'], "_");
+                self.output_path = folder.join(name).display().to_string();
+            }
+
+            crate::theme::field_label(ui, "Folder", None);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(mode != AppMode::Recording, egui::Button::new("…"))
-                        .on_hover_text("Choose recording file")
+                        .add_enabled(editable, egui::Button::new("Choose…"))
                         .clicked()
                     {
                         self.choose_output_path();
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let short = folder
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| folder.display().to_string());
+                        ui.add(egui::Label::new(short).truncate())
+                            .on_hover_text(folder.display().to_string());
+                    });
                 });
-                // While recording, the field above is only the request: the
-                // pipeline writes to the path that survived timestamping and
-                // collision avoidance. Show that one whenever they differ.
-                if let Some(actual) = self.active_recording_path.as_deref() {
-                    if actual != Path::new(self.output_path.trim()) {
-                        ui.small(format!("Writing to {}", actual.display()))
-                            .on_hover_text(
-                                "The configured path was already taken or timestamping is on, \
-                                 so the pipeline writes this file instead.",
-                            );
-                    }
+            });
+
+            // While recording, the name above is only the request: the
+            // pipeline writes to the path that survived timestamping and
+            // collision avoidance. Show that one whenever they differ.
+            if let Some(actual) = self.active_recording_path.as_deref() {
+                if actual != Path::new(self.output_path.trim()) {
+                    ui.small(format!("Writing to {}", actual.display()))
+                        .on_hover_text(
+                            "The configured path was already taken or timestamping is on, \
+                             so the pipeline writes this file instead.",
+                        );
                 }
-                ui.add_enabled_ui(mode != AppMode::Recording, |ui| {
-                    ui.checkbox(
-                        &mut self.record_sensor_telemetry,
-                        "Record sensor monitoring",
-                    );
-                });
-                if self.record_sensor_telemetry {
-                    let telemetry_base = self
-                        .active_recording_path
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(self.output_path.trim()));
-                    let companion = sensor_telemetry_path(&telemetry_base)
-                        .and_then(|path| path.file_name().map(|name| name.to_owned()))
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "<recording>.sensor-monitoring.csv".into());
-                    ui.small(format!(
-                        "{companion}\nLux 1.5 Hz · temperature/dead time 0.2 Hz"
-                    ));
-                    if let Some(controller) = self.controller.as_ref() {
-                        let telemetry = controller.sensor_telemetry();
-                        if telemetry.output_path.is_some() {
-                            ui.small(format!(
-                                "{} samples written · {} dropped",
-                                telemetry.samples_written, telemetry.samples_dropped
-                            ));
-                            if let Some(error) = telemetry.write_error {
-                                ui.colored_label(ui.visuals().error_fg_color, error);
-                            }
+            }
+
+            ui.add_enabled_ui(editable, |ui| {
+                ui.checkbox(&mut self.always_timestamp, "Add timestamp to name");
+                ui.checkbox(
+                    &mut self.record_sensor_telemetry,
+                    "Record sensor monitoring",
+                );
+                ui.checkbox(
+                    &mut self.lock_settings_while_recording,
+                    "Lock settings while recording",
+                );
+            });
+            if self.record_sensor_telemetry {
+                let telemetry_base = self
+                    .active_recording_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(self.output_path.trim()));
+                let companion = sensor_telemetry_path(&telemetry_base)
+                    .and_then(|path| path.file_name().map(|name| name.to_owned()))
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<recording>.sensor-monitoring.csv".into());
+                ui.small(format!(
+                    "{companion}\nLux 1.5 Hz · temperature/dead time 0.2 Hz"
+                ));
+                if let Some(controller) = self.controller.as_ref() {
+                    let telemetry = controller.sensor_telemetry();
+                    if telemetry.output_path.is_some() {
+                        ui.small(format!(
+                            "{} samples written · {} dropped",
+                            telemetry.samples_written, telemetry.samples_dropped
+                        ));
+                        if let Some(error) = telemetry.write_error {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
                         }
                     }
                 }
@@ -687,6 +702,38 @@ impl CameraApp {
         }
     }
 
+    /// Id and name of the installed simulations and other virtual sources.
+    pub(super) fn virtual_sources(&self) -> Vec<(String, String)> {
+        self.camera_registry
+            .drivers()
+            .iter()
+            .filter(|driver| driver.is_virtual())
+            .map(|driver| {
+                (
+                    driver.driver_id().to_owned(),
+                    driver.display_name().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Switch to this source and show its preview, without a separate probe.
+    pub(super) fn start_source_preview(&mut self, driver_id: &str) {
+        if self.mode != AppMode::Idle {
+            return;
+        }
+        if self.active_driver_id.as_deref() != Some(driver_id) {
+            self.camera_info = None;
+            self.clear_active_source_provenance();
+            self.active_driver_id = Some(driver_id.to_owned());
+        }
+        self.start_preview();
+        if self.mode == AppMode::Idle && self.camera_info.is_none() {
+            // It did not open. Do not keep it as the choice of "Start Camera".
+            self.clear_active_source_provenance();
+        }
+    }
+
     pub(super) fn start_preview(&mut self) {
         if self.mode != AppMode::Idle
             || self.replay_open_task.is_some()
@@ -709,8 +756,6 @@ impl CameraApp {
                 self.acq_dirty = false;
                 self.last_error = None;
                 self.camera_status = "Previewing.".into();
-                self.toast_queue
-                    .push("Preview started", crate::toast::ToastTone::Info);
             }
             Err(e) => {
                 self.last_error = Some(e.clone());
@@ -785,8 +830,6 @@ impl CameraApp {
             return;
         }
 
-        self.sync_config_global_from_runtime();
-
         let extensions = EventFormatRegistry::default_registry().supported_read_extensions();
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Replay Files", &extensions)
@@ -794,6 +837,15 @@ impl CameraApp {
         else {
             return;
         };
+        self.open_replay_path(path);
+    }
+
+    pub(super) fn open_replay_path(&mut self, path: PathBuf) {
+        if self.mode != AppMode::Idle || self.replay_open_task.is_some() {
+            return;
+        }
+
+        self.sync_config_global_from_runtime();
 
         let saved_live_state = SavedLiveState {
             config: self.config.clone(),
@@ -1109,7 +1161,9 @@ impl CameraApp {
             .camera_registry
             .driver(&driver_id)
             .is_some_and(|driver| driver.is_virtual());
-        let driver_changed = previously_selected_driver_id.as_deref() != Some(driver_id.as_str());
+        // `camera_info` is empty for a source that was selected but never opened.
+        let driver_changed = self.camera_info.is_none()
+            || previously_selected_driver_id.as_deref() != Some(driver_id.as_str());
 
         // Automatic fallback may open a different sensor than the configuration
         // was built for. Reconcile full-frame ROI and other capabilities only
@@ -1731,8 +1785,13 @@ impl CameraApp {
                 "Camera idle. Current local settings will be used for the next recording.".into()
             }
         };
-        self.toast_queue
-            .push("Stopped", crate::toast::ToastTone::Info);
+        if let Some(path) = finished_recording {
+            self.toast_queue.push(
+                format!("Recording saved: {}", path.display()),
+                crate::toast::ToastTone::Success,
+            );
+            self.last_recording = Some(path);
+        }
         if let Some(session) = plugin_recording {
             self.toast_queue.push(
                 format!("Plugin recording '{}' is being finalized", session.run_id),

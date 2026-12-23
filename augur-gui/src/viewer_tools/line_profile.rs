@@ -1,14 +1,11 @@
-use std::sync::{Arc, Mutex};
-
 use augur_core::pipeline::PreviewFrame;
 use egui::Color32;
 use egui_plot::{Legend, Line, Plot};
 
 use super::scale_bar::PixelScale;
+use crate::theme::{POLARITY_OFF_RGB, POLARITY_ON_RGB};
 
-const LINE_PROFILE_VIEWPORT_TITLE: &str = "Line Profile - AugurRS";
-
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct LineProfileTool {
     pub start: Option<(u16, u16)>,
     pub end: Option<(u16, u16)>,
@@ -19,31 +16,9 @@ pub struct LineProfileTool {
     /// sample index is *not* a distance and must never be plotted as one.
     pub profile_distance_px: Vec<f32>,
     pub window_open: bool,
-    shared: Arc<Mutex<LineProfileViewportData>>,
-}
-
-impl Default for LineProfileTool {
-    fn default() -> Self {
-        Self {
-            start: None,
-            end: None,
-            profile_on: Vec::new(),
-            profile_off: Vec::new(),
-            profile_distance_px: Vec::new(),
-            window_open: false,
-            shared: Arc::new(Mutex::new(LineProfileViewportData::default())),
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct LineProfileViewportData {
-    profile_on: Vec<f32>,
-    profile_off: Vec<f32>,
-    profile_distance_px: Vec<f32>,
-    scale: PixelScale,
     show_sum: bool,
-    close_requested: bool,
+    /// Where the panel appears the first time, below the image.
+    pub(crate) anchor: egui::Pos2,
 }
 
 impl LineProfileTool {
@@ -54,12 +29,6 @@ impl LineProfileTool {
         self.profile_off.clear();
         self.profile_distance_px.clear();
         self.window_open = false;
-        if let Ok(mut data) = self.shared.lock() {
-            data.profile_on.clear();
-            data.profile_off.clear();
-            data.profile_distance_px.clear();
-            data.close_requested = false;
-        }
     }
 
     pub fn has_line(&self) -> bool {
@@ -74,9 +43,6 @@ impl LineProfileTool {
 
     pub fn open_window(&mut self) {
         self.window_open = true;
-        if let Ok(mut data) = self.shared.lock() {
-            data.close_requested = false;
-        }
     }
 
     pub fn recompute(&mut self, frame: &PreviewFrame) {
@@ -101,77 +67,27 @@ impl LineProfileTool {
         }
     }
 
+    /// Show the profile in a floating panel inside the viewer, so it updates
+    /// with every preview frame.
     pub fn show_window(&mut self, ctx: &egui::Context, scale: PixelScale) {
-        {
-            let mut data = self.shared.lock().unwrap();
-            data.profile_on.clone_from(&self.profile_on);
-            data.profile_off.clone_from(&self.profile_off);
-            data.profile_distance_px
-                .clone_from(&self.profile_distance_px);
-            data.scale = scale;
-        }
-
         if !self.window_open {
-            if let Ok(mut data) = self.shared.lock() {
-                data.close_requested = false;
-            }
             return;
         }
-
-        let shared = Arc::clone(&self.shared);
-        let viewport_id = egui::ViewportId::from_hash_of("viewer_line_profile_window");
-        let viewport_visuals = ctx.style_of(ctx.theme()).visuals.clone();
-        ctx.show_viewport_deferred(
-            viewport_id,
-            egui::ViewportBuilder::default()
-                .with_title(LINE_PROFILE_VIEWPORT_TITLE)
-                .with_inner_size([560.0, 360.0]),
-            move |ctx, class| {
-                ctx.set_visuals(viewport_visuals.clone());
-                match class {
-                    egui::viewport::ViewportClass::Deferred => {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            render_line_profile_viewport(ui, &shared);
-                        });
-                        if ctx.input(|input| input.viewport().close_requested()) {
-                            if let Ok(mut data) = shared.lock() {
-                                data.close_requested = true;
-                            }
-                        }
-                    }
-                    egui::viewport::ViewportClass::EmbeddedWindow => {
-                        let mut open = true;
-                        egui::Window::new(LINE_PROFILE_VIEWPORT_TITLE)
-                            .open(&mut open)
-                            .default_size([560.0, 360.0])
-                            .show(ctx, |ui| {
-                                render_line_profile_viewport(ui, &shared);
-                            });
-                        if !open {
-                            if let Ok(mut data) = shared.lock() {
-                                data.close_requested = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            },
-        );
-
-        let close_requested = {
-            let mut data = self.shared.lock().unwrap();
-            let close = data.close_requested;
-            data.close_requested = false;
-            close
-        };
-        self.window_open = !close_requested;
+        let mut open = true;
+        egui::Window::new(crate::theme::window_title("Line profile"))
+            .id(egui::Id::new("viewer_line_profile_panel"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([460.0, 280.0])
+            .default_pos(self.anchor)
+            .show(ctx, |ui| render_line_profile(ui, self, scale));
+        self.window_open = open;
     }
 }
 
-fn render_line_profile_viewport(ui: &mut egui::Ui, shared: &Arc<Mutex<LineProfileViewportData>>) {
-    let mut data = shared.lock().unwrap();
+fn render_line_profile(ui: &mut egui::Ui, data: &mut LineProfileTool, scale: PixelScale) {
     if data.profile_on.is_empty() {
-        ui.weak("Draw a line on the preview to inspect the ON/OFF profile.");
+        ui.weak("Draw a line on the preview to see its ON/OFF profile.");
         return;
     }
 
@@ -211,10 +127,8 @@ fn render_line_profile_viewport(ui: &mut egui::Ui, shared: &Arc<Mutex<LineProfil
         .copied()
         .map(f64::from)
         .unwrap_or(0.0);
-    let scale = data.scale;
     let length_note = ui.small(format!(
-        "Line length {length_px:.1} px \u{00B7} {}{} \u{00B7} \
-         {} samples along the Bresenham walk",
+        "{length_px:.1} px \u{00B7} {}{} \u{00B7} {} samples",
         scale.format_length(length_px),
         scale.suffix(),
         data.profile_on.len()
@@ -223,6 +137,7 @@ fn render_line_profile_viewport(ui: &mut egui::Ui, shared: &Arc<Mutex<LineProfil
         length_note.on_hover_text(super::scale_bar::UNCALIBRATED_TOOLTIP);
     }
 
+    let polarity = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
     Plot::new("line_profile_plot")
         .allow_boxed_zoom(false)
         .allow_drag(false)
@@ -231,15 +146,15 @@ fn render_line_profile_viewport(ui: &mut egui::Ui, shared: &Arc<Mutex<LineProfil
         .x_axis_label("Distance along line (px)")
         .y_axis_label("Events per pixel")
         .legend(Legend::default())
-        .height(260.0)
+        .height((ui.available_height() - 28.0).max(140.0))
         .show(ui, |plot_ui| {
-            plot_ui.line(Line::new("ON", on_points).color(Color32::from_rgb(0, 220, 120)));
-            plot_ui.line(Line::new("OFF", off_points).color(Color32::from_rgb(255, 96, 96)));
+            plot_ui.line(Line::new("ON", on_points).color(polarity(POLARITY_ON_RGB)));
+            plot_ui.line(Line::new("OFF", off_points).color(polarity(POLARITY_OFF_RGB)));
             if show_sum {
                 plot_ui.line(Line::new("Sum", sum_points).color(Color32::from_rgb(140, 180, 255)));
             }
         });
-    ui.checkbox(&mut data.show_sum, "Show ON+OFF sum");
+    ui.checkbox(&mut data.show_sum, "Show ON + OFF sum");
 }
 
 pub fn bresenham_line(start: (u16, u16), end: (u16, u16)) -> Vec<(u16, u16)> {

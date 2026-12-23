@@ -191,6 +191,7 @@ pub(crate) fn host_command_verb(command: &HostCommand) -> &'static str {
         HostCommand::StopRecording => "stop_recording",
         HostCommand::ApplyCameraConfiguration { .. } => "apply_camera_configuration",
         HostCommand::RestoreCameraConfiguration => "restore_camera_configuration",
+        HostCommand::AddToPixelMask { .. } => "add_to_pixel_mask",
     }
 }
 

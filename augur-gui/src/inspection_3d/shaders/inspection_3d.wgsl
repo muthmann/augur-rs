@@ -45,6 +45,15 @@ fn quad_corner(vertex_index: u32) -> vec2<f32> {
     }
 }
 
+// Layer colors arrive sRGB-encoded, but the render target is sRGB and encodes
+// again on write. Without this the cloud washes out and no longer matches the
+// layer swatches.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
 @vertex
 fn vs_main(vertex: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VsOut {
     let clip = uniforms.view_proj * vec4<f32>(vertex.position, 1.0);
@@ -59,7 +68,7 @@ fn vs_main(vertex: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VsO
     var out: VsOut;
     out.position = vec4<f32>(clip.xy + offset_ndc * clip.w, clip.z, clip.w);
     out.local = corner;
-    out.color = vertex.color;
+    out.color = vec4<f32>(srgb_to_linear(vertex.color.rgb), vertex.color.a);
     out.selected = vertex.selected;
     return out;
 }

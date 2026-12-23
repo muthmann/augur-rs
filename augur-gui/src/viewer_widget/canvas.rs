@@ -42,6 +42,8 @@ pub(super) struct PreviewCanvasOptions<'a> {
     pub(super) investigation_points: &'a [Investigation2dPoint],
     pub(super) selected_row: Option<&'a StableRowKey>,
     pub(super) max_height: f32,
+    /// Decay value under the pointer, in the time-surface mode.
+    pub(super) time_surface_value: Option<u8>,
 }
 
 pub(super) fn draw_preview_canvas(
@@ -65,6 +67,7 @@ pub(super) fn draw_preview_canvas(
         investigation_points,
         selected_row,
         max_height,
+        time_surface_value,
     } = options;
 
     let viewport = build_preview_viewport_with_options(
@@ -85,8 +88,17 @@ pub(super) fn draw_preview_canvas(
         display_size.x.max(1.0),
         display_size.y.max(PREVIEW_CANVAS_MIN_HEIGHT),
     );
-    let (canvas_rect, response) =
-        ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+    // Centre the image in the space the caller reserved. Pinned to the top it
+    // left one large gap below, most visibly next to the 3D view.
+    let area = egui::vec2(canvas_w, canvas_h.max(canvas_size.y));
+    let (_, area_rect) = ui.allocate_space(area);
+    let canvas_rect = egui::Align2::CENTER_CENTER.align_size_within_rect(canvas_size, area_rect);
+    line_profile_tool.anchor = canvas_rect.left_bottom() + egui::vec2(0.0, 8.0);
+    let response = ui.interact(
+        canvas_rect,
+        ui.id().with("preview_canvas"),
+        egui::Sense::click_and_drag(),
+    );
     let image_rect = canvas_rect;
     ui.painter()
         .rect_filled(canvas_rect, 4.0, crate::theme::CANVAS_BG);
@@ -418,6 +430,9 @@ pub(super) fn draw_preview_canvas(
         }
         if let Some(total) = total {
             parts.push(format!("total {total}"));
+        }
+        if let Some(value) = time_surface_value {
+            parts.push(format!("decay {value}"));
         }
         let text = parts.join("   ");
         let pad = egui::vec2(8.0, 4.0);

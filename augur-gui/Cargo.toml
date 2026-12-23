@@ -26,7 +26,7 @@ augur-update = { workspace = true, optional = true }
 bytemuck.workspace = true
 crossbeam-channel.workspace = true
 dirs.workspace = true
-eframe = { workspace = true, features = ["wgpu", "glow"] }
+eframe = { workspace = true, features = ["wgpu", "glow", "persistence"] }
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-phosphor.workspace = true
@@ -43,6 +43,7 @@ toml.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+augur-core = { path = "../augur-core", features = ["test-support"] }
 criterion = "0.5"
 pollster = "0.3"
 

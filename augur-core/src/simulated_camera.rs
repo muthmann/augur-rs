@@ -18,10 +18,11 @@ const DEFAULT_HEIGHT: u16 = 480;
 const DEFAULT_DEVICE_ID: &str = "sim-0";
 const BATCH_STEP_US: u64 = 2_000;
 
-/// Built-in synthetic event camera driver for hardware-free validation and demos.
+/// Synthetic event camera test fixture for hardware-free pipeline and GUI tests.
 ///
-/// Uses [`CameraStream::DecodedBatches`] with sensor capabilities completely
-/// distinct from hardware-specific drivers like Prophesee EVK4/IMX636.
+/// Gated behind `#[cfg(any(test, feature = "test-support"))]` so production
+/// builds do not register a toy simulator; real simulators should be loaded as
+/// external `CameraSourcePlugin` implementations.
 pub struct SimulatedCameraDriver;
 
 impl CameraDriver for SimulatedCameraDriver {
