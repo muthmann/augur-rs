@@ -1,5 +1,53 @@
 # Changelog
 
+## [3.0.0](https://github.com/muthmann/augur-rs/compare/v2.2.1...v3.0.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **gui:** Plugins need to be rebuilt for plugin ABI v7. Plugins built for AugurRS 2 are not loaded.
+
+### Features
+
+* **core:** add .dat, .es, .aedat4, and columnar HDF5 event formats ([c563131](https://github.com/muthmann/augur-rs/commit/c56313144d9e112fd86b751e5608bc0405832df6))
+* **core:** add CameraCapabilities, CameraDriverRegistry, and vendor-neutral defaults ([f0248c5](https://github.com/muthmann/augur-rs/commit/f0248c5dd61f18944060714417e55221f14b254f))
+* **core:** add decoded .es/.dat recording, live reconfigure, and monitoring on DecodedBatches ([e27b013](https://github.com/muthmann/augur-rs/commit/e27b0139a926b5ca9d54c6959699c5c2a62b3295))
+* **core:** add simulated event camera driver validating dual-path CameraDriver ([e5233fc](https://github.com/muthmann/augur-rs/commit/e5233fc36633cb6d6d1acac937b0781b1b86d8c8))
+* **event-types,core:** ✨ add SensorGeometry, EventBatch, ReplayPacer, and fix polarity/NPY geometry ([c772548](https://github.com/muthmann/augur-rs/commit/c772548fe5ff4b8d7fa4092f87aa031030e2044d))
+* **gui,cli:** wire dynamic plugin camera sources and decoded recording formats ([f64d435](https://github.com/muthmann/augur-rs/commit/f64d435fdbb5c9fd38ec19649ec70260f67a655f))
+* **gui,cli:** wire manifest-driven plugin auto-update UI and CLI ([b628262](https://github.com/muthmann/augur-rs/commit/b6282620149c0ddf74993cc6efe3c28306c499d8))
+* **gui:** ✨ offer plugins on the first start and polish the interface ([4e6ced7](https://github.com/muthmann/augur-rs/commit/4e6ced72d18c5fe954d92d4eb10b71f11f6ebb9b))
+* **plugin-api:** add PluginSourceVTable, binary service payloads, and stream source provenance ([9ff4578](https://github.com/muthmann/augur-rs/commit/9ff45784e4f43b16871940fa8e34e1de939bcbab))
+* **plugin-api:** introduce ABI v7 with binary datasets, unified overlays/actions, and optional control vtable ([5b5c997](https://github.com/muthmann/augur-rs/commit/5b5c997bbbb000257e71ffaf1be6b3948bcee481))
+* **prophesee:** isolate IMX636 capabilities and implement PropheseeDriver ([720920a](https://github.com/muthmann/augur-rs/commit/720920ae2b93001e243fb2f3efab4fb4553264cb))
+* **python:** ✨ add host-owned augur_events client and CI job ([4b49fcf](https://github.com/muthmann/augur-rs/commit/4b49fcfb5fbdd3a9459c65d17734098f70366045))
+* **runtime:** load camera source plugins and route binary peer service requests ([471e4f2](https://github.com/muthmann/augur-rs/commit/471e4f263b021dff4a9a2bd026da38fcda79dcc8))
+* **runtime:** parse plugin [update] metadata and support safe unload ([9156f5e](https://github.com/muthmann/augur-rs/commit/9156f5ea3d904580fd4e21c4c1cc58e3c3633d67))
+* **update,cli:** ✨ install plugins from a catalog ([a253096](https://github.com/muthmann/augur-rs/commit/a2530960ef6adcf023113c3abe004868706f7e6d))
+* **update:** add manifest-driven plugin release updater in augur-update ([57cd628](https://github.com/muthmann/augur-rs/commit/57cd628b2bd1eae5cadbcf54edbe2c41b1c53260))
+
+
+### Bug Fixes
+
+* **cli,core:** 🐛 reject a missing config file and default to the full sensor ([bb3f846](https://github.com/muthmann/augur-rs/commit/bb3f8461712097aa7fc1a3e65a6ddae789351d85))
+* **core,cli:** harden recording and replay correctness ([06f05b9](https://github.com/muthmann/augur-rs/commit/06f05b970e60eab5e910ba1e24c2d0e38ff2ba44))
+* **core:** 🐛 show the right length of recordings with a changing data rate ([ecd6b7d](https://github.com/muthmann/augur-rs/commit/ecd6b7d7f24734746bc5ee409732652477a728e5))
+* **gui:** 🐛 stop the 3D view from flashing empty during busy replays ([6dad729](https://github.com/muthmann/augur-rs/commit/6dad7298ff08dfd18ae456dbd643fee856d137e0))
+* **prophesee:** 🐛 start every session with its own events ([da9e280](https://github.com/muthmann/augur-rs/commit/da9e2809ea0f846685c723ef191f8e9d8b3987e6))
+* **python:** 🐛 support Open Neuromorphic structured arrays, signed polarity, and time units ([45e744c](https://github.com/muthmann/augur-rs/commit/45e744c229275e49fd0e7a909df042d389f8e3be))
+* **runtime,gui:** complete generic source and update workflows ([9c56283](https://github.com/muthmann/augur-rs/commit/9c562832c0cbc440b787b4393c057d6f763f9311))
+* **update:** make plugin updates transactional and validated ([6030bd8](https://github.com/muthmann/augur-rs/commit/6030bd8f9bdf07e69f49168c578b8a639a309ce3))
+
+
+### Performance Improvements
+
+* **core,runtime,gui:** ⚡ bounded analysis, replay storage, retained rendering, and evt3 0.5 ([5c88a90](https://github.com/muthmann/augur-rs/commit/5c88a909ca9269e7a2b300ce4b8c8671731aaf92))
+
+
+### Miscellaneous Chores
+
+* prepare v3 release ([083f39b](https://github.com/muthmann/augur-rs/commit/083f39be5ed9b6bc48a40f6b46a7a6b4aa402ae2))
+
 ## [2.2.1](https://github.com/muthmann/augur-rs/compare/v2.2.0...v2.2.1) (2026-09-08)
 
 
