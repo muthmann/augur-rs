@@ -939,27 +939,13 @@ fn scan_duration_fast(
     let first_start = data_offset;
     let last_start =
         data_offset + align_relative_evt3_word_offset(data_len.saturating_sub(window_len));
-    // Capture both timestamps from the first window so we can compute a local
-    // bytes-per-µs rate without crossing window boundaries.
-    let (first_ts, first_window_last_ts) = scan_timestamp_window(file, first_start, window_len)?;
+    let (first_ts, _) = scan_timestamp_window(file, first_start, window_len)?;
     let (_, last_ts_raw) = scan_timestamp_window(file, last_start, window_len)?;
-
-    // A fresh decoder knows only the timestamp wraps inside its scan window.
-    // The tail may miss earlier 2^24 µs periods (about 16.8 s each). Estimate
-    // those missing periods from the first window's local bytes-per-µs rate.
-    let first_window_duration_us = first_ts
-        .zip(first_window_last_ts)
-        .and_then(|(first, last)| last.checked_sub(first))
-        .filter(|&d| d > 0);
-
-    let last_ts: Option<u64> = match (first_ts, last_ts_raw, first_window_duration_us) {
-        (Some(first), Some(last_raw), Some(window_dur_us)) => {
-            let est_total_us =
-                (data_len as f64 / window_len as f64 * window_dur_us as f64).round() as u64;
-            Some(correct_evt3_rollover(first, last_raw, est_total_us))
-        }
-        (_, raw, _) => raw,
-    };
+    // A fresh decoder knows only the timestamp wraps inside its scan window, so
+    // the tail lacks those before it.
+    let earlier_wraps = count_timestamp_wraps(file, data_offset, last_start)?;
+    let last_ts = last_ts_raw
+        .map(|last| last.saturating_add(earlier_wraps.saturating_mul(EVT3_TIMESTAMP_PERIOD_US)));
 
     let nominal_bytes_per_sec = first_ts
         .zip(last_ts)
@@ -970,28 +956,60 @@ fn scan_duration_fast(
     Ok((first_ts, last_ts, nominal_bytes_per_sec))
 }
 
-/// Corrects `last_ts_raw` for EVT3 24-bit timestamp rollover.
+/// Counts how often the 24-bit EVT3 timestamp wraps between two file offsets.
 ///
-/// `last_ts_raw` already includes wraps observed while decoding the tail, but
-/// lacks periods before that window. Add only the missing epoch offset nearest
-/// to the estimated total recording duration.
-fn correct_evt3_rollover(first_ts: u64, last_ts_raw: u64, est_total_us: u64) -> u64 {
-    let expected_last = first_ts.saturating_add(est_total_us);
-    let period = EVT3_TIMESTAMP_PERIOD_US;
-    let n = expected_last.saturating_sub(last_ts_raw) / period;
-    let candidates = [
-        n.saturating_sub(1)
-            .saturating_mul(period)
-            .saturating_add(last_ts_raw),
-        n.saturating_mul(period).saturating_add(last_ts_raw),
-        n.saturating_add(1)
-            .saturating_mul(period)
-            .saturating_add(last_ts_raw),
-    ];
-    candidates
-        .into_iter()
-        .min_by_key(|&c| c.abs_diff(expected_last))
-        .unwrap_or(last_ts_raw)
+/// Reads the time at regular distances instead of the whole file. Extrapolating
+/// from the data rate is not enough: a recording that starts calm and gets busy
+/// would appear several wraps (16.8 s each) too long. A Prophesee camera writes
+/// its time every 16 µs even without events, at least 125 kB/s, so steps of up
+/// to 1 MiB cannot miss a wrap. Files above 2 GiB use longer steps to keep
+/// opening fast, and a wrap would be missed only in a stretch far below their
+/// average data rate.
+fn count_timestamp_wraps(file: &File, start: u64, end: u64) -> Result<u64> {
+    const MIN_STEP_BYTES: u64 = 64 * 1024;
+    const MAX_STEPS: u64 = 2048;
+
+    let step = align_relative_evt3_word_offset(
+        (end.saturating_sub(start) / MAX_STEPS).max(MIN_STEP_BYTES),
+    );
+    let mut file = file.try_clone()?;
+    let mut wraps = 0;
+    let mut previous = None;
+    let mut offset = start;
+    loop {
+        if let Some(time_high) = first_time_high(&mut file, offset, step)? {
+            if previous.is_some_and(|previous| time_high < previous) {
+                wraps += 1;
+            }
+            previous = Some(time_high);
+        }
+        if offset >= end {
+            return Ok(wraps);
+        }
+        offset = (offset + step).min(end);
+    }
+}
+
+/// The upper 12 bits of the first timestamp within `len` bytes of `start`.
+fn first_time_high(file: &mut File, start: u64, len: u64) -> Result<Option<u16>> {
+    const TIME_HIGH: u16 = 0x8;
+
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = file.take(len);
+    let mut block = Vec::with_capacity(8 * 1024);
+    loop {
+        block.clear();
+        if reader.by_ref().take(8 * 1024).read_to_end(&mut block)? == 0 {
+            return Ok(None);
+        }
+        let time_high = block
+            .chunks_exact(2)
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .find(|word| word >> 12 == TIME_HIGH);
+        if let Some(word) = time_high {
+            return Ok(Some(word & 0xfff));
+        }
+    }
 }
 
 fn scan_timestamp_window(file: &File, start: u64, len: u64) -> Result<(Option<u64>, Option<u64>)> {
@@ -1419,54 +1437,27 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // ── correct_evt3_rollover ────────────────────────────────────────────────
-
     #[test]
-    fn rollover_correction_no_rollover() {
-        // Short recording that never wraps: correction must be a no-op.
-        let first_ts = 1_000_u64;
-        let true_last = 5_000_000_u64; // 5 s
-        let corrected = correct_evt3_rollover(first_ts, true_last, true_last - first_ts);
-        assert_eq!(corrected, true_last);
-    }
+    fn duration_is_exact_when_the_data_rate_changes() {
+        let path = temp_path("uneven-rate");
+        let mut words = Vec::new();
+        let mut push_seconds = |start_s: u64, end_s: u64, events_per_ms: usize| {
+            for ms in start_s * 1_000..end_s * 1_000 {
+                let timestamp = ms * 1_000;
+                words.push(0x8000 | ((timestamp >> 12) & 0xfff) as u16);
+                words.push(0x6000 | (timestamp & 0xfff) as u16);
+                words.push(7);
+                words.extend(std::iter::repeat_n(0x2864, events_per_ms));
+            }
+        };
+        push_seconds(0, 10, 60);
+        push_seconds(10, 20, 600);
+        push_seconds(20, 40, 60);
+        write_raw_with_body(&path, &words_to_bytes(&words));
 
-    #[test]
-    fn rollover_correction_one_rollover_25s() {
-        // A 25-second recording.  EVT3 period = 2^24 = 16,777,216 µs.
-        // first_ts = 1,000; true last_ts = 25,001,000.
-        // After one rollover: last_ts_raw = 25,001,000 - 16,777,216 = 8,223,784.
-        let first_ts = 1_000_u64;
-        let true_last = 25_001_000_u64;
-        let last_ts_raw = true_last - EVT3_TIMESTAMP_PERIOD_US; // 8,223,784
-        let est_total_us = true_last - first_ts; // 25,000,000
-        let corrected = correct_evt3_rollover(first_ts, last_ts_raw, est_total_us);
-        assert_eq!(corrected, true_last);
-    }
-
-    #[test]
-    fn rollover_correction_two_rollovers_40s() {
-        // A 40-second recording crosses the period boundary twice.
-        let first_ts = 500_u64;
-        let true_last = 40_000_500_u64;
-        let last_ts_raw = true_last - 2 * EVT3_TIMESTAMP_PERIOD_US;
-        let est_total_us = true_last - first_ts;
-        let corrected = correct_evt3_rollover(first_ts, last_ts_raw, est_total_us);
-        assert_eq!(corrected, true_last);
-    }
-
-    #[test]
-    fn rollover_correction_keeps_native_wraps_already_observed_in_tail() {
-        let period = EVT3_TIMESTAMP_PERIOD_US;
-        let first = period - 16;
-        let native_tail = 3 * period + 16;
-        assert_eq!(
-            correct_evt3_rollover(first, native_tail, native_tail - first),
-            native_tail
-        );
-        assert_eq!(
-            correct_evt3_rollover(first, native_tail, native_tail + 2 * period - first),
-            native_tail + 2 * period
-        );
+        let info = RawFileCamera::open(&path).expect("open fixture").2;
+        assert_eq!(info.total_duration_us, 39_999_000);
+        fs::remove_file(path).unwrap();
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
