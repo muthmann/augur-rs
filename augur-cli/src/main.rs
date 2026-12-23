@@ -515,9 +515,6 @@ fn update(check_only: bool, assume_yes: bool) -> Result<()> {
 fn default_camera_registry() -> CameraDriverRegistry {
     let mut registry = CameraDriverRegistry::new();
     registry.register(Box::new(augur_prophesee::PropheseeDriver));
-    registry.register(Box::new(
-        augur_core::simulated_camera::SimulatedCameraDriver,
-    ));
     registry
 }
 
@@ -661,7 +658,7 @@ fn status(
     driver: Option<String>,
     device: Option<String>,
 ) -> Result<()> {
-    let cfg = load_config(config_path.as_deref())?;
+    let file_config = read_given_config(config_path.as_deref())?;
     let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
     let mut camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
     let info = camera.device_info().clone();
@@ -681,6 +678,8 @@ fn status(
     if let Some(fw) = info.firmware {
         println!("firmware: {fw}");
     }
+    // What a recording with these arguments would use.
+    let cfg = file_config.unwrap_or_else(|| CameraConfig::for_capabilities(&caps));
     println!(
         "ROI: x={} y={} w={} h={}",
         cfg.roi.x, cfg.roi.y, cfg.roi.width, cfg.roi.height
@@ -754,13 +753,12 @@ fn record(
     duration_s: Option<u64>,
     annotations: RecordingAnnotations,
 ) -> Result<()> {
+    let file_config = read_given_config(config_path.as_deref())?;
     let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
     let camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
-    let cfg = match config_path.as_deref() {
-        Some(path) if path.exists() => {
-            CameraConfig::load_from_path(path).context("failed reading config TOML")?
-        }
-        _ => CameraConfig::for_capabilities(camera.capabilities()),
+    let cfg = match file_config {
+        Some(config) => config,
+        None => CameraConfig::for_capabilities(camera.capabilities()),
     };
     camera
         .capabilities()
@@ -961,7 +959,7 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
                 );
             }
             let path = config.unwrap_or_else(default_config_path);
-            let mut cfg = load_config(Some(&path))?;
+            let mut cfg = load_or_create_config(&path)?;
             cfg.biases.set(&key, value);
             cfg.save_to_path(&path)?;
             println!("updated {} in {}", key, path.display());
@@ -974,7 +972,7 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
             config,
         } => {
             let path = config.unwrap_or_else(default_config_path);
-            let mut cfg = load_config(Some(&path))?;
+            let mut cfg = load_or_create_config(&path)?;
             cfg.roi = RoiConfig {
                 x,
                 y,
@@ -987,7 +985,7 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
         }
         ConfigCommand::SetMask { x, y, config } => {
             let path = config.unwrap_or_else(default_config_path);
-            let mut cfg = load_config(Some(&path))?;
+            let mut cfg = load_or_create_config(&path)?;
             cfg.pixel_mask.masked_pixels.push((x, y));
             cfg.validate(cfg.global.sensor_width, cfg.global.sensor_height)?;
             cfg.save_to_path(&path)?;
@@ -999,11 +997,36 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
 
 fn load_config(path: Option<&Path>) -> Result<CameraConfig> {
     match path {
-        Some(path) if path.exists() => {
-            CameraConfig::load_from_path(path).context("failed reading config TOML")
-        }
-        _ => Ok(CameraConfig::default()),
+        Some(path) => load_or_create_config(path),
+        None => Ok(new_config()),
     }
+}
+
+/// The settings of a `--config` argument. A path that does not exist is an
+/// error: recording with other settings than the ones asked for is worse than
+/// not recording.
+fn read_given_config(path: Option<&Path>) -> Result<Option<CameraConfig>> {
+    path.map(|path| {
+        CameraConfig::load_from_path(path)
+            .with_context(|| format!("failed reading config {}", path.display()))
+    })
+    .transpose()
+}
+
+/// The settings in `path`, or those a new file starts with.
+fn load_or_create_config(path: &Path) -> Result<CameraConfig> {
+    if path.exists() {
+        CameraConfig::load_from_path(path).context("failed reading config TOML")
+    } else {
+        Ok(new_config())
+    }
+}
+
+/// Settings for the built-in camera driver. `CameraConfig::default()` is
+/// 640x480 for want of a camera, and a file written from it made later
+/// recordings keep only that corner of a larger sensor.
+fn new_config() -> CameraConfig {
+    CameraConfig::for_capabilities(&default_camera_registry().default_capabilities())
 }
 
 fn default_config_path() -> PathBuf {
@@ -1023,14 +1046,45 @@ mod tests {
     use super::*;
 
     fn unique_plugins_test_dir() -> PathBuf {
+        // Parallel tests can read the same clock value.
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .expect("system clock is valid")
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "augur-cli-plugins-test-{}-{nanos}",
+            "augur-cli-plugins-test-{}-{nanos}-{sequence}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn a_new_config_file_covers_the_whole_sensor() {
+        let directory = unique_plugins_test_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("new.toml");
+        config_cmd(ConfigCommand::SetBias {
+            key: "diff_on".into(),
+            value: 10,
+            config: Some(path.clone()),
+        })
+        .unwrap();
+        let written = CameraConfig::load_from_path(&path).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let geometry = default_camera_registry().default_capabilities().geometry;
+        assert_eq!(written.biases.diff_on, 10);
+        assert_eq!(
+            written.roi,
+            RoiConfig::full_frame_for(geometry.width, geometry.height)
+        );
+        assert_eq!(written.global.sensor_width, geometry.width);
+    }
+
+    #[test]
+    fn a_mistyped_config_path_is_an_error() {
+        assert!(read_given_config(None).unwrap().is_none());
+        assert!(read_given_config(Some(Path::new("/nonexistent/augur.toml"))).is_err());
     }
 
     #[test]
@@ -1108,9 +1162,8 @@ mod tests {
         let (registry, manager) = camera_registry_with_plugins(Some(directory.clone())).unwrap();
         assert!(manager.is_some());
         assert!(registry.driver("prophesee-evk4").is_some());
-        assert!(registry.driver("simulated").is_some());
+        assert!(registry.driver("simulated").is_none());
         assert!(!registry.driver("prophesee-evk4").unwrap().is_virtual());
-        assert!(registry.driver("simulated").unwrap().is_virtual());
 
         drop(registry);
         drop(manager);

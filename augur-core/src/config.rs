@@ -86,7 +86,10 @@ impl CameraConfig {
     }
 }
 
+/// A setting that a file leaves out takes its default, so a hand-written or
+/// older file stays readable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct GlobalSettingsConfig {
     pub nm_per_pixel: f64,
     /// Whether `nm_per_pixel` describes the sample plane of *this* setup.
@@ -94,7 +97,6 @@ pub struct GlobalSettingsConfig {
     /// Behind any imaging optics the bare sensor pixel pitch is scaled by
     /// magnification, so measurements derived from it (scale bar, ruler) stay
     /// labelled as uncalibrated until someone confirms the calibrated scale.
-    #[serde(default)]
     pub pixel_scale_calibrated: bool,
     pub sensor_width: u16,
     pub sensor_height: u16,
@@ -108,7 +110,6 @@ pub struct GlobalSettingsConfig {
     /// This is host-owned acquisition state. Keeping it in the configuration
     /// makes loading a named profile reproduce the recording behavior instead
     /// of only changing the visible camera registers.
-    #[serde(default)]
     pub record_sensor_telemetry: bool,
 }
 
@@ -345,6 +346,19 @@ pub struct ExternalTriggerConfig {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn global_settings_missing_from_a_file_take_their_defaults() {
+        let encoded = toml::to_string(&CameraConfig::default()).unwrap();
+        let shortened: String = encoded
+            .lines()
+            .filter(|line| !line.starts_with("event_store_budget_mib"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(encoded, shortened);
+        let config: CameraConfig = toml::from_str(&shortened).unwrap();
+        assert_eq!(config.global, GlobalSettingsConfig::default());
+    }
 
     fn temporary_mask_path(label: &str) -> PathBuf {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
