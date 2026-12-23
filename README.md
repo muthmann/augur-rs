@@ -15,6 +15,7 @@ A fast, native desktop app for macOS, Linux, and Windows, written in Rust.
 [![Release](https://img.shields.io/github/v/release/muthmann/augur-rs?label=release&color=e83eb0)](https://github.com/muthmann/augur-rs/releases/latest)
 [![CI](https://github.com/muthmann/augur-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/muthmann/augur-rs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3aa6b9.svg)](./LICENSE)
+[![Collaboration Network](https://img.shields.io/badge/Collaboration_Network-Open_Neuromorphic-blue)](https://open-neuromorphic.org/neuromorphic-computing/)
 
 [**Download**](https://github.com/muthmann/augur-rs/releases/latest) ·
 [Getting started](./docs/getting-started.md) ·
