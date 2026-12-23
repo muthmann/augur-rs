@@ -2,7 +2,12 @@
 
 ## Status
 
-Accepted.
+Accepted. Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md):
+the dual-manager/GUI-mirror and synchronous paused-scrub ownership described in
+**Decision** and **Consequences**, and the ABI v4 requirement, are historical.
+ABI v7 uses one worker-owned `PluginManager` for live and replay execution,
+including paused recomputation; deterministic offline runs still create separate
+instances. The original decision is retained below as history.
 
 ## Context
 

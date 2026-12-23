@@ -1,0 +1,165 @@
+name: Release plugins
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build (for example v0.1.0)
+        required: false
+        type: string
+      publish:
+        description: Upload artifacts to the release for the supplied tag
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Rename this together with Cargo.toml [lib] name and plugin.toml library/asset_prefix.
+  PLUGIN_ASSET_PREFIX: template_plugin
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: macos-universal
+            os: macos-latest
+            target: ""
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Build Linux library
+        if: matrix.name == 'linux-x86_64'
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Linux library
+        if: matrix.name == 'linux-x86_64'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/lib${PLUGIN_ASSET_PREFIX}.so" "dist/${PLUGIN_ASSET_PREFIX}-linux-x86_64.so"
+
+      - name: Install macOS targets
+        if: matrix.name == 'macos-universal'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build universal macOS library
+        if: matrix.name == 'macos-universal'
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create \
+            "target/aarch64-apple-darwin/release/lib${PLUGIN_ASSET_PREFIX}.dylib" \
+            "target/x86_64-apple-darwin/release/lib${PLUGIN_ASSET_PREFIX}.dylib" \
+            -output "dist/${PLUGIN_ASSET_PREFIX}-macos-universal.dylib"
+          codesign --force --sign - "dist/${PLUGIN_ASSET_PREFIX}-macos-universal.dylib"
+
+      - name: Build Windows library
+        if: matrix.name == 'windows-x86_64'
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Windows library
+        if: matrix.name == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${env:PLUGIN_ASSET_PREFIX}.dll" "dist/${env:PLUGIN_ASSET_PREFIX}-windows-x86_64.dll"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksum and publish
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: staged
+
+      - name: Package manifest and generate checksums
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          PUBLISH_REQUESTED: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          manifest_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' plugin.toml | head -n 1)"
+          if [[ -z "$cargo_version" || "$manifest_version" != "$cargo_version" ]]; then
+            echo "Cargo.toml and plugin.toml versions must match" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" == v* ]]; then
+            tag_version="${RELEASE_TAG#v}"
+            if [[ "$tag_version" != "$cargo_version" ]]; then
+              echo "Tag $RELEASE_TAG does not match package version $cargo_version" >&2
+              exit 1
+            fi
+            if [[ "$tag_version" == *-* ]]; then
+              echo "Semantic prerelease $RELEASE_TAG cannot be published as a stable plugin update" >&2
+              exit 1
+            fi
+            stable_tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            if [[ ! "$RELEASE_TAG" =~ $stable_tag_pattern ]]; then
+              echo "Release tag $RELEASE_TAG is not a valid stable semantic vX.Y.Z tag" >&2
+              exit 1
+            fi
+          elif [[ "$PUBLISH_REQUESTED" == "true" ]]; then
+            echo "Manual publishing requires a valid stable vX.Y.Z tag" >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          find staged -type f -exec mv -t dist {} +
+          cp plugin.toml "dist/${PLUGIN_ASSET_PREFIX}-plugin.toml"
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish to GitHub release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true

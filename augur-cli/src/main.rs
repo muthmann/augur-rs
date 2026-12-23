@@ -2,7 +2,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -10,20 +10,22 @@ use std::{
 
 use anyhow::{Context, Result};
 use augur_core::{
-    camera::EventCamera,
+    camera::{BiasParameterSpec, BiasReadback, CameraDriverRegistry, CameraStream, OpenedCamera},
     config::{CameraConfig, RoiConfig},
     metadata::{RecordingAnnotations, RecordingMetadata},
-    pipeline::{spawn_pipeline, Evt3CorePreviewDecoder, PipelineOptions},
+    pipeline::PipelineOptions,
 };
-use augur_prophesee::evk4::Evk4Camera;
-use augur_runtime::{run_offline_analysis, OfflineAnalysisConfig, OfflineAnalysisOptions};
+use augur_runtime::{
+    default_plugins_dir, run_offline_analysis, OfflineAnalysisConfig, OfflineAnalysisOptions,
+    PluginManager,
+};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "augur",
     version,
-    about = "AugurRS — Prophesee EVK4/IMX636 event camera CLI"
+    about = "AugurRS — event-based vision camera and analysis CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,14 +34,31 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// List registered camera drivers and detected devices.
+    Devices {
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
     Status {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[arg(long)]
+        driver: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
     },
     Record {
         output: PathBuf,
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[arg(long)]
+        driver: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
         #[arg(long)]
         duration_s: Option<u64>,
         #[arg(long)]
@@ -67,6 +86,13 @@ enum Command {
     Config {
         #[command(subcommand)]
         cmd: ConfigCommand,
+    },
+    /// Inspect and update installed analysis plugins.
+    Plugins {
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        cmd: PluginsCommand,
     },
     /// Check for a newer release, and install it.
     #[cfg(feature = "self-update")]
@@ -108,14 +134,48 @@ enum ConfigCommand {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum PluginsCommand {
+    /// List installed plugins.
+    List,
+    /// List the plugins that `install` can download.
+    #[cfg(feature = "self-update")]
+    Available,
+    /// Download and install plugins by the name `available` shows.
+    #[cfg(feature = "self-update")]
+    Install {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Check configured release feeds for newer plugin versions.
+    #[cfg(feature = "self-update")]
+    CheckUpdates,
+    /// Download and install all available plugin updates.
+    #[cfg(feature = "self-update")]
+    Update {
+        /// Install without the confirmation prompt.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.cmd {
-        Command::Status { config } => status(config),
+        Command::Devices { plugins_dir } => devices(plugins_dir),
+        Command::Status {
+            config,
+            plugins_dir,
+            driver,
+            device,
+        } => status(config, plugins_dir, driver, device),
         Command::Record {
             output,
             config,
+            plugins_dir,
+            driver,
+            device,
             duration_s,
             experiment_id,
             operator,
@@ -123,6 +183,9 @@ fn main() -> Result<()> {
         } => record(
             output,
             config,
+            plugins_dir,
+            driver,
+            device,
             duration_s,
             RecordingAnnotations {
                 experiment_id,
@@ -140,9 +203,296 @@ fn main() -> Result<()> {
             t_end_us,
         } => analyze(input, config, out, plugins_dir, t_start_us, t_end_us),
         Command::Config { cmd } => config_cmd(cmd),
+        Command::Plugins { plugins_dir, cmd } => plugins_cmd(plugins_dir, cmd),
         #[cfg(feature = "self-update")]
         Command::Update { check_only, yes } => update(check_only, yes),
     }
+}
+
+fn plugins_cmd(plugins_dir: Option<PathBuf>, cmd: PluginsCommand) -> Result<()> {
+    let plugins_dir = plugins_dir.unwrap_or_else(default_plugins_dir);
+    match cmd {
+        PluginsCommand::List => plugins_list(plugins_dir),
+        #[cfg(feature = "self-update")]
+        PluginsCommand::Available => {
+            for plugin in augur_update::PLUGIN_CATALOG {
+                println!("{} ({})", plugin.folder(), plugin.name);
+                println!("  {}", plugin.summary);
+                println!("  from: {}", plugin.github_repo);
+            }
+            Ok(())
+        }
+        #[cfg(feature = "self-update")]
+        PluginsCommand::Install { names } => plugins_install(&plugins_dir, &names),
+        #[cfg(feature = "self-update")]
+        PluginsCommand::CheckUpdates => plugins_check_updates(plugins_dir),
+        #[cfg(feature = "self-update")]
+        PluginsCommand::Update { yes } => plugins_update(plugins_dir, yes),
+    }
+}
+
+fn scan_plugins(plugins_dir: PathBuf) -> Result<PluginManager> {
+    let mut manager = PluginManager::new(plugins_dir);
+    manager
+        .scan_and_load()
+        .map_err(anyhow::Error::msg)
+        .with_context(|| {
+            format!(
+                "failed scanning plugins in {}",
+                manager.plugins_dir().display()
+            )
+        })?;
+    Ok(manager)
+}
+
+fn plugin_id(record: &augur_runtime::ManagedPlugin) -> Option<String> {
+    if let Some(id) = record.plugin().and_then(|plugin| plugin.id()) {
+        return Some(id.to_owned());
+    }
+
+    // Keep inspection and updates useful when the manifest is valid but the
+    // library could not be loaded.
+    let manifest = std::fs::read_to_string(record.entry_dir().join("plugin.toml")).ok()?;
+    toml::from_str::<augur_runtime::PluginManifest>(&manifest)
+        .ok()?
+        .id
+}
+
+fn plugins_list(plugins_dir: PathBuf) -> Result<()> {
+    let manager = scan_plugins(plugins_dir)?;
+    if manager.records().is_empty() {
+        println!(
+            "no plugins installed in {}",
+            manager.plugins_dir().display()
+        );
+        return Ok(());
+    }
+
+    for record in manager.records() {
+        println!("{} {}", record.name(), record.version());
+        println!("  status: {}", record.status_label());
+        if let Some(id) = plugin_id(record) {
+            println!("  id: {id}");
+        }
+        if let Some(update) = record.update_config() {
+            println!("  update: {}", update.github_repo);
+        }
+        if let Some(error) = record.load_error() {
+            println!("  error: {error}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn plugins_install(plugins_dir: &Path, names: &[String]) -> Result<()> {
+    let plugins = names
+        .iter()
+        .map(|name| {
+            augur_update::PLUGIN_CATALOG
+                .iter()
+                .find(|plugin| plugin.folder() == name || plugin.id == name)
+                .with_context(|| format!("unknown plugin '{name}'; see `augur plugins available`"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut failed = false;
+    for plugin in plugins {
+        match augur_update::install_catalog_plugin(plugin, plugins_dir) {
+            Ok(version) => println!("{}: installed {version}", plugin.name),
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: not installed: {error}", plugin.name);
+            }
+        }
+    }
+    if failed {
+        anyhow::bail!("one or more plugins were not installed");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn plugin_update_source(
+    record: &augur_runtime::ManagedPlugin,
+) -> Option<augur_update::PluginUpdateSource> {
+    let update = record.update_config()?;
+    let fallback_id = record
+        .entry_dir()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| record.name().to_owned());
+    let plugin_id = plugin_id(record).unwrap_or(fallback_id);
+    Some(augur_update::PluginUpdateSource {
+        installed_version: record.version().to_owned(),
+        github_repo: update.github_repo.clone(),
+        asset_prefix: update
+            .asset_prefix
+            .clone()
+            .unwrap_or_else(|| plugin_id.clone()),
+        token_env: update.token_env.clone(),
+        plugin_id,
+    })
+}
+
+#[cfg(feature = "self-update")]
+fn plugins_check_updates(plugins_dir: PathBuf) -> Result<()> {
+    let manager = scan_plugins(plugins_dir)?;
+    let mut configured = 0;
+    let mut failed = false;
+
+    for record in manager.records() {
+        let Some(source) = plugin_update_source(record) else {
+            continue;
+        };
+        configured += 1;
+        match augur_update::check_plugin_update(&source) {
+            Ok(augur_update::PluginUpdateStatus::UpToDate(version)) => {
+                println!("{}: up to date ({version})", record.name());
+            }
+            Ok(augur_update::PluginUpdateStatus::Available(release)) => {
+                println!(
+                    "{}: update available {} ({})",
+                    record.name(),
+                    release.version,
+                    release.notes_url
+                );
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: update check failed: {error}", record.name());
+            }
+        }
+    }
+
+    if configured == 0 {
+        println!("no installed plugins have an update source configured");
+    }
+    if failed {
+        anyhow::bail!("one or more plugin update checks failed");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+struct PendingPluginUpdate {
+    name: String,
+    plugin_dir: PathBuf,
+    library_file_name: Option<String>,
+    token_env: Option<String>,
+    release: Box<augur_update::PluginRelease>,
+}
+
+#[cfg(feature = "self-update")]
+fn plugins_update(plugins_dir: PathBuf, assume_yes: bool) -> Result<()> {
+    let manager = scan_plugins(plugins_dir)?;
+    let mut configured = 0;
+    let mut failed = false;
+    let mut pending = Vec::new();
+
+    for record in manager.records() {
+        let Some(source) = plugin_update_source(record) else {
+            continue;
+        };
+        configured += 1;
+        match augur_update::check_plugin_update(&source) {
+            Ok(augur_update::PluginUpdateStatus::UpToDate(version)) => {
+                println!("{}: up to date ({version})", record.name());
+            }
+            Ok(augur_update::PluginUpdateStatus::Available(release)) => {
+                println!(
+                    "{}: update available {} -> {} ({})",
+                    record.name(),
+                    source.installed_version,
+                    release.version,
+                    release.notes_url
+                );
+                pending.push(PendingPluginUpdate {
+                    name: record.name().to_owned(),
+                    plugin_dir: record.entry_dir().to_path_buf(),
+                    library_file_name: record.library_file_name(),
+                    token_env: source.token_env,
+                    release,
+                });
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: update check failed: {error}", record.name());
+            }
+        }
+    }
+
+    if configured == 0 {
+        println!("no installed plugins have an update source configured");
+    }
+    if pending.is_empty() {
+        if failed {
+            anyhow::bail!("one or more plugin update checks failed");
+        }
+        return Ok(());
+    }
+
+    if !assume_yes && !confirm(&format!("install {} plugin update(s) now?", pending.len()))? {
+        println!("cancelled");
+        if failed {
+            anyhow::bail!("one or more plugin update checks failed");
+        }
+        return Ok(());
+    }
+
+    // Dynamic libraries must not remain mapped while their files are replaced.
+    // Every field needed below is owned by `pending`, not borrowed from manager.
+    drop(manager);
+
+    for update in pending {
+        println!(
+            "downloading {} {} ({})…",
+            update.name, update.release.version, update.release.library_asset.name
+        );
+        let staged = match augur_update::download_and_stage_plugin(
+            &update.release,
+            update.token_env.as_deref(),
+        ) {
+            Ok(staged) => staged,
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: download failed: {error}", update.name);
+                continue;
+            }
+        };
+
+        // Applying removes the staging directory on both success and failure.
+        match augur_update::apply_staged_plugin(
+            &staged,
+            &update.plugin_dir,
+            update.library_file_name.as_deref(),
+        ) {
+            Ok(()) => println!("{}: installed {}", update.name, staged.version),
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: installation failed: {error}", update.name);
+            }
+        }
+    }
+
+    if failed {
+        anyhow::bail!("one or more plugin updates failed");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn confirm(prompt: &str) -> Result<bool> {
+    use std::io::Write as _;
+
+    print!("{prompt} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 /// Check for a newer release and, unless `check_only`, install it.
@@ -180,15 +530,9 @@ fn update(check_only: bool, assume_yes: bool) -> Result<()> {
         );
     }
 
-    if !assume_yes {
-        print!("install {} now? [y/N] ", release.version);
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            println!("cancelled");
-            return Ok(());
-        }
+    if !assume_yes && !confirm(&format!("install {} now?", release.version))? {
+        println!("cancelled");
+        return Ok(());
     }
 
     println!("downloading {}…", release.asset.name);
@@ -216,28 +560,179 @@ fn update(check_only: bool, assume_yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn status(config_path: Option<PathBuf>) -> Result<()> {
-    let cfg = load_config(config_path.as_deref())?;
-    let mut camera = Evk4Camera::open_imx636().context("failed opening EVK4")?;
-    let info = camera.device_info();
+fn default_camera_registry() -> CameraDriverRegistry {
+    let mut registry = CameraDriverRegistry::new();
+    registry.register(Box::new(augur_prophesee::PropheseeDriver));
+    registry
+}
+
+fn camera_registry_with_plugins(
+    plugins_dir: Option<PathBuf>,
+) -> Result<(CameraDriverRegistry, Option<Arc<Mutex<PluginManager>>>)> {
+    let mut registry = default_camera_registry();
+    let (plugins_dir, explicit) = match plugins_dir {
+        Some(path) => (path, true),
+        None => (default_plugins_dir(), false),
+    };
+    if explicit {
+        anyhow::ensure!(
+            plugins_dir.exists(),
+            "plugin directory does not exist: {}",
+            plugins_dir.display()
+        );
+    } else if !plugins_dir.exists() {
+        return Ok((registry, None));
+    }
+
+    let manager = match scan_plugins(plugins_dir) {
+        Ok(manager) => manager,
+        Err(error) if !explicit => {
+            eprintln!("warning: could not scan default plugin directory: {error}");
+            return Ok((registry, None));
+        }
+        Err(error) => return Err(error),
+    };
+    #[allow(clippy::arc_with_non_send_sync)]
+    // Direct CLI camera access stays on this command thread.
+    let manager = Arc::new(Mutex::new(manager));
+    for driver in augur_runtime::camera_drivers(Arc::clone(&manager)) {
+        registry.replace_or_register(driver);
+    }
+    Ok((registry, Some(manager)))
+}
+
+fn normalize_recording_output_path(mut path: PathBuf, decoded_recording: bool) -> PathBuf {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_owned);
+    let decoded_raw = decoded_recording
+        && extension
+            .as_deref()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("raw"));
+    let native_non_raw = !decoded_recording
+        && !extension
+            .as_deref()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("raw"));
+    if extension.is_none() || decoded_raw || native_non_raw {
+        path.set_extension(if decoded_recording { "es" } else { "raw" });
+    }
+    path
+}
+
+fn open_camera(
+    registry: &CameraDriverRegistry,
+    driver: Option<&str>,
+    device: Option<&str>,
+) -> Result<OpenedCamera> {
+    match (driver, device) {
+        (Some(driver_id), _) => registry
+            .open(driver_id, device)
+            .with_context(|| format!("failed opening camera on driver '{driver_id}'")),
+        (None, Some(device_id)) => {
+            if let Some(desc) = registry
+                .enumerate()
+                .into_iter()
+                .find(|d| d.device_id == device_id)
+            {
+                return registry
+                    .open(&desc.driver_id, Some(device_id))
+                    .with_context(|| {
+                        format!(
+                            "failed opening camera '{device_id}' on driver '{}'",
+                            desc.driver_id
+                        )
+                    });
+            }
+            let mut errors = Vec::new();
+            for drv in registry.drivers() {
+                match drv.open(Some(device_id)) {
+                    Ok(opened) => return Ok(opened),
+                    Err(err) => errors.push(format!("{}: {err}", drv.driver_id())),
+                }
+            }
+            anyhow::bail!(
+                "no registered camera driver matched device '{device_id}' ({})",
+                errors.join("; ")
+            )
+        }
+        (None, None) => registry.open_first().context("failed opening camera"),
+    }
+}
+
+fn devices(plugins_dir: Option<PathBuf>) -> Result<()> {
+    let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
+    println!("registered drivers:");
+    for driver in registry.drivers() {
+        let caps = driver.default_capabilities();
+        let kind = if driver.is_virtual() {
+            "virtual"
+        } else {
+            "hardware"
+        };
+        println!(
+            "  {} — {} [{}] ({}x{})",
+            driver.driver_id(),
+            driver.display_name(),
+            kind,
+            caps.geometry.width,
+            caps.geometry.height
+        );
+    }
+
+    let (descriptors, errors) = registry.enumerate_with_errors();
+    println!("detected devices ({}):", descriptors.len());
+    for desc in descriptors {
+        println!(
+            "  [{}] id={} vendor={} model={} geometry={}x{} serial={}",
+            desc.driver_id,
+            desc.device_id,
+            desc.info.vendor,
+            desc.info.model,
+            desc.capabilities.geometry.width,
+            desc.capabilities.geometry.height,
+            desc.info.serial.as_deref().unwrap_or("<none>"),
+        );
+    }
+    for (driver_id, err) in errors {
+        println!("  enumeration warning [{driver_id}]: {err}");
+    }
+    Ok(())
+}
+
+fn status(
+    config_path: Option<PathBuf>,
+    plugins_dir: Option<PathBuf>,
+    driver: Option<String>,
+    device: Option<String>,
+) -> Result<()> {
+    let file_config = read_given_config(config_path.as_deref())?;
+    let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
+    let mut camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
+    let info = camera.device_info().clone();
+    let caps = camera.capabilities().clone();
 
     println!(
-        "[{} / {}]",
+        "[{} / {}] (driver: {})",
         info.model,
-        info.compatible.as_deref().unwrap_or_default()
+        info.compatible.as_deref().unwrap_or_default(),
+        camera.descriptor.driver_id
     );
     println!("vendor: {}", info.vendor);
+    println!("geometry: {}x{}", caps.geometry.width, caps.geometry.height);
     if let Some(serial) = info.serial {
         println!("serial: {serial}");
     }
     if let Some(fw) = info.firmware {
         println!("firmware: {fw}");
     }
+    // What a recording with these arguments would use.
+    let cfg = file_config.unwrap_or_else(|| CameraConfig::for_capabilities(&caps));
     println!(
         "ROI: x={} y={} w={} h={}",
         cfg.roi.x, cfg.roi.y, cfg.roi.width, cfg.roi.height
     );
-    println!("DEM masked pixels: {}", cfg.pixel_mask.masked_pixels.len());
+    println!("masked pixels: {}", cfg.pixel_mask.masked_pixels.len());
     println!(
         "filters: STC={} trail={}",
         cfg.digital_filter.stc_enabled, cfg.digital_filter.trail_enabled
@@ -252,7 +747,22 @@ fn status(config_path: Option<PathBuf>) -> Result<()> {
 /// sensor. `status` deliberately does not apply the config file, so the bias
 /// codes below are whatever the device currently holds — after a fresh open
 /// that is the factory trim.
-fn print_sensor_readback(camera: &mut impl EventCamera) {
+fn format_bias_readback(readback: &BiasReadback, specs: &[BiasParameterSpec]) -> String {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            readback
+                .code_by_key(&spec.key)
+                .map(|(current, factory_default)| {
+                    format!("{}={}/{}", spec.key, current, factory_default)
+                })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn print_sensor_readback(camera: &mut OpenedCamera) {
+    let bias_specs = camera.capabilities().parameters.biases.clone();
     let monitoring = match camera.read_monitoring() {
         Ok(monitoring) => monitoring,
         Err(err) => {
@@ -275,43 +785,61 @@ fn print_sensor_readback(camera: &mut impl EventCamera) {
         None => println!("  die temperature: no measurement"),
     }
     if let Some(biases) = monitoring.biases {
-        println!(
-            "  bias codes (abs/factory): diff_on={}/{} diff_off={}/{} fo={}/{} hpf={}/{} refr={}/{}",
-            biases.current.diff_on,
-            biases.factory_default.diff_on,
-            biases.current.diff_off,
-            biases.factory_default.diff_off,
-            biases.current.fo,
-            biases.factory_default.fo,
-            biases.current.hpf,
-            biases.factory_default.hpf,
-            biases.current.refr,
-            biases.factory_default.refr,
-        );
+        let formatted = format_bias_readback(&biases, &bias_specs);
+        if !formatted.is_empty() {
+            println!("  bias codes (abs/factory): {formatted}");
+        }
     }
 }
 
 fn record(
     output: PathBuf,
     config_path: Option<PathBuf>,
+    plugins_dir: Option<PathBuf>,
+    driver: Option<String>,
+    device: Option<String>,
     duration_s: Option<u64>,
     annotations: RecordingAnnotations,
 ) -> Result<()> {
-    let cfg = load_config(config_path.as_deref())?;
+    let file_config = read_given_config(config_path.as_deref())?;
+    let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
+    let camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
+    let cfg = match file_config {
+        Some(config) => config,
+        None => CameraConfig::for_capabilities(camera.capabilities()),
+    };
+    camera
+        .capabilities()
+        .validate_config(&cfg)
+        .context("camera configuration failed capability validation")?;
 
-    let camera = Evk4Camera::open_imx636().context("failed opening EVK4")?;
-    let info = camera.device_info();
+    let info = camera.device_info().clone();
+    let geometry = camera.capabilities().geometry;
+    let output = normalize_recording_output_path(
+        output,
+        matches!(&camera.stream, CameraStream::DecodedBatches { .. }),
+    );
     println!(
-        "[{} / {}]",
+        "[{} / {}] (driver: {})",
         info.model,
-        info.compatible.as_deref().unwrap_or_default()
+        info.compatible.as_deref().unwrap_or_default(),
+        camera.descriptor.driver_id
     );
     println!("Recording -> {}", output.display());
 
-    let mut options = PipelineOptions::new(&output);
-    options.metadata =
-        Some(RecordingMetadata::from_context(&info, &cfg).with_annotations(annotations));
-    let controller = spawn_pipeline(camera, Evt3CorePreviewDecoder::default(), cfg, options)
+    let driver_id = camera.descriptor.driver_id.clone();
+    let source_is_virtual = registry
+        .driver(&driver_id)
+        .with_context(|| format!("opened camera returned unregistered driver '{driver_id}'"))?
+        .is_virtual();
+    let mut options = PipelineOptions::for_recording(&output, geometry);
+    options.metadata = Some(
+        RecordingMetadata::from_context(&info, &cfg)
+            .with_annotations(annotations)
+            .with_driver_provenance(driver_id, source_is_virtual),
+    );
+    let controller = camera
+        .spawn_pipeline(cfg, options)
         .context("failed starting streaming pipeline")?;
 
     let running = Arc::new(AtomicBool::new(true));
@@ -325,20 +853,25 @@ fn record(
 
     let start = Instant::now();
     let mut fatal_error = None;
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::Relaxed) && !controller.is_stopped() {
         thread::sleep(Duration::from_secs(1));
         if let Some(err) = controller.try_recv_error() {
             fatal_error = Some(err);
             break;
         }
+        if controller.is_stopped() {
+            break;
+        }
 
         let stats = controller.stats_snapshot();
         println!(
-            "  {:.1} Mev/s | {:.1} MB/s | {} elapsed | {:.2} GB written",
+            "  {:.1} Mev/s | {:.1} MB/s | {} elapsed | {:.2} GB written | writer p95/p99 {:.3}/{:.3} ms",
             stats.mev_per_s,
             stats.mb_per_s,
             fmt_elapsed(stats.elapsed_s),
-            stats.bytes_total as f64 / (1024.0 * 1024.0 * 1024.0)
+            stats.bytes_total as f64 / (1024.0 * 1024.0 * 1024.0),
+            stats.disk_write_p95_us as f64 / 1_000.0,
+            stats.disk_write_p99_us as f64 / 1_000.0,
         );
 
         if let Some(max_s) = duration_s {
@@ -348,22 +881,35 @@ fn record(
         }
     }
 
-    let final_stats = controller.stats_snapshot();
-    controller.shutdown().context("pipeline shutdown failed")?;
+    let shutdown_started = Instant::now();
+    let final_stats = controller
+        .shutdown_with_stats()
+        .context("pipeline shutdown failed")?;
+    println!(
+        "Final: {} bytes | disk queue high-water {} | pool starvation {} (max {:.3} ms) | writer p95/p99 {:.3}/{:.3} ms | stop drain {} packets | shutdown {:.3} ms",
+        final_stats.bytes_total,
+        final_stats.disk_queue_high_water,
+        final_stats.raw_pool_starvation_events,
+        final_stats.raw_pool_starvation_max_us as f64 / 1_000.0,
+        final_stats.disk_write_p95_us as f64 / 1_000.0,
+        final_stats.disk_write_p99_us as f64 / 1_000.0,
+        final_stats.stop_drain_packets,
+        shutdown_started.elapsed().as_secs_f64() * 1_000.0,
+    );
     if let Some(err) = fatal_error {
         anyhow::bail!("pipeline failed: {err}");
     }
     if final_stats.recording_may_have_gaps() {
         eprintln!(
             "WARNING: the recording path stalled {} time(s) (longest {:.1} ms, total {:.1} ms). \
-             The camera FIFO overflows while the host cannot accept data, so this file may \
+             Prolonged stalls can overflow the camera FIFO, so this file may \
              contain event gaps.",
             final_stats.raw_pool_starvation_events,
             final_stats.raw_pool_starvation_max_us as f64 / 1_000.0,
             final_stats.raw_pool_starvation_us as f64 / 1_000.0,
         );
     } else {
-        println!("Recording path never stalled; no host-side event loss.");
+        println!("No host buffer starvation observed.");
     }
     println!("Stopped.");
     Ok(())
@@ -423,11 +969,20 @@ fn analyze(
     )
     .map_err(anyhow::Error::msg)?;
 
+    for warning in &summary.warnings {
+        eprintln!("WARNING [{}] {}", warning.source, warning.message);
+    }
     println!(
         "Done. Processed {} window(s), exported {} file(s).",
         summary.processed_windows,
         summary.exported_files.len()
     );
+    if let Some(stats) = summary.raw_read_stats {
+        println!(
+            "RAW input: {} decoded bytes in {} blocks.",
+            stats.decoded_bytes, stats.decoded_blocks
+        );
+    }
     for path in summary.exported_files {
         println!("  {}", path.display());
     }
@@ -442,16 +997,18 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
             println!("{encoded}");
         }
         ConfigCommand::SetBias { key, value, config } => {
-            let path = config.unwrap_or_else(default_config_path);
-            let mut cfg = load_config(Some(&path))?;
-            match key.as_str() {
-                "diff_on" => cfg.biases.diff_on = value,
-                "diff_off" => cfg.biases.diff_off = value,
-                "fo" => cfg.biases.fo = value,
-                "hpf" => cfg.biases.hpf = value,
-                "refr" => cfg.biases.refr = value,
-                other => anyhow::bail!("unknown bias key '{other}'"),
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                anyhow::bail!(
+                    "invalid bias key '{key}': expected non-empty ASCII alphanumeric, '_' or '-'"
+                );
             }
+            let path = config.unwrap_or_else(default_config_path);
+            let mut cfg = load_or_create_config(&path)?;
+            cfg.biases.set(&key, value);
             cfg.save_to_path(&path)?;
             println!("updated {} in {}", key, path.display());
         }
@@ -463,22 +1020,22 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
             config,
         } => {
             let path = config.unwrap_or_else(default_config_path);
-            let mut cfg = load_config(Some(&path))?;
+            let mut cfg = load_or_create_config(&path)?;
             cfg.roi = RoiConfig {
                 x,
                 y,
                 width,
                 height,
             };
-            cfg.validate(1280, 720)?;
+            cfg.validate(cfg.global.sensor_width, cfg.global.sensor_height)?;
             cfg.save_to_path(&path)?;
             println!("updated ROI in {}", path.display());
         }
         ConfigCommand::SetMask { x, y, config } => {
             let path = config.unwrap_or_else(default_config_path);
-            let mut cfg = load_config(Some(&path))?;
+            let mut cfg = load_or_create_config(&path)?;
             cfg.pixel_mask.masked_pixels.push((x, y));
-            cfg.validate(1280, 720)?;
+            cfg.validate(cfg.global.sensor_width, cfg.global.sensor_height)?;
             cfg.save_to_path(&path)?;
             println!("added masked pixel ({x},{y}) in {}", path.display());
         }
@@ -488,11 +1045,36 @@ fn config_cmd(cmd: ConfigCommand) -> Result<()> {
 
 fn load_config(path: Option<&Path>) -> Result<CameraConfig> {
     match path {
-        Some(path) if path.exists() => {
-            CameraConfig::load_from_path(path).context("failed reading config TOML")
-        }
-        _ => Ok(CameraConfig::default()),
+        Some(path) => load_or_create_config(path),
+        None => Ok(new_config()),
     }
+}
+
+/// The settings of a `--config` argument. A path that does not exist is an
+/// error: recording with other settings than the ones asked for is worse than
+/// not recording.
+fn read_given_config(path: Option<&Path>) -> Result<Option<CameraConfig>> {
+    path.map(|path| {
+        CameraConfig::load_from_path(path)
+            .with_context(|| format!("failed reading config {}", path.display()))
+    })
+    .transpose()
+}
+
+/// The settings in `path`, or those a new file starts with.
+fn load_or_create_config(path: &Path) -> Result<CameraConfig> {
+    if path.exists() {
+        CameraConfig::load_from_path(path).context("failed reading config TOML")
+    } else {
+        Ok(new_config())
+    }
+}
+
+/// Settings for the built-in camera driver. `CameraConfig::default()` is
+/// 640x480 for want of a camera, and a file written from it made later
+/// recordings keep only that corner of a larger sensor.
+fn new_config() -> CameraConfig {
+    CameraConfig::for_capabilities(&default_camera_registry().default_capabilities())
 }
 
 fn default_config_path() -> PathBuf {
@@ -505,4 +1087,208 @@ fn fmt_elapsed(seconds: f64) -> String {
     let m = (total % 3600) / 60;
     let s = total % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_plugins_test_dir() -> PathBuf {
+        // Parallel tests can read the same clock value.
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .expect("system clock is valid")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "augur-cli-plugins-test-{}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn a_new_config_file_covers_the_whole_sensor() {
+        let directory = unique_plugins_test_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("new.toml");
+        config_cmd(ConfigCommand::SetBias {
+            key: "diff_on".into(),
+            value: 10,
+            config: Some(path.clone()),
+        })
+        .unwrap();
+        let written = CameraConfig::load_from_path(&path).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let geometry = default_camera_registry().default_capabilities().geometry;
+        assert_eq!(written.biases.diff_on, 10);
+        assert_eq!(
+            written.roi,
+            RoiConfig::full_frame_for(geometry.width, geometry.height)
+        );
+        assert_eq!(written.global.sensor_width, geometry.width);
+    }
+
+    #[test]
+    fn a_mistyped_config_path_is_an_error() {
+        assert!(read_given_config(None).unwrap().is_none());
+        assert!(read_given_config(Some(Path::new("/nonexistent/augur.toml"))).is_err());
+    }
+
+    #[test]
+    fn devices_parses_plugins_dir() {
+        let cli =
+            Cli::try_parse_from(["augur", "devices", "--plugins-dir", "/tmp/example-plugins"])
+                .unwrap();
+        match cli.cmd {
+            Command::Devices { plugins_dir } => {
+                assert_eq!(plugins_dir, Some(PathBuf::from("/tmp/example-plugins")));
+            }
+            other => panic!("expected devices command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_parses_plugins_dir_with_camera_options() {
+        let cli = Cli::try_parse_from([
+            "augur",
+            "status",
+            "--driver",
+            "simulated",
+            "--plugins-dir",
+            "/tmp/example-plugins",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Command::Status {
+                plugins_dir,
+                driver,
+                device,
+                ..
+            } => {
+                assert_eq!(plugins_dir, Some(PathBuf::from("/tmp/example-plugins")));
+                assert_eq!(driver.as_deref(), Some("simulated"));
+                assert_eq!(device, None);
+            }
+            other => panic!("expected status command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_parses_plugins_dir_with_recording_options() {
+        let cli = Cli::try_parse_from([
+            "augur",
+            "record",
+            "capture.es",
+            "--duration-s",
+            "5",
+            "--plugins-dir",
+            "/tmp/example-plugins",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Command::Record {
+                output,
+                plugins_dir,
+                duration_s,
+                ..
+            } => {
+                assert_eq!(output, PathBuf::from("capture.es"));
+                assert_eq!(plugins_dir, Some(PathBuf::from("/tmp/example-plugins")));
+                assert_eq!(duration_s, Some(5));
+            }
+            other => panic!("expected record command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plugin_registry_requires_explicit_directory_and_accepts_an_empty_one() {
+        let directory = unique_plugins_test_dir();
+        assert!(camera_registry_with_plugins(Some(directory.clone())).is_err());
+
+        std::fs::create_dir_all(&directory).unwrap();
+        let (registry, manager) = camera_registry_with_plugins(Some(directory.clone())).unwrap();
+        assert!(manager.is_some());
+        assert!(registry.driver("prophesee-evk4").is_some());
+        assert!(registry.driver("simulated").is_none());
+        assert!(!registry.driver("prophesee-evk4").unwrap().is_virtual());
+
+        drop(registry);
+        drop(manager);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recording_path_defaults_match_stream_kind_and_preserve_decoded_formats() {
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.raw"), true),
+            PathBuf::from("capture.es")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture"), true),
+            PathBuf::from("capture.es")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.es"), true),
+            PathBuf::from("capture.es")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.dat"), true),
+            PathBuf::from("capture.dat")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture"), false),
+            PathBuf::from("capture.raw")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.raw"), false),
+            PathBuf::from("capture.raw")
+        );
+        assert_eq!(
+            normalize_recording_output_path(PathBuf::from("capture.RAW"), false),
+            PathBuf::from("capture.RAW")
+        );
+        for requested in [
+            "capture.es",
+            "capture.dat",
+            "capture.ES",
+            "capture.DAT",
+            "capture.aedat4",
+            "capture.csv",
+            "capture.h5",
+            "capture.unknown",
+        ] {
+            assert_eq!(
+                normalize_recording_output_path(PathBuf::from(requested), false),
+                PathBuf::from("capture.raw"),
+                "native packet bytes must not use a decoded-format extension"
+            );
+        }
+    }
+
+    #[test]
+    fn bias_readback_formatting_uses_declared_generic_keys_only() {
+        let spec = |key: &str| BiasParameterSpec {
+            key: key.into(),
+            label: key.into(),
+            description: String::new(),
+            min: -50,
+            max: 50,
+            default_offset: 0,
+            monitored_quantity: Some("code".into()),
+        };
+        let mut readback = BiasReadback::default();
+        readback.additional.insert("gain".into(), (201, 177));
+        readback.current.diff_on = 99;
+
+        assert_eq!(
+            format_bias_readback(&readback, &[spec("gain")]),
+            "gain=201/177"
+        );
+        assert_eq!(format_bias_readback(&readback, &[]), "");
+        assert_eq!(
+            format_bias_readback(&readback, &[spec("diff_on"), spec("gain")]),
+            "diff_on=99/0 gain=201/177"
+        );
+    }
 }

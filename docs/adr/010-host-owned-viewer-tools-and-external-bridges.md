@@ -2,7 +2,11 @@
 
 ## Status
 
-Accepted
+Accepted. Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md):
+the **Decision** to keep external preview bridges host-owned, and the bundled
+ImageJ bridge/JAR details and related consequences, are historical. Host-owned
+viewer tools remain in `augur-gui`; ImageJ/Fiji streaming now belongs to an
+external ABI v7 plugin. The original design is retained below as history.
 
 ## Context
 

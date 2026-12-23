@@ -52,7 +52,7 @@ Plugins opt in additively. Missing metadata falls back to prior behavior.
   declared span does not overlap the current frame's `[window_start_us, window_end_us]`. Rows
   without provenance are still shown, preserving behavior for plugins that have not opted in.
   See `retain_rows_in_frame_span` in `augur-gui/src/investigation.rs`.
-- **Relation-driven 3D emphasis** — selecting a localization, rejected fit, or other derived row
+- **Relation-driven 3D emphasis** — selecting a measurement, rejected result, or other derived row
   resolves through declared `HostDatasetRelation`s until the host reaches accepted-event rows with
   stable event identities. The 3D raw-event layer then brightens exactly those contributing events
   instead of relying on a `(timestamp, x, y)` coincidence guess.
@@ -61,9 +61,9 @@ Plugins opt in additively. Missing metadata falls back to prior behavior.
 
 ## Parity
 
-The EVE fitting and postproc plugins re-export the same `TableSchema` registry builder for
-`current_localizations`; a runtime test in `evesmlm-postproc` asserts JSON-serialized
-descriptor equality across the two plugins to catch accidental divergence.
+Providers that intentionally share a dataset ID must publish identical descriptors.
+Plugin projects can reuse a schema builder and compare serialized descriptors to catch
+accidental divergence; the host applies the same equality check to every provider.
 
 ## Code References
 
@@ -73,8 +73,6 @@ descriptor equality across the two plugins to catch accidental divergence.
 | `augur-gui/src/host_views.rs` | `format_cell_value`, `render_summary_card`, `render_linked_table_view`, `TableWindowViewportData` |
 | `augur-gui/src/investigation.rs` | `TablePageSize`, `InvestigationTableViewState`, `row_key_for_row` |
 | `augur-gui/src/app.rs` | `maybe_auto_seek_to_row`, table-window branches wiring auto-seek and pagination |
-| `augur-plugins/plugins/evesmlm-fitting/src/lib.rs` | Declares provenance + display metadata for `current_localizations` and `rejected_fits` |
-| `augur-plugins/plugins/evesmlm-postproc/src/lib.rs` | Descriptor parity test |
 
 ## Related
 

@@ -49,3 +49,7 @@ Name files as `docs/adr/<nnn>-<slug>.md` and keep this index updated.
 - [ADR 034: A Crash Leaves Evidence, And The Two Kinds Are Told Apart](./034-crash-visibility.md)
 - [ADR 035: Preview Compute Dispatches Are Sized Against The Device's Limit](./035-preview-dispatch-grid.md)
 - [ADR 037: Host-Owned Camera Profiles And Plugin Configuration Sessions](./037-host-owned-camera-profiles-and-plugin-configuration-sessions.md)
+- [ADR 038: Bounded Analysis, Replay Storage, and Retained Rendering](./038-bounded-analysis-and-replay-performance.md)
+- [ADR 039: Preserve Decoder-Native Stream Timestamps](./039-native-stream-timestamps.md)
+- [ADR 040: v3.0 Generic Neuromorphic Architecture & Ecosystem Alignment](./040-v3-generic-neuromorphic-architecture.md)
+- [ADR 041: Plugin Catalog And External Hot-Pixel Detection](./041-plugin-catalog-and-external-hot-pixel-detection.md)

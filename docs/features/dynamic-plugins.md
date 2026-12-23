@@ -2,7 +2,7 @@
 
 ## Goal
 
-Allow plugin authors to build a `cdylib`, copy it into the user plugin directory, and load or reload it in `augur-gui` without recompiling the host application.
+Allow plugin authors to build a `cdylib`, copy it with a manifest into the user plugin directory, and load, reload, or update it without recompiling AugurRS. AugurRS v3.0 expects **Plugin ABI v7** (`PLUGIN_ABI_VERSION = 7`).
 
 ## Plugin Directory
 
@@ -12,7 +12,7 @@ The default plugin directory is:
 ~/.augur/plugins/
 ```
 
-Each plugin gets its own subdirectory:
+Each plugin gets its own immediate subdirectory:
 
 ```text
 ~/.augur/plugins/
@@ -21,20 +21,19 @@ Each plugin gets its own subdirectory:
     libaugur_plugin_example.dylib   # macOS
 ```
 
-Library extensions vary by platform:
+Library extensions are `.dylib` on macOS, `.so` on Linux, and `.dll` on Windows. On Windows, the default root is derived from `USERPROFILE`, with `HOMEDRIVE` plus `HOMEPATH` as a fallback.
 
-- macOS: `.dylib`
-- Linux: `.so`
-- Windows: `.dll`
+The standalone [plugin repository template](../../templates/plugin-repo/README.md) is the quickest way to create an ABI v7 plugin and its release workflow. Plugin source, domain documentation, and distribution remain in that independent repository.
 
 ## Manifest
 
-Each plugin directory must contain a `plugin.toml`:
+Every plugin directory must contain a top-level `plugin.toml`, not a `[plugin]` section:
 
 ```toml
-id = "example.plugin"
+id = "org.example.plugin"
 name = "Example Plugin"
 version = "0.2.0"
+min_augur_version = "3.0.0"
 description = "Demonstrates the runtime plugin manifest format."
 domain = "general"
 library = "augur_plugin_example"
@@ -44,89 +43,114 @@ host_commands = [
   "apply_camera_configuration",
   "restore_camera_configuration",
 ]
-```
 
-Fields:
+[update]
+github_repo = "your-org/your-augur-plugins"
+asset_prefix = "augur_plugin_example"
+token_env = "AUGUR_PLUGIN_GITHUB_TOKEN"
+```
 
 | Field | Required | Description |
 |---|---|---|
-| `id` | for control plane | Stable, unique routing identity. Lowercase ASCII letters/digits plus `.`, `-`, `_`. |
-| `name` | yes | Display name shown in the Plugin Manager |
-| `version` | yes | Semantic version string |
-| `description` | yes | One-line summary |
-| `domain` | yes | Category tag (e.g. `general`, `analysis`, `vision`, `robotics`) |
-| `library` | no | Base name of the dynamic library, **without** the `lib` prefix and without the platform extension (`.dylib`, `.so`, `.dll`). If omitted, the loader auto-discovers a single library file in the directory. |
-| `host_commands` | no | Closed host-operation verbs the plugin may request: `start_recording`, `stop_recording`, `apply_camera_configuration`, and `restore_camera_configuration`. Omitted means no host-command capability. |
+| `id` | for control plane | Stable, unique routing and dependency identity. It starts with a lowercase ASCII letter or digit and otherwise uses lowercase ASCII letters, digits, `.`, `-`, and `_`. |
+| `name` | yes | Display name shown in the Plugin Manager. |
+| `version` | yes | Semantic version used for compatibility information and update comparison. |
+| `min_augur_version` | no | Oldest compatible Augur release. The runtime rejects a newer requirement before opening the library. |
+| `description` | no | One-line summary shown by the host. |
+| `domain` | no | Category tag; the manager displays `-` when omitted. |
+| `library` | no | Library file or base name. If omitted or unresolved, the loader auto-discovers exactly one library with the current platform extension. |
+| `host_commands` | no | Closed allowlist of host-operation verbs: `start_recording`, `stop_recording`, `apply_camera_configuration`, `restore_camera_configuration`, and `add_to_pixel_mask`. The default is empty. GUI consent and execution checks still apply. |
+| `update` | no | `[update]` table with required `github_repo` and optional `asset_prefix` / `token_env`. Omission disables update checks for this plugin, not loading. |
 
-For example, `library = "augur_plugin_example"` resolves to `libaugur_plugin_example.dylib` on macOS, `libaugur_plugin_example.so` on Linux, and `augur_plugin_example.dll` on Windows.
+For `library = "augur_plugin_example"`, the loader tries `augur_plugin_example.<ext>` and `libaugur_plugin_example.<ext>`. A value already ending in the platform extension is also accepted. If auto-discovery finds multiple candidate libraries, specify `library` explicitly.
+
+See [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) for asset naming, private repositories, checksum verification, and the GUI/CLI update workflows.
+
+## Loading And Instance Ownership
+
+At startup or rescan, `PluginManager::scan_and_load`:
+
+1. reads each immediate plugin subdirectory;
+2. parses and validates its manifest;
+3. resolves the dynamic library;
+4. loads `augur_plugin_vtable` through `libloading`;
+5. validates `PluginVTable::vtable_size`, `PluginVTable::abi_version`, and the optional `PluginControlVTable`; and
+6. creates one runtime-owned instance and caches its declarative metadata.
+
+Each `DynPlugin` owns its instance and dynamic library. In the GUI, the `LiveAnalysisWorker` owns the `PluginManager`; the GUI sends lifecycle, enablement, settings, and action commands and receives descriptors and result snapshots. There is no separate `UiMirror`, `PluginRuntimeRole`, or `LivePluginStateSnapshot`. Offline analysis creates separate instances for its own deterministic run.
+
+`ManagedPlugin` owns the `enabled` flag. Newly discovered plugins start disabled; a successful rescan preserves enablement by plugin directory. Disabling sends `PluginDiscontinuity::Disabled` without destroying the instance. Unload disables and drops it. Reload replaces the instance and preserves the previous enabled state only when the new library loads successfully.
+
+Load failures are recorded per plugin instead of aborting the application. They also appear in the notices line at the bottom of the analysis panel, so an unavailable plugin cannot be hidden by an otherwise clean session.
 
 ## Plugin Manager Workflow
 
-The GUI exposes a dedicated Plugin Manager window:
+Open **Plugins → Plugin Manager…**. The menu and window provide:
 
-- **Show Plugin Manager** opens the table of discovered plugins
-- **Scan for New Plugins** rescans the plugin directory
-- **Reload** unloads and reloads one plugin instance
-- **Open Plugins Folder** opens `~/.augur/plugins/` in the OS file browser
+- **Scan for New Plugins** to rescan the plugin directory;
+- **Reload** to unload and reload one plugin;
+- **Open Plugins Folder** to open the installation root in the OS file browser;
+- per-plugin **Enabled** controls; and
+- **Check Plugin Updates** plus a per-plugin **Update** action for configured release feeds.
 
-Load failures are recorded per plugin instead of aborting the app.
+Update installation has a stricter lifecycle than manual reload/rescan: it waits for `AppMode::Idle`, no running analysis, and no active camera-configuration workflow, then waits for worker confirmation that the library is unloaded before replacing it. See the [auto-update guide](./plugin-auto-update.md).
 
-They are **also** surfaced in the analysis panel's `Status & warnings` section, one row per failed
-plugin (`<name> · not loaded: <error>`), and counted in that section's badge. A plugin that never
-loaded is a capability the session does not have, so "All clear" must not be able to hide one — see
-ADR 033.
+The corresponding CLI inspection and update commands are:
 
-The loader validates both the exported `PluginVTable` size and the explicit ABI version before it
-calls any plugin function pointers. A stale plugin now shows up as a normal load error in the
-Plugin Manager instead of crashing AugurRS during startup.
+```bash
+augur plugins list
+augur plugins check-updates
+augur plugins update
+augur plugins update --yes
+```
 
-The loader and FFI callback bridges live in `augur-runtime`. `augur-gui` keeps a
-GUI-side plugin manager for settings and status, while live analysis uses a
-worker-owned plugin manager loaded from the same plugin directory.
+`--plugins-dir <DIR>` can be placed after `plugins` and before the subcommand to use a non-default installation root. The two update subcommands are available with the default `self-update` feature.
 
-## Runtime Plugin Sources
+## Installing An Independent Plugin
 
-The companion [augur-plugins](https://github.com/muthmann/augur-plugins) repository hosts the plugin template, authoring docs, and community plugin implementations. Build a plugin there (or start from the template), then copy its `plugin.toml` plus release library into `~/.augur/plugins/<plugin-name>/`.
+1. Build the plugin in `--release` mode against an ABI v7-compatible `augur-plugin-api` and host release.
+2. Create `~/.augur/plugins/<plugin-name>/`.
+3. Copy its `plugin.toml` and the platform library into that directory.
+4. Restart AugurRS or choose **Plugins → Scan for New Plugins**.
+5. Enable the plugin in the Plugin Manager or Analysis menu.
+
+The host requires only the manifest and library contract. No plugin registration code or host recompilation is needed.
 
 ## Troubleshooting
 
-### "missing field `name`"
+### `missing field name`
 
-The `plugin.toml` uses the deprecated `[plugin]` section format:
+The manifest uses the deprecated wrapper:
 
 ```toml
 [plugin]
 name = "..."
 ```
 
-Update it to top-level fields as shown in the Manifest section above.
+Move `name`, `version`, and the other manifest keys to the top level.
 
-### "no .dylib / .so / .dll found"
+### `no .dylib / .so / .dll library found`
 
-A source folder was copied instead of the built library. Build in `--release` mode first, then copy the generated dynamic library.
+A source directory was copied without a built library, the library is for another platform, or `library` does not resolve. Build in release mode and copy the generated dynamic library into the same directory as `plugin.toml`.
 
-### "loading symbol augur_plugin_vtable failed"
+### `multiple … libraries found`
 
-The library was built against a different version of the plugin API. Rebuild it against the current `augur-plugin-api` release before loading it into this host.
+Auto-discovery found more than one library for the current platform. Remove stale versions or set `library` to the intended file/base name. The GUI updater likewise requires exactly one installed library before it can preserve its filename safely.
 
-### "plugin ABI mismatch"
+### `loading symbol augur_plugin_vtable failed`
 
-The plugin was compiled against an older `augur-plugin-api` layout whose vtable size may still look
-compatible by coincidence. Rebuild the plugin against the current host release, then replace the
-old library in `~/.augur/plugins/<plugin-name>/`.
+The library does not export the ABI entry point. Export it with `augur_plugin_api::export_plugin!(PluginType)`, or with `export_control_plugin!` when the type also implements `ControlPlugin`.
 
-The current host expects ABI v6. It adds explicit runtime roles and the
-frame-independent semantic service/host-command control plane. Rebuild every
-runtime plugin after upgrading the host.
+### `plugin ABI mismatch`
+
+The plugin was compiled against another vtable layout or ABI version. ABI v7 removes the old UI mirror/runtime-role model, unifies marker output and `Plugin::on_action`, uses manifest-ID DAG dependencies and binary dataset framing, and adds `PluginVTable::control_vtable` for the optional control extension. Rebuild every pre-v7 plugin against the current API; do not copy an ABI v6 library into a v3.0 host.
 
 ## Why C FFI + `libloading`
 
-The plugin surface is intentionally small:
+The ABI boundary explicitly covers frame input, marker/warning output, settings/status, context publish/get, host actions, declarative host views and binary datasets, and the optional control vtable. A hand-rolled C ABI keeps that boundary versioned and testable without imposing a plugin-specific UI or domain framework on the host.
 
-- frame input
-- overlay/warning output
-- settings schema
-- status entries
-- context publish/get
+Related documents:
 
-That made a hand-rolled C ABI simpler than a heavier cross-library abstraction layer while still keeping the boundary explicit and testable.
+- [Plugin Authoring Guide](./plugin-authoring-guide.md)
+- [Plugin Service Control Plane](./plugin-service-control-plane.md)
+- [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md)

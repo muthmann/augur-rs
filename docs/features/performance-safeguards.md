@@ -9,7 +9,7 @@ The live GUI and replay preview are intentionally lossy so the recording path ca
 - The output file and EVT3 header are prepared before the camera starts streaming. If file creation or header writing fails, the pipeline now fails fast instead of starting capture and erroring asynchronously later.
 - Once the USB reader has accepted a packet, shutdown now keeps trying to enqueue that packet to the disk writer instead of discarding it when stop and backpressure overlap.
 - The disk writer thread drains its queue until the USB reader hangs up the channel, never on the stop flag. Exiting on the stop flag raced the USB reader's final packet (a bulk read can complete just after stop is requested) and silently dropped the tail of the recording. A regression test (`disk_writer_persists_packet_accepted_after_stop_request`) pins this.
-- The in-flight budget between the USB reader and the disk writer (`RAW_BUFFER_POOL_CAPACITY` / `DISK_QUEUE_CAPACITY`) is 256 × 64 KiB = 16 MiB. This budget is what rides out disk-write hiccups: once the pool is empty the USB reader stops reading and the camera-side FIFO overflows, which shows up as a hard multi-millisecond gap in the recording. The previous 8-buffer (512 KiB) budget only covered ~2.5 ms at EVK4 peak ingress — less than a single 4 MiB `BufWriter` flush on a slow disk. The path stays bounded and explicit; only the bound grew.
+- The in-flight budget between the USB reader and the disk writer (`RAW_BUFFER_POOL_CAPACITY` / `DISK_QUEUE_CAPACITY`) is 256 × 64 KiB = 16 MiB. This budget is what rides out disk-write hiccups: once the pool is empty the USB reader waits for storage, and sustained pressure can overflow the camera FIFO. Host stall counters identify this risk but cannot establish all device-side loss. The previous 8-buffer (512 KiB) budget only covered ~2.5 ms at EVK4 peak ingress — less than a single 4 MiB `BufWriter` flush on a slow disk. The path stays bounded and explicit; only the bound grew.
 - The USB reader does not scan every packet to estimate event counts. Ingress bytes remain authoritative on the capture path, while decoded-event stats are measured on the lossy preview side.
 - Camera control and stream reads now run on separate threads for split-capable cameras (EVK4): sensor reconfiguration (USB control transfers) executes on a dedicated control thread while the stream thread keeps reading, so applying settings during a recording no longer pauses reads or overflows the device FIFO (see ADR 023). A regression test (`split_camera_keeps_reading_during_runtime_reconfigure`) pins this.
 - The GUI asks for confirmation before applying settings during an active recording, because the reconfigure itself (bias/ROI/filter changes and a brief sensor disturbance) is still part of the recorded data even though the stream stays gap-free.
@@ -76,6 +76,30 @@ The live GUI and replay preview are intentionally lossy so the recording path ca
 - Point-cloud window recomputes now visit ring events in place (one lock, zero copies) instead of allocating two vectors per retained frame per recompute, and pre-reserve the output from the retained frame counts.
 - The wgpu 3D point renderer fills a persistent instance staging buffer in one pass (no per-frame vec pairs), packs colors as `Unorm8x4` (24-byte instances instead of 36), and picks hover/click points directly from the scene instead of materializing a parallel prepared-point list.
 - The 3D pipeline no longer writes depth for alpha-blended point sprites: a nearby faint (de-emphasised) point previously occluded brighter points drawn later, punching see-through holes in the cloud.
+
+## Bounded Analysis and Replay
+
+The 2026-10-21 implementation of the [performance review](../performance-literature-review.md)
+adds forward-only offline RAW traversal, buffered binary reads, bounded decoded
+file caching, analysis admission/result bounds and call-scoped history borrowing.
+See [ADR 038](../adr/038-bounded-analysis-and-replay-performance.md) for memory,
+lifetime and compatibility contracts, and [measurements](../performance-results.md)
+for the per-task comparison and reproduction commands.
+
+Count previews avoid synchronous histogram readback. GPU-owned surfaces retain
+the last valid asynchronous result. Unchanged 3D scenes retain CPU data and GPU
+instances; camera movement updates uniforms. Dataset changes request repaint
+from the worker, while the separate camera-less plugin service tick remains.
+
+Writer diagnostics retain bounded p95/p99 samples of host buffered writes.
+`PipelineController::shutdown_with_stats` returns a final snapshot after drain
+and flush; the CLI reports these final counters and shutdown latency. Ingress
+bytes include packets recovered during the stop drain. Host counters do not
+prove that the camera itself delivered every event.
+
+Offline accumulation keeps the total pixel plane and all plugin-visible event,
+trigger and count data. ON/OFF image planes and histogram caches are preview
+products and are not built for offline plugin passes.
 
 ## Operational Implications
 

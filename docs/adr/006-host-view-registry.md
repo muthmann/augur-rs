@@ -50,4 +50,4 @@ Rejected because it would keep coupling the host shell to one analysis domain at
 ### Move Analysis Rendering Into Plugins
 
 Rejected because the design goal is to keep `augur-gui` as a general-purpose recorder and plugin
-host, while detailed science implementations continue moving into companion repositories.
+host, while application-specific implementations remain in independently maintained plugins.

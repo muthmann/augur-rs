@@ -2,110 +2,100 @@
 
 ## Summary
 
-`augur-gui` now treats the preview area as a shared workspace instead of a single passive image. The same preview state drives the main center panel and the enlarged popup, so zoom, crop, cursor readout, ROI selection, and the 2D/3D view toggle stay in sync while newer host-side viewer tools build on top of that workspace.
+`augur-gui` treats the preview area as a shared workspace instead of a single passive image. The same preview state drives the main center panel and enlarged popup, so zoom, crop, cursor readout, ROI selection, annotations, and the 2D/3D investigation layout stay synchronized while host-side viewer tools build on that workspace.
 
-Historical note: this document describes the original shared-workspace pass.
-The current end-to-end ownership and rendering model is documented in
-[Investigation Dataflow And Memory Model](./investigation-dataflow-and-memory-model.md)
-and the current 3D workspace behavior in
-[Investigation Workspace](./investigation-workspace.md).
+Historical note: this document describes the original shared-workspace pass, updated for the v3.0 module and plugin boundaries. Current end-to-end ownership and rendering are documented in [Investigation Dataflow And Memory Model](./investigation-dataflow-and-memory-model.md), and current 3D behavior in [Investigation Workspace](./investigation-workspace.md).
 
 ## 2D Preview Behavior
 
-- hovering the preview shows the current sensor-space `x, y` cursor position
-- the toolbar uses compact icon buttons with hover tooltips for ROI, histogram, line-profile, ruler, annotation, zoom, and popup actions, and it keeps the hover readout on the same row instead of wrapping
-- `Select ROI` turns the preview into a rectangular drag tool that writes back to `CameraConfig::roi`
-- the ROI settings section has a `Reset to full frame` button that restores `x 0, y 0` at the reported sensor size; it is disabled while the ROI already covers the whole sensor, so it doubles as an indicator that every pixel is active
-- zoom-out, zoom-in, and fit-to-window icon buttons control preview zoom, while drag-panning is available whenever the view is zoomed in
-- `Crop to ROI` switches the 2D preview between full-sensor rendering and ROI-only rendering without changing the allocated canvas size; it crops to the selected software annotation when one is selected, otherwise it uses the hardware ROI
-- the toolbar also owns the histogram toggle plus line-profile, ruler, and software-annotation tool modes
-- `Esc` clears the active viewer-tool drawing state, and `Delete` / `Backspace` removes the selected annotation
-- annotation list clicks now select the ROI immediately, switch back to pointer/edit mode, keep visible ROI numbering contiguous after deletes, and show the same per-ROI color used on the canvas
-- in pointer mode, existing rectangle and ellipse annotations can be repositioned by dragging them directly on the preview
-- histogram and line-profile tools can open in separate OS windows via deferred viewports, with embedded fallbacks on unsupported backends; the line-profile window opens after the drag completes
-- `Enlarge` opens a native OS popup window (via `show_viewport_deferred`) that reuses the same preview state and includes replay controls; the main window shows a placeholder while the popup is open
+- Hovering the preview shows the current sensor-space `x, y` cursor position and a mode-aware pixel readout.
+- Compact toolbar icons expose ROI, line-profile, ruler, annotation, zoom, crop, contrast, and popup actions with hover tooltips.
+- `Select ROI` turns the preview into a rectangular drag tool that writes back to `CameraConfig::roi`.
+- The ROI settings section has a `Reset to full frame` button that restores `x 0, y 0` at the reported sensor size; it is disabled while the ROI already covers the whole sensor.
+- Zoom-out, zoom-in, and fit-to-window controls adjust preview zoom, and drag-panning is available while zoomed in.
+- `Crop to ROI` switches between full-sensor and ROI-only rendering without changing the allocated canvas size. It uses the selected software annotation when one exists, otherwise the hardware ROI.
+- `Esc` clears the active drawing state, and `Delete` / `Backspace` removes the selected annotation.
+- Annotation-row clicks select the ROI, return to pointer/edit mode, keep visible numbering contiguous after deletion, and show the annotation's canvas color. Rectangle and ellipse annotations can be moved by dragging in pointer mode.
+- Contrast and line profile are floating panels inside the window that shows the preview. They edit the viewer state directly; the former separate OS windows worked on a copy that the next frame overwrote. The line-profile panel opens after the drag completes.
+- `Enlarge` opens a native popup through `show_viewport_deferred`, reusing the same preview state and replay controls; the main window shows a placeholder while the popup is active.
 
-The current configured ROI is outlined on the full-frame preview, and an in-progress ROI drag is drawn live over the image.
+The configured hardware ROI is outlined on the full-frame preview, and an in-progress drag is drawn live over the image.
 
 ## 3D Point-Cloud View
 
-The toolbar now includes a `View` toggle for `2D` versus `3D`.
+The investigation layout provides **2D**, **Split**, and **3D** presentations rather than only a preview toggle.
 
-The 3D mode:
+The 3D path:
 
-- captures recent raw `CdEvent`s into a bounded GUI-owned history buffer, with
-  `x`, `y`, and event age forming the 3D coordinates
-- keeps that retained raw-event history in `augur-gui` instead of changing the capture pipeline design
-- requests raw events from the pipeline only while the 3D view is active or a plugin already needs them
-- exposes controls for time range, max render limit, point size, and camera reset
-- now feeds the WGPU investigation renderer in `augur-gui/src/inspection_3d.rs`
-  rather than the earlier painter-only 3D prototype
-- can link the active ROI into the 3D scene as a host-owned focus volume and
-  emphasis mask
+- retains recent raw events in a bounded GUI-owned history buffer, with `x`, `y`, and event age forming the coordinates;
+- keeps that history in `augur-gui` rather than changing the capture-pipeline ownership model;
+- requests raw events when required by the active view, preview mode, or enabled plugins;
+- exposes time range, point budget/size, clipping, and camera controls;
+- uses the WGPU investigation renderer in `augur-gui/src/inspection_3d/`; and
+- can link the active ROI into the 3D scene as a host-owned focus volume and emphasis mask.
 
 ## Side Panels
 
-- the settings and analysis panels are now scrollable end to end
-- collapse/expand controls live on the panel separator edges instead of the top toolbar
-- collapsed panel arrows are frameless, small (14 px), and use weak text color for a minimal appearance; the collapsed strip is 22 px wide
-- the analysis panel still only appears when at least one plugin is enabled
+- Settings and analysis panels are scrollable end to end.
+- The panel icons at both ends of the menu bar show and hide them; hidden panels leave no strip behind.
+- Both panels are resizable.
+- The **Analysis** panel lists the installed plugins, or offers **Add Plugins…** when there are none. Hiding the panel does not disable execution, and it is not an ImageJ/external-tool status area.
 
-## Menu Bar Layout (UX Overhaul)
+## Menu Bar Layout
 
-A single menu bar row replaces the former two-row layout:
+A single menu-bar row contains **File**, **Analysis**, **Camera**, **Settings**, **View**, **Tools**, **Plugins**, and **Help**:
 
-- **Left**: `File | Camera | Settings | View | Tools | Plugins | Analysis` menus
-  - `File` — output path/browse, Open Replay, Save/Load config
-  - `Camera` — probe, preview, record, stop, apply settings; in replay mode also Play/Pause, Restart, and Speed selection
-  - `Settings` — pixel scale, sensor geometry, acquisition time, retained event-history budget, and advanced preview / point-cloud / disk-buffer tuning
-  - `View` — toggle side panels, switch 2D/3D, show/hide the scale bar
-  - `Tools` — connect or disconnect the ImageJ/Fiji bridge
-  - `Plugins` — plugin manager, scan, open folder
-  - `Analysis` — per-plugin enable/disable checkboxes (shown only when plugins exist)
-- **Right-aligned**: `2D / 3D` view-mode toggle, status indicators (● REC, Finished), ImageJ bridge status, and current camera/session status label
+- **File** — output/replay actions, configuration persistence, and TIFF export where applicable.
+- **Analysis** — deterministic analysis runs plus live plugin enablement.
+- **Camera** — probe, preview, record, stop, apply, and replay transport actions appropriate to the current mode.
+- **Settings** — pixel scale, sensor geometry, acquisition time, retained-history budget, profiles, and advanced tuning.
+- **View** — side panels, investigation layout, scale bar, and appearance controls.
+- **Tools** — host-owned Python event ingress (**Listen for Python Events…** / **Stop Python Ingress**).
+- **Plugins** — **Plugin Manager…**, **Scan for New Plugins**, and **Open Plugins Folder**.
+- **Help** — version, application updates, documentation, and issue reporting.
+
+The right side contains the **2D / Split / 3D** layout selector, current camera/session status, and Python ingress status when active. Streaming to ImageJ or Fiji is a plugin and shows its status on its own card. See [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md).
 
 ## Replay Transport Bar
 
-When replaying a file, a dedicated transport bar appears between the canvas and the
-scrollable controls area. The bar contains:
+During replay, a dedicated transport bar appears between the canvas and scrollable controls. It contains:
 
-- **Play/Pause**, **Restart**, and **Stop** icon buttons
-- a **Speed** combo box using `REPLAY_SPEED_OPTIONS`
-- a full-width **timeline slider** for drag-seeking
-- a **time label** showing `current / total` replay time
+- **Play/Pause**, **Restart**, and **Stop** icon buttons;
+- a **Speed** selector using `REPLAY_SPEED_OPTIONS`;
+- a full-width timeline slider for drag-seeking;
+- frame-step controls where applicable; and
+- a `current / total` replay-time label.
 
-The transport bar replaces the old timeline-inside-scroll-area layout, giving the
-slider full width and keeping playback controls always visible without scrolling.
+Keeping transport outside the scroll area leaves playback and seeking accessible while settings or annotation controls overflow.
 
 ## Central Panel — Bounded Image Height
 
-The preview image (2D and 3D) is now capped so that a fixed height reserve
-(`controls_reserve ≈ 190 px`) is always available for the colormap selector,
-annotation stats, scale-bar controls, stats, and error rows. The transport bar sits above this reserve. When those controls
-overflow the reserved area a vertical `ScrollArea` makes them reachable without
-resizing the window.
+`draw_viewer` computes the available image height after reserving bottom chrome through `viewer_bottom_chrome_reserve`. `draw_viewer_canvas` passes that bound to the 2D canvas and 3D scene; the popup can instead use its available viewport size. When display controls, annotation statistics, scale settings, or status rows exceed the remaining area, a vertical `ScrollArea` keeps them reachable without allowing the canvas to consume the whole window.
 
-`draw_preview_canvas` and `PointCloudState::draw` both accept a `max_height: f32`
-parameter; the popup passes `ui.available_size().y` (unconstrained) while the main
-panel passes `max_image_height`.
-
-Preview placeholders, 2D overlay painters, and the 3D point-cloud painter now
-intersect their canvas rects with the current `egui` clip rect. That keeps
-hover overlays and background fills confined to the central panel when the
-analysis side panel is present or resizing.
+Preview placeholders, 2D overlay painters, and the 3D canvas intersect their drawing rectangles with the current `egui` clip rectangle. Hover overlays and backgrounds therefore remain confined to the active viewer pane during resizing or split layouts.
 
 ## Files
 
-| File | Role |
+| Path | Role |
 |---|---|
-| `augur-gui/src/app.rs` | shared preview workspace state, 2D preview controls, popup integration, panel arrows, toolbar layout |
-| `augur-gui/src/point_cloud.rs` | retained raw-event history buffer used by the current 3D investigation scene |
-| `augur-gui/src/inspection_3d.rs` | current WGPU-backed 3D renderer and interaction model |
-| `docs/gui.md` | user-facing GUI workflow documentation |
+| `augur-gui/src/app/mod.rs` | `CameraApp` state and focused-module composition |
+| `augur-gui/src/app/ui_shell.rs` | menu bar, side panels, workspace layout, popup integration, and Plugin Manager UI |
+| `augur-gui/src/app/capture_replay.rs` | preview/replay orchestration and frame processing |
+| `augur-gui/src/app/investigation_panel.rs` | embedded and split investigation panes |
+| `augur-gui/src/viewer_widget/` | reusable viewer state, canvas, chrome, and overlay rendering |
+| `augur-gui/src/viewer_tools/` | host-owned histogram, annotation, ruler, line-profile, and scale-bar tools |
+| `augur-gui/src/point_cloud.rs` | retained raw-event history used by the 3D investigation scene |
+| `augur-gui/src/inspection_3d/` | WGPU-backed 3D renderer, scene, and interaction model |
+
+The v3.0 decomposition removed the former monolithic `app.rs`, `viewer_widget.rs`, and `inspection_3d.rs` paths in favor of these focused modules.
 
 ## Verification
 
-- `cargo fmt --all`
-- `cargo build -p augur-gui`
-- `cargo test -p augur-gui`
-- `cargo check -p augur-gui`
+```bash
+cargo fmt --all -- --check
+cargo build -p augur-gui
+cargo test -p augur-gui
+cargo check -p augur-gui
+```
+
+Manual checks should cover popup state sharing, split-layout resizing, annotation/crop behavior, replay seeking, and the absence of any built-in ImageJ menu or status flow.

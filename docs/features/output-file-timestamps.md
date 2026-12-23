@@ -6,17 +6,17 @@ Prevents accidental overwrite of existing recordings and provides automatic time
 
 ### Default filename
 
-The default output path is `./output_YYYYMMDD_HHMMSS.raw` using UTC time at application startup. The Browse dialog also defaults to a timestamped filename.
+The default file name is `output_YYYYMMDD_HHMMSS.raw` using UTC time at application startup. The folder is the current directory, or `~/AugurRS` when the app was double-clicked and has no useful current directory. The path is always absolute, and the save dialog opens in that folder.
 
 ### Overwrite protection
 
 When a recording starts, `validated_output_path()` checks whether the resolved file already exists. If it does, a `_YYYYMMDD_HHMMSS` suffix is inserted before the extension so the existing file is never overwritten.
 
-### "Always add timestamp" checkbox
+### "Add timestamp to name" checkbox
 
-A checkbox below the output path input lets the user opt into unconditional timestamping. When enabled, every recording gets a fresh `_YYYYMMDD_HHMMSS` suffix appended to the stem — regardless of whether the file already exists. This is useful for batch recording sessions where the user keeps the same base name.
+A checkbox in the `Recording` section of the settings panel lets the user opt into unconditional timestamping. When enabled, every recording gets a fresh `_YYYYMMDD_HHMMSS` suffix appended to the stem — regardless of whether the file already exists. This is useful for batch recording sessions where the user keeps the same base name.
 
-Both the checkbox and the output path input are disabled while a recording is active.
+The checkbox, the file name, and the folder are disabled while a recording is active.
 
 ### The displayed destination is the resolved one
 
@@ -24,8 +24,7 @@ Because both mechanisms above rename the target, the path in the output field is
 the answer. Every place that names the destination reads the path the pipeline actually opened:
 
 - the top-bar status chip: `Recording · output_20260801_101500.raw`
-- the capture card: a `Writing to <path>` line appears whenever the resolved path differs from the
-  configured one, with hover text saying why
+- the `Recording saved: <path>` message, and the empty preview, which also offers to replay the file
 - the sensor-telemetry companion filename preview
 - the idle message after the recording stops: `Camera idle. Last recording written to <path>.`
 

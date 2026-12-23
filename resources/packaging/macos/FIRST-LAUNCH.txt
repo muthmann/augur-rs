@@ -3,9 +3,13 @@ AugurRS — first launch on macOS
 
 1. Drag AugurRS.app onto the Applications folder in this window.
 
-2. The first time you open it, right-click (or Control-click) AugurRS in
-   Applications and choose "Open", then confirm. A plain double-click will be
-   refused; the right-click route is what tells macOS you trust this copy.
+2. macOS refuses the first launch. Tell it that you trust this copy:
+
+   macOS 15 and later: open AugurRS once and dismiss the warning. Then go to
+   System Settings > Privacy & Security and click "Open Anyway".
+
+   macOS 13 and 14: right-click (or Control-click) AugurRS in Applications,
+   choose "Open", then confirm.
 
    You only have to do this once.
 

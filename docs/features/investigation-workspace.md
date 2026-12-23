@@ -22,8 +22,8 @@ This pass adds:
 - the same layout model for the embedded viewer and the popup viewer
 - a right-side investigation inspector for layout, ROI linking, selection state, layer visibility,
   style controls, stage cards, and stale/provenance signals
-- a consistent viewer structure across 2D and 3D: toolbar for navigation, a collapsible display
-  strip for render settings, and a footer for live status plus expandable guidance
+- a consistent viewer structure across 2D and 3D: a toolbar for navigation and
+  render settings, and a footer for live status plus expandable diagnostics
 - raw-event continuity across drained preview frames so the 3D history no longer shows avoidable
   temporal holes when the 2D preview coalesces intermediate frames
 - raw-event depth scaling against the history that is actually retained, so requesting more history
@@ -43,12 +43,12 @@ metadata. Plugin-specific research semantics are still outside this repository.
   - the existing 2D preview widget
   - the new 3D inspection surface
   - both side by side with a persistent split ratio
-- Split mode shares the viewer header, 2D tool row, display strip, replay transport, and
+- Split mode shares the viewer header, 2D tool row, replay transport, and
   diagnostics footer across the central column; the divider only separates the 2D and 3D canvas
   band.
 - Popup viewing reuses the same layout model and linked investigation state.
-- In 2D and split layouts, the replay transport is part of the viewer chrome below the canvas and
-  display strip instead of being injected above the viewer from the outer shell.
+- In 2D and split layouts, the replay transport is part of the viewer chrome below the canvas
+  instead of being injected above the viewer from the outer shell.
 - The split layout now uses a visible draggable divider in both the embedded and popup viewers.
 - Narrow split panes now keep both the 2D preview and the 3D inspection surface clipped to their
   actual pane rects instead of letting either pane reserve space under the right inspector or over
@@ -61,7 +61,7 @@ metadata. Plugin-specific research semantics are still outside this repository.
 - The 2D preview toolbar and 3D controls now scroll horizontally at narrow widths, so hover text,
   layer/status labels, and tool buttons no longer force the split panes wider than the divider
   allocation.
-- After the later toolbar/footer reorganization, the viewer display strips, status footers, and
+- After the later toolbar/footer reorganization, the status footers and
   the open investigation inspector were tightened again to the visible inner content width so the
   right inspector header stays left-anchored and its collapse button remains fully visible during
   aggressive split/window resizing.
@@ -79,15 +79,14 @@ metadata. Plugin-specific research semantics are still outside this repository.
 - Table windows filter against the active linked ROI, sort through the shared investigation table
   state, and auto-scroll toward externally selected rows.
 - The investigation inspector shows:
-  - a clearer `Workspace` section for ROI linking plus selected and hovered rows
-  - shortcut hints for focusing 3D, clearing selection, and removing the selected annotation
+  - `Results from`, the origin of the results on screen, only while there are results
+  - the linked selection, only while something is selected
   - compact `Layers` controls with stable per-row widget identities, truncated single-line labels,
     and raw-event ON/OFF point-cloud styling next to extra analysis layers
-  - a `Status & warnings` section that lists runtime analysis warnings, host-view registry
-    warnings, notices, and errors instead of only aggregate counts
-  - `Extensions` cards for host hotpixel detection plus runtime plugins, with local eye toggles
+  - one collapsed line at the bottom that opens to all runtime analysis warnings, host-view
+    registry warnings, notices, and errors; it is absent when there is nothing to say
+  - `Extensions` cards for installed plugins, with local eye toggles
     and a Plugin Manager button in the section header
-  - stale host-setting indicators, notices, and errors
 - Keyboard shortcuts:
   - `1` / `2` / `3` switch `2D only` / `split 2D + 3D` / `3D only`
   - `L` toggles 2D↔3D ROI linking
@@ -99,11 +98,10 @@ metadata. Plugin-specific research semantics are still outside this repository.
 - Those 3D overlay controls are drawn on a dark contrast tray with bounded slider widths and
   explicit light text so the controls stay readable over dense point clouds and dark scene
   backgrounds.
-- The 2D preview now keeps preview-mode, scale-bar, time-surface, and annotation count controls in
-  a matching `Display` strip below the viewport, with hover/pipeline status in the footer.
-- The Analysis panel is resizable within a bounded width range, and both the open panel and
-  collapsed right rail reserve enough inner width to keep controls and reopen arrows visible at the
-  window edge.
+- The 3D camera fits a new source by itself, and once more when its event history is full. After
+  that the view belongs to the user until a source with another frame size starts.
+- The Analysis panel is resizable within a bounded width range, and the open panel reserves
+  enough inner width to keep its controls visible at the window edge.
 - The open Analysis panel does not force child widgets to the global clip width. Its scroll content
   uses local inner margins so text, cards, and right-aligned controls stay inside the visible panel
   instead of overlapping the central viewport during narrow split layouts.
@@ -121,7 +119,7 @@ metadata. Plugin-specific research semantics are still outside this repository.
   remain visible at low opacity for context.
 - The 3D status text under the viewport now has a little more vertical room and a scrollable footer
   so layer, history, and control guidance does not clip away in shorter panes.
-- When replay is paused, changing a hotpixel or plugin parameter reruns the current frame
+- When replay is paused, changing a plugin parameter reruns the current frame
   immediately so tuning feedback stays local and fast.
 
 ## Data Contracts

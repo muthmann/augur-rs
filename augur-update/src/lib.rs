@@ -22,17 +22,25 @@
 //! quietly invalidate that.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod catalog;
 mod checksum;
 mod feed;
 mod install;
+mod plugins;
 mod target;
 mod version;
 
+pub use catalog::{downloads_enabled, install_catalog_plugin, CatalogPlugin, PLUGIN_CATALOG};
 pub use install::{install_kind, Applied};
+pub use plugins::{
+    apply_staged_plugin, check_plugin_update, current_plugin_target, discard_staged_plugin,
+    download_and_stage_plugin, PluginRelease, PluginReleaseAsset, PluginTarget, PluginUpdateSource,
+    PluginUpdateStatus, StagedPluginUpdate, DEFAULT_PLUGIN_TOKEN_ENV,
+};
 pub use target::{PayloadKind, Target};
 pub use version::{ParseVersionError, Version};
 
@@ -51,8 +59,21 @@ pub const DISABLE_ENV: &str = "AUGUR_NO_UPDATE_CHECK";
 pub const REPO_ENV: &str = "AUGUR_UPDATE_REPO";
 
 const API_BASE: &str = "https://api.github.com";
+
+/// Release server. Debug builds can point it at a local test server.
+fn api_base() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(base) = std::env::var("AUGUR_TEST_RELEASE_API") {
+        return base;
+    }
+    API_BASE.to_owned()
+}
 const USER_AGENT: &str = concat!("augur-update/", env!("CARGO_PKG_VERSION"));
-const CONNECT_TIMEOUT_SECS: u64 = 10;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_BODY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(crate) const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 
 /// A release asset this platform can install.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +136,18 @@ pub enum UpdateError {
     },
     /// `SHA256SUMS` has no entry for the asset that was downloaded.
     UnlistedAsset(String),
+    /// Release metadata or response bytes exceed the updater's size limit.
+    AssetTooLarge {
+        asset: String,
+        size: u64,
+        limit: u64,
+    },
+    /// The response body length differs from non-zero release metadata.
+    AssetSizeMismatch {
+        asset: String,
+        expected: u64,
+        actual: u64,
+    },
     /// The downloaded bytes do not match the published digest.
     ChecksumMismatch {
         expected: String,
@@ -127,6 +160,11 @@ pub enum UpdateError {
         what: &'static str,
         detail: String,
     },
+    /// The repository has published no release, or it is private.
+    NoRelease(String),
+    /// The plugin folder already exists.
+    AlreadyInstalled(PathBuf),
+    HttpStatus(u16),
     Http(String),
     Io(io::Error),
 }
@@ -163,6 +201,18 @@ impl std::fmt::Display for UpdateError {
                     "{name} has no entry in {CHECKSUM_ASSET}, so it cannot be verified"
                 )
             }
+            Self::AssetTooLarge { asset, size, limit } => write!(
+                f,
+                "{asset} is {size} bytes, exceeding the updater's {limit}-byte limit"
+            ),
+            Self::AssetSizeMismatch {
+                asset,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{asset} has {actual} bytes, but the release metadata advertised {expected}"
+            ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
                 "checksum mismatch: expected {expected}, got {actual}. The download was discarded."
@@ -172,6 +222,9 @@ impl std::fmt::Display for UpdateError {
                 write!(f, "failed to {what}")
             }
             Self::CommandFailed { what, detail } => write!(f, "failed to {what}: {detail}"),
+            Self::NoRelease(repo) => write!(f, "no release has been published yet in {repo}"),
+            Self::AlreadyInstalled(path) => write!(f, "{} already exists", path.display()),
+            Self::HttpStatus(status) => write!(f, "the release server answered with HTTP {status}"),
             Self::Http(message) => write!(f, "could not reach the release server: {message}"),
             Self::Io(error) => write!(f, "{error}"),
         }
@@ -206,7 +259,7 @@ pub fn check(current_version: &str) -> Result<UpdateStatus, UpdateError> {
         .map_err(|_| UpdateError::UnreadableTag(current_version.to_owned()))?;
     let target = target::current().ok_or(UpdateError::UnsupportedPlatform)?;
 
-    let url = format!("{}/repos/{}/releases/latest", API_BASE, repo());
+    let url = format!("{}/repos/{}/releases/latest", api_base(), repo());
     let body = get_text(&url)?;
     let api: feed::ApiRelease =
         serde_json::from_str(&body).map_err(|error| UpdateError::Http(error.to_string()))?;
@@ -238,43 +291,44 @@ pub fn download(
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(&release.asset.name);
 
-    let mut response = agent()
-        .get(&release.asset.url)
-        .header("Accept", "application/octet-stream")
-        .call()
-        .map_err(http_error)?;
+    let result = (|| {
+        let mut response = make_agent()
+            .get(&release.asset.url)
+            .header("Accept", "application/octet-stream")
+            .call()
+            .map_err(http_err)?;
 
-    let mut reader = response.body_mut().as_reader();
-    let mut file = File::create(&path)?;
-    let mut buffer = vec![0_u8; 256 * 1024];
-    let mut written = 0_u64;
+        let mut reader = response.body_mut().as_reader();
+        let mut file = File::create(&path)?;
+        copy_download_body(
+            &mut reader,
+            &mut file,
+            &release.asset.name,
+            release.asset.size,
+            u64::MAX,
+            |written| progress(written, release.asset.size),
+        )?;
+        file.sync_all()?;
+        drop(file);
 
-    loop {
-        let read = io::Read::read(&mut reader, &mut buffer)?;
-        if read == 0 {
-            break;
+        let actual = checksum::file_digest(&path)?;
+        if actual != expected {
+            return Err(UpdateError::ChecksumMismatch { expected, actual });
         }
-        file.write_all(&buffer[..read])?;
-        written += read as u64;
-        progress(written, release.asset.size);
-    }
-    file.sync_all()?;
-    drop(file);
 
-    let actual = checksum::file_digest(&path)?;
-    if actual != expected {
-        // Never leave an unverified executable lying around where a confused
-        // user might run it by hand.
+        Ok(Download {
+            path: path.clone(),
+            kind: release.asset.kind,
+            version: release.version.clone(),
+        })
+    })();
+
+    if result.is_err() {
+        // Never leave an unverified executable or partial download behind.
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
-        return Err(UpdateError::ChecksumMismatch { expected, actual });
     }
-
-    Ok(Download {
-        path,
-        kind: release.asset.kind,
-        version: release.version.clone(),
-    })
+    result
 }
 
 /// Install a verified download.
@@ -307,27 +361,91 @@ fn repo() -> String {
         .unwrap_or_else(|| DEFAULT_REPO.to_owned())
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn copy_download_body(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    asset_name: &str,
+    advertised_size: u64,
+    size_limit: u64,
+    mut progress: impl FnMut(u64),
+) -> Result<(), UpdateError> {
+    if advertised_size > 0 && advertised_size > size_limit {
+        return Err(UpdateError::AssetTooLarge {
+            asset: asset_name.to_owned(),
+            size: advertised_size,
+            limit: size_limit,
+        });
+    }
+
+    let mut buffer = vec![0_u8; 256 * 1024];
+    let mut written = 0_u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let next = written.saturating_add(read as u64);
+        if next > size_limit {
+            return Err(UpdateError::AssetTooLarge {
+                asset: asset_name.to_owned(),
+                size: next,
+                limit: size_limit,
+            });
+        }
+        if advertised_size > 0 && next > advertised_size {
+            return Err(UpdateError::AssetSizeMismatch {
+                asset: asset_name.to_owned(),
+                expected: advertised_size,
+                actual: next,
+            });
+        }
+        writer.write_all(&buffer[..read])?;
+        written = next;
+        progress(written);
+    }
+
+    if advertised_size > 0 && written != advertised_size {
+        return Err(UpdateError::AssetSizeMismatch {
+            asset: asset_name.to_owned(),
+            expected: advertised_size,
+            actual: written,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn read_body_text(body: &mut ureq::Body, limit: u64) -> Result<String, UpdateError> {
+    body.with_config()
+        .limit(limit)
+        .read_to_string()
+        .map_err(http_err)
+}
+
+pub(crate) fn make_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS)))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RESPONSE_HEADER_TIMEOUT))
+        .timeout_recv_body(Some(RESPONSE_BODY_TIMEOUT))
+        .timeout_global(Some(GLOBAL_TIMEOUT))
         .user_agent(USER_AGENT)
         .build()
         .into()
 }
 
 fn get_text(url: &str) -> Result<String, UpdateError> {
-    agent()
+    let mut response = make_agent()
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(http_error)?
-        .body_mut()
-        .read_to_string()
-        .map_err(http_error)
+        .map_err(http_err)?;
+    read_body_text(response.body_mut(), MAX_TEXT_BYTES)
 }
 
-fn http_error(error: ureq::Error) -> UpdateError {
-    UpdateError::Http(error.to_string())
+pub(crate) fn http_err(error: ureq::Error) -> UpdateError {
+    match error {
+        ureq::Error::StatusCode(status) => UpdateError::HttpStatus(status),
+        error => UpdateError::Http(error.to_string()),
+    }
 }
 
 /// Cheap uniquifier for temporary paths. Not security-relevant: the directory
@@ -440,5 +558,54 @@ mod tests {
     fn releases_url_points_at_the_configured_repo() {
         assert!(releases_url().starts_with("https://github.com/"));
         assert!(releases_url().ends_with("/releases/latest"));
+    }
+
+    #[test]
+    fn copy_enforces_small_test_limits_and_advertised_sizes() {
+        let mut output = Vec::new();
+        copy_download_body(&mut &b"abcdef"[..], &mut output, "asset", 6, 6, |_| {}).unwrap();
+        assert_eq!(output, b"abcdef");
+
+        let mut output = Vec::new();
+        assert!(matches!(
+            copy_download_body(&mut &b"abcdef"[..], &mut output, "asset", 6, 5, |_| {}),
+            Err(UpdateError::AssetTooLarge {
+                size: 6,
+                limit: 5,
+                ..
+            })
+        ));
+
+        let mut output = Vec::new();
+        assert!(matches!(
+            copy_download_body(&mut &b"abcdef"[..], &mut output, "asset", 7, 10, |_| {}),
+            Err(UpdateError::AssetSizeMismatch {
+                expected: 7,
+                actual: 6,
+                ..
+            })
+        ));
+
+        let mut output = Vec::new();
+        assert!(matches!(
+            copy_download_body(&mut &b"abcdef"[..], &mut output, "asset", 5, 10, |_| {}),
+            Err(UpdateError::AssetSizeMismatch {
+                expected: 5,
+                actual: 6,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn agent_has_header_body_and_global_deadlines() {
+        let agent = make_agent();
+        let timeouts = agent.config().timeouts();
+        assert_eq!(timeouts.connect, Some(CONNECT_TIMEOUT));
+        assert_eq!(timeouts.recv_response, Some(RESPONSE_HEADER_TIMEOUT));
+        assert_eq!(timeouts.recv_body, Some(RESPONSE_BODY_TIMEOUT));
+        assert_eq!(timeouts.global, Some(GLOBAL_TIMEOUT));
+        assert!(timeouts.recv_response < timeouts.global);
+        assert!(timeouts.recv_body < timeouts.global);
     }
 }

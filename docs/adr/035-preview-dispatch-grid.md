@@ -7,7 +7,7 @@
 
 ## Context
 
-An unattended A1 protocol survey killed Augur on row 14 of 54:
+A high-event-count preview frame caused Augur to panic during recording:
 
 ```
 PANIC  wgpu error: Validation Error
@@ -17,7 +17,7 @@ PANIC  wgpu error: Validation Error
       note: compute pipeline = `augur_count_accumulate_pipeline`
     Each current dispatch group size dimension ([77375, 1, 1]) must be less or
     equal to 65535
-  while: recording …_p14_u300m_f2Hz_a1700m (protocol row 14/54)
+  while: recording automated-run_14
 ```
 
 Every compute pass in the preview renderer ran one invocation per item — one
@@ -34,19 +34,18 @@ is capped at `max_compute_workgroups_per_dimension` — 65535 in wgpu's guarante
 floor and on every desktop backend — so at the 64-wide workgroup this file uses,
 the flat form dies above **4 194 240 items**.
 
-The row that hit it was 2 Hz at `a = 1.7`: a low frequency and a high contrast,
-which is the corner of the survey that produces the most events per preview
-frame. It delivered 4 952 000 in one frame, asking for 77 375 workgroups.
+The failing frame contained 4 952 000 events, asking for 77 375 workgroups.
+Event density and the accumulation window can make a preview frame exceed the
+flat dispatch limit during otherwise valid recording.
 
 Two things made this worse than an ordinary bug:
 
 - **It is a panic, not an error.** wgpu validation failures panic, so this took
-  the process down rather than dropping a frame. The recording, the drive lease
-  and the remaining 40 rows went with it.
+  the process down rather than dropping a frame, interrupting the recording
+  and any active plugin workflow.
 - **The limit was never stated anywhere.** The helper's name says how many
   workgroups you need, not how many you are allowed. Nothing failed until the
-  bench reached a point bright enough and slow enough to cross it, which took
-  months of use to happen.
+  input stream produced enough events in one frame to cross it.
 
 ## Decision
 
@@ -76,9 +75,8 @@ reach it on current hardware" is an unstated assumption of exactly the kind that
 caused this, so they are given the same treatment.
 
 **Nothing is dropped.** Capping the item count instead would have been a smaller
-change, and would have made the preview silently wrong on the brightest points
-in the survey — the ones the survey is about. Losing a frame is acceptable;
-under-counting one without saying so is not.
+change, and would have silently under-counted high-density preview frames.
+Losing a frame is acceptable; under-counting one without saying so is not.
 
 ## Consequences
 
@@ -94,7 +92,7 @@ under-counting one without saying so is not.
   row re-reading the same events).
 - The shader sources are also validated against a real device in a test, because
   WGSL is compiled by the driver at pipeline creation: a mistake in them is a
-  runtime fault on the bench, not a build error.
+  runtime fault, not a build error.
 - This was found only because the session log from ADR 034 recorded the panic
-  and the row it happened on. Without it the same run would have been a second
+  and the active recording. Without it the same run would have been a second
   silent disappearance.

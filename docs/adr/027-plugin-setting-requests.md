@@ -2,13 +2,19 @@
 
 ## Status
 
-Accepted (2026-07-20), implemented with dynamic plugin ABI v6.
+Accepted (2026-07-20), implemented with dynamic plugin ABI v6. Superseded in
+part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md): the separate
+GUI instance, `UiMirror`/`LiveWorker` runtime roles, and ABI v6 statements below
+are historical. ABI v7 routes services to the single worker-owned instance and
+uses `ExecutionContext` for effects gating. The semantic-service decision itself
+remains relevant.
 
 ## Context
 
-Laboratory workflows need to coordinate independently useful device plugins.
-For Stage-A, `stage-a-modulation` and `stage-a-photodiode` must remain the only
-owners of their Teensy serial ports while an A1 workflow coordinates them.
+Workflow plugins need to coordinate independently useful device plugins
+without opening connections already owned by another plugin. Each device
+plugin must remain the sole owner of its hardware connection while a
+coordinator invokes complete semantic operations.
 The frame context bus cannot do this: it runs only when camera frames arrive.
 Calling a target plugin's generic `set_setting` on the GUI instance is also
 unsafe. The GUI and live worker hold separate plugin instances, so it would
@@ -56,10 +62,10 @@ individual settings.
 
 ## Consequences
 
-The modulation and photodiode plugins can remain the sole Teensy owners while
-workflow plugins coordinate them without opening serial ports. Control works
-on a camera-less bench, including host-rendered owner telemetry; identity
-spoofing is prevented by the host, and GUI or offline mirrors stay inert.
+Device plugins remain the sole connection owners while workflow plugins
+coordinate them through semantic requests. Control works without camera frames,
+including host-rendered owner telemetry; identity spoofing is prevented by the
+host, and GUI or offline mirrors stay inert.
 Plugin authors must rebuild for ABI v6 and must design explicit semantic
 service contracts rather than exposing arbitrary setting mutation.
 

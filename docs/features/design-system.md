@@ -652,7 +652,7 @@ surfaces:
 - `Scatter3dFromTable` descriptors now stay out of the dock, View menu, plugin-card chips, and
   deferred OS windows. They remain active as main investigation 3D scene layers.
 - Compact `AnalysisPanel` host views now render inside the owning runtime plugin card, with
-  provider/view-scoped egui ids so repeated EVE cards do not collide.
+  provider/view-scoped egui ids so repeated plugin cards do not collide.
 - Host-view chips use shortened labels plus full-title tooltips, preventing the narrow Analysis
   panel from wrapping labels into vertical strips.
 - Default dock seeding now chooses only dock-renderable host views, so candidate 3D layer
@@ -660,7 +660,7 @@ surfaces:
 
 ## Pass 7 — wrapping, alignment, and one primary per surface
 
-A screenshot review of the Idle / Split / photodiode-plugin state turned up
+A screenshot review of the Idle / Split layout with plugin views turned up
 one real layout bug and a set of alignment and duplication problems.
 
 ### The vertical-text bug
@@ -803,3 +803,18 @@ All pass; 145 tests green in `augur-gui`.
   remain.
 - Optional alternate "Augury" indigo-violet brand accent (chat-2
   proposal — held until you ask).
+
+## 2026-12-23 — review before 3.0
+
+This section supersedes the earlier notes on the capture card, the display strip, the Workspace and
+`Status & warnings` sections, the collapse arrows, and the red/blue raw-event colours of the 3D view.
+
+- Every column starts with `theme::panel_header` (34 px), so the lines of the side panels and the
+  viewer meet.
+- `theme::record_button` is the only red button. Record and Stop are in the viewer header.
+- One polarity pair everywhere: magenta for ON, cyan for OFF, in the preview, the 3D view, the
+  statistics, and the line profile.
+- Floating tool panels use `theme::window_title`; egui's heading size is meant for documents.
+- Messages: a toast confirms what the user cannot see, such as the path of a saved recording. A
+  started or stopped preview is visible and gets none.
+- `Diagnostics` opens by itself for warnings and errors, not for information.

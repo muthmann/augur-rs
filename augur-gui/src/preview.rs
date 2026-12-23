@@ -600,6 +600,7 @@ mod tests {
     #[test]
     fn histogram_counts_combined_pixels() {
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 3,
             height: 1,
             pixels: vec![0, 2, 2],
@@ -624,6 +625,7 @@ mod tests {
     #[test]
     fn prepared_intensity_payload_exposes_combined_pixels_and_geometry() {
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 2,
             height: 2,
             pixels: vec![1, 2, 3, 4],
@@ -658,6 +660,7 @@ mod tests {
     #[test]
     fn frame_to_color_image_renders_cpu_preview_without_overlay_compositing() {
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 2,
             height: 1,
             pixels: vec![24, 24],
@@ -698,6 +701,7 @@ mod tests {
     #[test]
     fn false_color_preview_uses_shared_lookup_tables() {
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1,
             height: 1,
             pixels: vec![1],
@@ -732,6 +736,7 @@ mod tests {
     #[test]
     fn signed_count_histogram_uses_net_polarity_magnitude() {
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 3,
             height: 1,
             pixels: vec![4, 6, 3],
@@ -757,6 +762,7 @@ mod tests {
     fn time_surface_histogram_uses_decayed_values_when_events_are_available() {
         reset_preview_render_cache();
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1,
             height: 1,
             pixels: vec![1],
@@ -788,6 +794,7 @@ mod tests {
     fn prepared_time_surface_payload_uses_decayed_byte_cache() {
         reset_preview_render_cache();
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1,
             height: 1,
             pixels: vec![1],
@@ -825,6 +832,7 @@ mod tests {
     fn query_time_surface_value_uses_live_tick_state_when_decay_cache_is_missing() {
         reset_preview_render_cache();
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1,
             height: 1,
             pixels: vec![1],
@@ -854,6 +862,7 @@ mod tests {
     fn query_time_surface_value_returns_cached_decay_values() {
         reset_preview_render_cache();
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 1,
             height: 1,
             pixels: vec![1],
@@ -887,6 +896,7 @@ mod tests {
     #[test]
     fn histogram_caps_hot_bins_to_keep_ui_work_bounded() {
         let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
             width: 3,
             height: 1,
             pixels: vec![0, 4095, 5000],

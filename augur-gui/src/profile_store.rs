@@ -21,6 +21,10 @@ pub(crate) struct CameraProfileV1 {
     pub schema_version: u32,
     pub name: String,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_model: Option<String>,
     pub camera: CameraConfig,
 }
 
@@ -42,6 +46,8 @@ pub(crate) struct LoadedProfile {
 pub(crate) struct ProfileListEntry {
     pub name: String,
     pub revision: u64,
+    pub driver_id: Option<String>,
+    pub sensor_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +92,8 @@ impl ProfileStore {
             entries.push(ProfileListEntry {
                 name: loaded.profile.name,
                 revision: loaded.profile.revision,
+                driver_id: loaded.profile.driver_id,
+                sensor_model: loaded.profile.sensor_model,
             });
         }
         entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -97,10 +105,22 @@ impl ProfileStore {
         self.load_path(&path)
     }
 
+    #[cfg(test)]
     pub(crate) fn save(
         &self,
         name: &str,
         camera: &CameraConfig,
+        overwrite: bool,
+    ) -> Result<LoadedProfile, String> {
+        self.save_with_device(name, camera, None, None, overwrite)
+    }
+
+    pub(crate) fn save_with_device(
+        &self,
+        name: &str,
+        camera: &CameraConfig,
+        driver_id: Option<&str>,
+        sensor_model: Option<&str>,
         overwrite: bool,
     ) -> Result<LoadedProfile, String> {
         validate_name(name)?;
@@ -126,6 +146,14 @@ impl ProfileStore {
             schema_version: PROFILE_SCHEMA_VERSION,
             name: name.to_owned(),
             revision,
+            driver_id: driver_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+            sensor_model: sensor_model
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
             camera: camera.clone(),
         };
         let encoded = toml::to_string_pretty(&profile)
@@ -377,6 +405,8 @@ mod tests {
             schema_version: 99,
             name: "future".into(),
             revision: 1,
+            driver_id: None,
+            sensor_model: None,
             camera: CameraConfig::default(),
         })
         .expect("encode");
@@ -386,6 +416,43 @@ mod tests {
             .load("future")
             .expect_err("future schema must fail")
             .contains("unsupported schema"));
+        let _ = fs::remove_dir_all(store.root);
+    }
+
+    #[test]
+    fn device_metadata_round_trips_and_legacy_v1_without_driver_loads() {
+        let store = temp_store("device-meta");
+        let camera = CameraConfig::default();
+        let saved = store
+            .save_with_device(
+                "with_driver",
+                &camera,
+                Some("prophesee-evk4"),
+                Some("EVK4"),
+                false,
+            )
+            .expect("save with device");
+        assert_eq!(saved.profile.driver_id.as_deref(), Some("prophesee-evk4"));
+        assert_eq!(saved.profile.sensor_model.as_deref(), Some("EVK4"));
+        let list = store.list().expect("list");
+        assert_eq!(list[0].driver_id.as_deref(), Some("prophesee-evk4"));
+
+        // Serialize a V1 profile without driver_id/sensor_model and confirm it loads.
+        let legacy_toml = toml::to_string_pretty(&CameraProfileV1 {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            name: "legacy".into(),
+            revision: 1,
+            driver_id: None,
+            sensor_model: None,
+            camera,
+        })
+        .expect("legacy toml");
+        assert!(!legacy_toml.contains("driver_id"));
+        assert!(!legacy_toml.contains("sensor_model"));
+        fs::write(store.root.join("legacy.toml"), legacy_toml).expect("legacy profile");
+        let loaded = store.load("legacy").expect("legacy profile loads");
+        assert!(loaded.profile.driver_id.is_none());
+        assert!(loaded.profile.sensor_model.is_none());
         let _ = fs::remove_dir_all(store.root);
     }
 }

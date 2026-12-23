@@ -16,6 +16,7 @@ use std::{
     thread,
 };
 
+use augur_core::analysis::AnalysisWarning;
 use augur_runtime::{
     probe_replay_file, run_offline_analysis, LivePluginHostSnapshot, OfflineAnalysisConfig,
     OfflineAnalysisOptions, OfflineAnalysisSummary, OfflineProgress, ReplayFileProbe,
@@ -58,6 +59,7 @@ pub(crate) enum AnalysisRunState {
         processed_windows: u64,
         exported_files: usize,
         host_snapshots: Vec<LivePluginHostSnapshot>,
+        warnings: Vec<AnalysisWarning>,
     },
     Failed(String),
     Cancelled,
@@ -285,10 +287,14 @@ impl AnalysisRunsState {
             run.state = match outcome {
                 Ok(summary) => {
                     events.push(AnalysisRunEvent::Finished { id: run.id });
+                    for warning in &summary.warnings {
+                        eprintln!("offline analysis warning: {}", warning.message);
+                    }
                     AnalysisRunState::Completed {
                         processed_windows: summary.processed_windows,
                         exported_files: summary.exported_files.len(),
                         host_snapshots: summary.host_snapshots,
+                        warnings: summary.warnings,
                     }
                 }
                 Err(_) if cancelled => AnalysisRunState::Cancelled,
@@ -511,8 +517,10 @@ impl AnalysisDialog {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Browse…").clicked() {
+                    let extensions = augur_core::io::EventFormatRegistry::default_registry()
+                        .supported_read_extensions();
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Replay Files", &["raw", "csv", "bin", "npy", "h5", "hdf5"])
+                        .add_filter("Replay Files", &extensions)
                         .pick_file()
                     {
                         self.set_input(path, None, next_run_id);
@@ -834,6 +842,7 @@ fn draw_run_card(
             AnalysisRunState::Completed {
                 processed_windows,
                 exported_files,
+                warnings,
                 ..
             } => {
                 ui.horizontal(|ui| {
@@ -847,6 +856,18 @@ fn draw_run_card(
                         "{processed_windows} window(s), {exported_files} file(s)"
                     ));
                 });
+                if !warnings.is_empty() {
+                    let details = warnings
+                        .iter()
+                        .map(|warning| warning.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Completed with {} warning(s)", warnings.len()),
+                    )
+                    .on_hover_text(details);
+                }
             }
             AnalysisRunState::Failed(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, truncate(error, 120))

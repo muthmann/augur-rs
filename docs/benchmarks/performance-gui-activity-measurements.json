@@ -1,0 +1,455 @@
+{
+  "platform": "macOS 26.6.2, Apple M1 Pro, Instruments 27.1",
+  "fixture": "offscreen paused replay, fixed host dataset snapshot, no camera or installed plugins",
+  "trace_template": "Activity Monitor",
+  "command": [
+    "xcrun",
+    "xctrace",
+    "record",
+    "--template",
+    "Activity Monitor",
+    "--time-limit",
+    "65s",
+    "--env",
+    "AUGUR_GUI_IDLE_MODE=paused",
+    "--env",
+    "AUGUR_GUI_IDLE_DATASET=1",
+    "--launch",
+    "--",
+    "target/release/deps/AugurRS-9a44930b78e71492",
+    "--exact",
+    "app::tests::performance_idle_gui_notifications",
+    "--ignored",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "duration_ns": 61450101137,
+  "total_cpu_ns": 123754749,
+  "idle_wakeups": 1098,
+  "steady_cpu_percent_median": 0.029200506,
+  "energy_measurement_obtained": false,
+  "scope": "Single traced process. Includes startup/instrumentation; retained plugin service deadlines still wake the process. No matched baseline, native presentation or direct energy measurement.",
+  "test_output": "\nrunning 1 test\n\n\n\ntest app::tests::performance_idle_gui_notifications ... GPU test adapter: Apple M1 Pro (Metal); timestamps=true\nAugur renderer requested=auto active=wgpu backend=Metal adapter=Apple M1 Pro (IntegratedGpu) preview=wgpu-preview\ngui_idle paused=true dataset=true elapsed=60.001367542s callbacks=0 gui_updates=0 update_age=5.336583ms stop_latency=3.204542ms before_cpu_time_rss=\"0:00.11 101696\" after_cpu_time_rss=\"0:00.13  33968\"\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 60.18s\n\n",
+  "samples": [
+    {
+      "start_ns": 0,
+      "duration_ns": 1615581916,
+      "cpu_percent": null,
+      "cpu_total_ns": 80208,
+      "idle_wakeups": 0,
+      "thread_count": 1,
+      "physical_footprint_bytes": 81992,
+      "resident_bytes": 32768
+    },
+    {
+      "start_ns": 1615581916,
+      "duration_ns": 1568965250,
+      "cpu_percent": 6.841396754,
+      "cpu_total_ns": 106754208,
+      "idle_wakeups": 21,
+      "thread_count": 8,
+      "physical_footprint_bytes": 98976440,
+      "resident_bytes": 103661568
+    },
+    {
+      "start_ns": 3184547166,
+      "duration_ns": 1490081834,
+      "cpu_percent": 0.030462491,
+      "cpu_total_ns": 107208249,
+      "idle_wakeups": 52,
+      "thread_count": 8,
+      "physical_footprint_bytes": 94651064,
+      "resident_bytes": 101285888
+    },
+    {
+      "start_ns": 4674629000,
+      "duration_ns": 1588325833,
+      "cpu_percent": 0.028948889,
+      "cpu_total_ns": 107667874,
+      "idle_wakeups": 78,
+      "thread_count": 8,
+      "physical_footprint_bytes": 87147192,
+      "resident_bytes": 98926592
+    },
+    {
+      "start_ns": 6262954833,
+      "duration_ns": 1554099708,
+      "cpu_percent": 0.047561757,
+      "cpu_total_ns": 108406666,
+      "idle_wakeups": 112,
+      "thread_count": 6,
+      "physical_footprint_bytes": 87098040,
+      "resident_bytes": 93437952
+    },
+    {
+      "start_ns": 7817054541,
+      "duration_ns": 1721657292,
+      "cpu_percent": 0.026558033,
+      "cpu_total_ns": 108863457,
+      "idle_wakeups": 140,
+      "thread_count": 6,
+      "physical_footprint_bytes": 87098040,
+      "resident_bytes": 49152000
+    },
+    {
+      "start_ns": 9538711833,
+      "duration_ns": 1428427667,
+      "cpu_percent": 0.040505589,
+      "cpu_total_ns": 109443333,
+      "idle_wakeups": 172,
+      "thread_count": 6,
+      "physical_footprint_bytes": 87098040,
+      "resident_bytes": 36929536
+    },
+    {
+      "start_ns": 10967139500,
+      "duration_ns": 1416794708,
+      "cpu_percent": 0.030103467,
+      "cpu_total_ns": 109869832,
+      "idle_wakeups": 199,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 12383934208,
+      "duration_ns": 1486725708,
+      "cpu_percent": 0.026816752,
+      "cpu_total_ns": 110268374,
+      "idle_wakeups": 225,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 13870659916,
+      "duration_ns": 1406864875,
+      "cpu_percent": 0.031984734,
+      "cpu_total_ns": 110718499,
+      "idle_wakeups": 252,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 15277524791,
+      "duration_ns": 1401036542,
+      "cpu_percent": 0.027873445,
+      "cpu_total_ns": 111108999,
+      "idle_wakeups": 279,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 16678561333,
+      "duration_ns": 1457674917,
+      "cpu_percent": 0.029396705,
+      "cpu_total_ns": 111537416,
+      "idle_wakeups": 306,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 18136236250,
+      "duration_ns": 1465247708,
+      "cpu_percent": 0.035512793,
+      "cpu_total_ns": 112057916,
+      "idle_wakeups": 334,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 19601483958,
+      "duration_ns": 1388114167,
+      "cpu_percent": 0.031062651,
+      "cpu_total_ns": 112489083,
+      "idle_wakeups": 360,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 20989598125,
+      "duration_ns": 1377725625,
+      "cpu_percent": 0.029368493,
+      "cpu_total_ns": 112893708,
+      "idle_wakeups": 387,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 22367323750,
+      "duration_ns": 1413381541,
+      "cpu_percent": 0.033048613,
+      "cpu_total_ns": 113360791,
+      "idle_wakeups": 413,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 23780705291,
+      "duration_ns": 1456989375,
+      "cpu_percent": 0.030986162,
+      "cpu_total_ns": 113812291,
+      "idle_wakeups": 441,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 25237694666,
+      "duration_ns": 1386214917,
+      "cpu_percent": 0.026139919,
+      "cpu_total_ns": 114174624,
+      "idle_wakeups": 467,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 26623909583,
+      "duration_ns": 1393705167,
+      "cpu_percent": 0.026457057,
+      "cpu_total_ns": 114543374,
+      "idle_wakeups": 494,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 28017614750,
+      "duration_ns": 1396123083,
+      "cpu_percent": 0.023472318,
+      "cpu_total_ns": 114871041,
+      "idle_wakeups": 519,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 29413737833,
+      "duration_ns": 1405652417,
+      "cpu_percent": 0.026749058,
+      "cpu_total_ns": 115247125,
+      "idle_wakeups": 546,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 30819390250,
+      "duration_ns": 1409374958,
+      "cpu_percent": 0.028729772,
+      "cpu_total_ns": 115651916,
+      "idle_wakeups": 572,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 32228765208,
+      "duration_ns": 1414523625,
+      "cpu_percent": 0.028644581,
+      "cpu_total_ns": 116057083,
+      "idle_wakeups": 600,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 33643288833,
+      "duration_ns": 1438417625,
+      "cpu_percent": 0.026149344,
+      "cpu_total_ns": 116433291,
+      "idle_wakeups": 625,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 35081706458,
+      "duration_ns": 1373652000,
+      "cpu_percent": 0.030145755,
+      "cpu_total_ns": 116847333,
+      "idle_wakeups": 652,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 36455358458,
+      "duration_ns": 1366066875,
+      "cpu_percent": 0.027358341,
+      "cpu_total_ns": 117221124,
+      "idle_wakeups": 678,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 37821425333,
+      "duration_ns": 1362203792,
+      "cpu_percent": 0.025875807,
+      "cpu_total_ns": 117573582,
+      "idle_wakeups": 703,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 39183629125,
+      "duration_ns": 1372852375,
+      "cpu_percent": 0.029655841,
+      "cpu_total_ns": 117980749,
+      "idle_wakeups": 729,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 40556481500,
+      "duration_ns": 1467273125,
+      "cpu_percent": 0.028447519,
+      "cpu_total_ns": 118398166,
+      "idle_wakeups": 756,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 42023754625,
+      "duration_ns": 1373590375,
+      "cpu_percent": 0.031114788,
+      "cpu_total_ns": 118825583,
+      "idle_wakeups": 783,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 43397345000,
+      "duration_ns": 1379118583,
+      "cpu_percent": 0.026488953,
+      "cpu_total_ns": 119190916,
+      "idle_wakeups": 808,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 44776463583,
+      "duration_ns": 1513682167,
+      "cpu_percent": 0.027230294,
+      "cpu_total_ns": 119603083,
+      "idle_wakeups": 836,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 46290145750,
+      "duration_ns": 1374666541,
+      "cpu_percent": 0.028162226,
+      "cpu_total_ns": 119990208,
+      "idle_wakeups": 862,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 47664812291,
+      "duration_ns": 1354635959,
+      "cpu_percent": 0.029357506,
+      "cpu_total_ns": 120387957,
+      "idle_wakeups": 888,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 49019448250,
+      "duration_ns": 1416418291,
+      "cpu_percent": 0.02798802,
+      "cpu_total_ns": 120784374,
+      "idle_wakeups": 914,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 50435866541,
+      "duration_ns": 1358708250,
+      "cpu_percent": 0.029643461,
+      "cpu_total_ns": 121187124,
+      "idle_wakeups": 941,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 51794574791,
+      "duration_ns": 1375772834,
+      "cpu_percent": 0.031771632,
+      "cpu_total_ns": 121624166,
+      "idle_wakeups": 966,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 53170347625,
+      "duration_ns": 1382195541,
+      "cpu_percent": 0.031670639,
+      "cpu_total_ns": 122061916,
+      "idle_wakeups": 993,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 36159488
+    },
+    {
+      "start_ns": 54552543166,
+      "duration_ns": 1421996625,
+      "cpu_percent": 0.029043506,
+      "cpu_total_ns": 122474874,
+      "idle_wakeups": 1019,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 34766848
+    },
+    {
+      "start_ns": 55974539791,
+      "duration_ns": 1447284459,
+      "cpu_percent": 0.03008947,
+      "cpu_total_ns": 122910457,
+      "idle_wakeups": 1046,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 34766848
+    },
+    {
+      "start_ns": 57421824250,
+      "duration_ns": 1382867583,
+      "cpu_percent": 0.030721987,
+      "cpu_total_ns": 123335249,
+      "idle_wakeups": 1072,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 34766848
+    },
+    {
+      "start_ns": 58804691833,
+      "duration_ns": 2645409304,
+      "cpu_percent": 0.028509564,
+      "cpu_total_ns": 123754749,
+      "idle_wakeups": 1098,
+      "thread_count": 6,
+      "physical_footprint_bytes": 79495864,
+      "resident_bytes": 34766848
+    }
+  ]
+}

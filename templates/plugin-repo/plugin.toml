@@ -1,0 +1,13 @@
+id = "org.example.template-plugin"
+name = "Event Activity Template"
+version = "0.1.0"
+min_augur_version = "3.0.0"
+description = "A domain-neutral starter plugin that counts events and reports active windows."
+domain = "template"
+library = "template_plugin"
+host_commands = []
+
+[update]
+github_repo = "your-org/your-augur-plugins"
+asset_prefix = "template_plugin"
+token_env = "AUGUR_PLUGIN_GITHUB_TOKEN"

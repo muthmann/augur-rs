@@ -18,8 +18,8 @@ Before this change:
   without per-plugin host branches.
 - There was no shared mechanism for capturing action parameters in a
   schema-driven modal.
-- Single-cluster re-fit, commit, and discard flows for the EVE pipeline
-  needed hard-coded integration.
+- Recomputing, committing, or discarding a selected result required
+  plugin-specific integration instead of a reusable request contract.
 
 ## Decision
 
@@ -50,8 +50,8 @@ Introduce a generic host action bus on top of the persistent context bus:
 - One host rendering path covers every current and future plugin action.
 - Plugins control their action surface declaratively; host learns nothing
   domain-specific.
-- The bus is reusable: refit, commit, discard, and future per-row or
-  per-cluster operations all ride the same wire format.
+- The bus is reusable: recompute, commit, discard, and other per-row or
+  per-cluster operations all use the same wire format.
 - Discarded requests have no effect on plugin pipeline output, so
   byte-identical-on-discard is straightforward to verify.
 

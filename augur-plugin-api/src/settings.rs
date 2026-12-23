@@ -64,16 +64,11 @@ pub enum SettingKind {
         dialog: PathDialogKind,
         default: String,
     },
-    /// Momentary action button. The host sends `set_setting(key, true)` once
-    /// per click; the plugin treats every call as an edge, never as state.
-    /// This is the frame-independent trigger channel — it works with no camera
-    /// attached, unlike host-view actions, which are only delivered inside
-    /// `process_frame`.
-    ///
-    /// `get_setting` may return `false`, or a monotonic press counter when the
-    /// press must survive the host's settings-snapshot round-trip to a second
-    /// plugin instance (UI mirror → live worker): the receiving instance then
-    /// treats a counter increase as one press edge.
+    /// Momentary action button. Clicking dispatches directly to
+    /// [`Plugin::on_action`](crate::Plugin::on_action) with `action_id == key`
+    /// and `ActionScopePayload::Plugin` (no `set_setting` edge or counter).
+    /// This works immediately on the runtime-owned plugin instance even when no
+    /// camera is attached.
     ///
     /// A disabled button renders greyed out and never fires; use it to gate
     /// actions on missing prerequisites instead of rejecting the press.

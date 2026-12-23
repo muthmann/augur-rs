@@ -33,3 +33,7 @@ test-hdf5:
 # Release binaries as produced by .github/workflows/release.yml
 release:
     cargo build --release --locked --bin augur --bin AugurRS
+
+# AugurRS with click-to-comment UI feedback (needs a checkout of egui-clicket, see dev/augur-dev-gui)
+dev-gui:
+    cargo run --manifest-path dev/augur-dev-gui/Cargo.toml

@@ -1,0 +1,259 @@
+{
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "cache": "warm OS cache; fresh test processes",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "runs": [
+    {
+      "name": "binary_reads_and_backing",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::measurements::measure_decoded_read_buffering_and_file_backing",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {},
+      "elapsed_s": 5.464218124999999,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::measurements::measure_decoded_read_buffering_and_file_backing ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 4.75s\n\n",
+      "stderr": "decoded_buffer,bin,capacity=0,events=1000000,reads=1000001,warm_ms_min=427.711,median=430.669,max=450.022\ndecoded_buffer,bin,capacity=8192,events=1000000,reads=1709,warm_ms_min=4.201,median=4.347,max=4.434\ndecoded_buffer,bin,capacity=65536,events=1000000,reads=214,warm_ms_min=3.508,median=3.529,max=5.756\ndecoded_buffer,bin,capacity=262144,events=1000000,reads=54,warm_ms_min=3.499,median=3.625,max=3.680\ndecoded_backing,bin,file_backed=false,first_frame_ms_min=3.479,median=3.494,max=3.552,sequential_ms_median=1.372,seek_p95_ms=0.002,seek_p99_ms=0.003,resident_bytes=16000000,index_entries=0,source_reads=0,source_bytes=0\ndecoded_backing,bin,file_backed=true,first_frame_ms_min=0.191,median=0.197,max=0.259,sequential_ms_median=5.325,seek_p95_ms=0.133,seek_p99_ms=0.139,resident_bytes=8388608,index_entries=62,source_reads=236,source_bytes=39076466\ndecoded_buffer,npy,capacity=0,events=1000000,reads=1000004,warm_ms_min=423.388,median=424.293,max=429.477\ndecoded_buffer,npy,capacity=8192,events=1000000,reads=1954,warm_ms_min=5.375,median=5.383,max=5.487\ndecoded_buffer,npy,capacity=65536,events=1000000,reads=245,warm_ms_min=4.734,median=4.875,max=5.089\ndecoded_buffer,npy,capacity=262144,events=1000000,reads=62,warm_ms_min=4.497,median=4.638,max=4.669\ndecoded_backing,npy,file_backed=false,first_frame_ms_min=6.045,median=6.096,max=6.243,sequential_ms_median=1.428,seek_p95_ms=0.003,seek_p99_ms=0.005,resident_bytes=16000000,index_entries=0,source_reads=0,source_bytes=0\ndecoded_backing,npy,file_backed=true,first_frame_ms_min=6.323,median=6.476,max=6.711,sequential_ms_median=5.523,seek_p95_ms=0.132,seek_p99_ms=0.157,resident_bytes=8388608,index_entries=62,source_reads=235,source_bytes=60583056\n        5.45 real         1.14 user         3.56 sys\n            72253440  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                4591  page reclaims\n                   3  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  16  voluntary context switches\n                 759  involuntary context switches\n         51996402869  instructions retired\n         15067697073  cycles elapsed\n            70877592  peak memory footprint\n",
+      "peak_rss_bytes": 72253440
+    },
+    {
+      "name": "binary_reads_and_backing",
+      "trial": 2,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::measurements::measure_decoded_read_buffering_and_file_backing",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {},
+      "elapsed_s": 4.721250916999999,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::measurements::measure_decoded_read_buffering_and_file_backing ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 4.71s\n\n",
+      "stderr": "decoded_buffer,bin,capacity=0,events=1000000,reads=1000001,warm_ms_min=427.441,median=428.390,max=433.532\ndecoded_buffer,bin,capacity=8192,events=1000000,reads=1709,warm_ms_min=4.208,median=4.233,max=4.292\ndecoded_buffer,bin,capacity=65536,events=1000000,reads=214,warm_ms_min=3.509,median=3.530,max=3.564\ndecoded_buffer,bin,capacity=262144,events=1000000,reads=54,warm_ms_min=3.470,median=3.596,max=3.687\ndecoded_backing,bin,file_backed=false,first_frame_ms_min=3.469,median=3.489,max=3.771,sequential_ms_median=1.367,seek_p95_ms=0.002,seek_p99_ms=0.003,resident_bytes=16000000,index_entries=0,source_reads=0,source_bytes=0\ndecoded_backing,bin,file_backed=true,first_frame_ms_min=0.202,median=0.225,max=0.251,sequential_ms_median=5.553,seek_p95_ms=0.133,seek_p99_ms=0.143,resident_bytes=8388608,index_entries=62,source_reads=236,source_bytes=39076466\ndecoded_buffer,npy,capacity=0,events=1000000,reads=1000004,warm_ms_min=422.872,median=424.831,max=431.141\ndecoded_buffer,npy,capacity=8192,events=1000000,reads=1954,warm_ms_min=5.341,median=5.422,max=5.465\ndecoded_buffer,npy,capacity=65536,events=1000000,reads=245,warm_ms_min=4.660,median=4.727,max=4.881\ndecoded_buffer,npy,capacity=262144,events=1000000,reads=62,warm_ms_min=4.452,median=4.478,max=4.563\ndecoded_backing,npy,file_backed=false,first_frame_ms_min=5.945,median=5.986,max=6.230,sequential_ms_median=1.374,seek_p95_ms=0.002,seek_p99_ms=0.003,resident_bytes=16000000,index_entries=0,source_reads=0,source_bytes=0\ndecoded_backing,npy,file_backed=true,first_frame_ms_min=6.515,median=6.675,max=6.802,sequential_ms_median=5.398,seek_p95_ms=0.135,seek_p99_ms=0.154,resident_bytes=8388608,index_entries=62,source_reads=235,source_bytes=60583056\n        4.71 real         1.14 user         3.54 sys\n            69615616  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                4433  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  16  voluntary context switches\n                 817  involuntary context switches\n         51989744792  instructions retired\n         15050170932  cycles elapsed\n            68239768  peak memory footprint\n",
+      "peak_rss_bytes": 69615616
+    },
+    {
+      "name": "binary_reads_and_backing",
+      "trial": 3,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::measurements::measure_decoded_read_buffering_and_file_backing",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {},
+      "elapsed_s": 4.814275708000004,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::measurements::measure_decoded_read_buffering_and_file_backing ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 4.81s\n\n",
+      "stderr": "decoded_buffer,bin,capacity=0,events=1000000,reads=1000001,warm_ms_min=428.417,median=435.118,max=528.400\ndecoded_buffer,bin,capacity=8192,events=1000000,reads=1709,warm_ms_min=4.160,median=4.181,max=4.573\ndecoded_buffer,bin,capacity=65536,events=1000000,reads=214,warm_ms_min=3.489,median=3.508,max=3.546\ndecoded_buffer,bin,capacity=262144,events=1000000,reads=54,warm_ms_min=3.444,median=3.490,max=3.545\ndecoded_backing,bin,file_backed=false,first_frame_ms_min=3.471,median=3.492,max=3.733,sequential_ms_median=1.365,seek_p95_ms=0.002,seek_p99_ms=0.003,resident_bytes=16000000,index_entries=0,source_reads=0,source_bytes=0\ndecoded_backing,bin,file_backed=true,first_frame_ms_min=0.197,median=0.221,max=0.266,sequential_ms_median=5.360,seek_p95_ms=0.136,seek_p99_ms=0.153,resident_bytes=8388608,index_entries=62,source_reads=236,source_bytes=39076466\ndecoded_buffer,npy,capacity=0,events=1000000,reads=1000004,warm_ms_min=423.790,median=425.351,max=431.562\ndecoded_buffer,npy,capacity=8192,events=1000000,reads=1954,warm_ms_min=5.193,median=5.264,max=5.654\ndecoded_buffer,npy,capacity=65536,events=1000000,reads=245,warm_ms_min=4.579,median=4.588,max=4.646\ndecoded_buffer,npy,capacity=262144,events=1000000,reads=62,warm_ms_min=4.459,median=4.470,max=4.507\ndecoded_backing,npy,file_backed=false,first_frame_ms_min=5.937,median=5.966,max=5.971,sequential_ms_median=1.373,seek_p95_ms=0.002,seek_p99_ms=0.003,resident_bytes=16000000,index_entries=0,source_reads=0,source_bytes=0\ndecoded_backing,npy,file_backed=true,first_frame_ms_min=6.246,median=6.273,max=6.520,sequential_ms_median=5.136,seek_p95_ms=0.127,seek_p99_ms=0.132,resident_bytes=8388608,index_entries=62,source_reads=235,source_bytes=60583056\n        4.81 real         1.14 user         3.58 sys\n            60506112  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                3877  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   6  voluntary context switches\n                3642  involuntary context switches\n         52006260513  instructions retired\n         15116955656  cycles elapsed\n            59146672  peak memory footprint\n",
+      "peak_rss_bytes": 60506112
+    },
+    {
+      "name": "peak_memory_eager",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::memory_measurements::measure_decoded_peak_memory",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_DECODED_MEMORY_MODE": "eager"
+      },
+      "elapsed_s": 0.20985500000000457,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::memory_measurements::measure_decoded_peak_memory ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.20s\n\n",
+      "stderr": "decoded_memory,mode=eager,events=10000000,first_ms=45.493,sequential_ms=8.605,resident_bytes=160000000,index_entries=0\n        0.20 real         0.05 user         0.11 sys\n           162938880  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n               10129  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  95  voluntary context switches\n                  12  involuntary context switches\n          2022430936  instructions retired\n           558420282  cycles elapsed\n           161645000  peak memory footprint\n",
+      "peak_rss_bytes": 162938880
+    },
+    {
+      "name": "peak_memory_eager",
+      "trial": 2,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::memory_measurements::measure_decoded_peak_memory",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_DECODED_MEMORY_MODE": "eager"
+      },
+      "elapsed_s": 0.22953075000000212,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::memory_measurements::measure_decoded_peak_memory ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.22s\n\n",
+      "stderr": "decoded_memory,mode=eager,events=10000000,first_ms=46.280,sequential_ms=5.188,resident_bytes=160000000,index_entries=0\n        0.22 real         0.05 user         0.12 sys\n           162922496  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n               10128  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  99  voluntary context switches\n                  48  involuntary context switches\n          2014057620  instructions retired\n           562007651  cycles elapsed\n           161628616  peak memory footprint\n",
+      "peak_rss_bytes": 162922496
+    },
+    {
+      "name": "peak_memory_eager",
+      "trial": 3,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::memory_measurements::measure_decoded_peak_memory",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_DECODED_MEMORY_MODE": "eager"
+      },
+      "elapsed_s": 0.22722737499999823,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::memory_measurements::measure_decoded_peak_memory ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.22s\n\n",
+      "stderr": "decoded_memory,mode=eager,events=10000000,first_ms=48.089,sequential_ms=6.345,resident_bytes=160000000,index_entries=0\n        0.22 real         0.05 user         0.11 sys\n           163020800  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n               10134  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  75  voluntary context switches\n                  51  involuntary context switches\n          2026520682  instructions retired\n           563856685  cycles elapsed\n           161726920  peak memory footprint\n",
+      "peak_rss_bytes": 163020800
+    },
+    {
+      "name": "peak_memory_backed",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::memory_measurements::measure_decoded_peak_memory",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_DECODED_MEMORY_MODE": "backed"
+      },
+      "elapsed_s": 0.20500012500000508,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::memory_measurements::measure_decoded_peak_memory ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.20s\n\n",
+      "stderr": "decoded_memory,mode=backed,events=10000000,first_ms=0.836,sequential_ms=45.004,resident_bytes=8218624,index_entries=611\n        0.20 real         0.06 user         0.10 sys\n            11845632  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                 907  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  72  voluntary context switches\n                  17  involuntary context switches\n          1957489793  instructions retired\n           528074016  cycles elapsed\n            10486120  peak memory footprint\n",
+      "peak_rss_bytes": 11845632
+    },
+    {
+      "name": "peak_memory_backed",
+      "trial": 2,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::memory_measurements::measure_decoded_peak_memory",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_DECODED_MEMORY_MODE": "backed"
+      },
+      "elapsed_s": 0.214358292,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::memory_measurements::measure_decoded_peak_memory ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.21s\n\n",
+      "stderr": "decoded_memory,mode=backed,events=10000000,first_ms=0.812,sequential_ms=45.440,resident_bytes=8218624,index_entries=611\n        0.21 real         0.06 user         0.10 sys\n            11845632  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                 907  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  81  voluntary context switches\n                  26  involuntary context switches\n          1964573047  instructions retired\n           525810735  cycles elapsed\n            10469712  peak memory footprint\n",
+      "peak_rss_bytes": 11845632
+    },
+    {
+      "name": "peak_memory_backed",
+      "trial": 3,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "decoded_replay::storage::memory_measurements::measure_decoded_peak_memory",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "AUGUR_DECODED_MEMORY_MODE": "backed"
+      },
+      "elapsed_s": 0.22275216599999936,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest decoded_replay::storage::memory_measurements::measure_decoded_peak_memory ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.21s\n\n",
+      "stderr": "decoded_memory,mode=backed,events=10000000,first_ms=0.912,sequential_ms=47.327,resident_bytes=8218624,index_entries=611\n        0.21 real         0.06 user         0.10 sys\n            23969792  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                1647  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  74  voluntary context switches\n                  49  involuntary context switches\n          1981100763  instructions retired\n           546514423  cycles elapsed\n            22610280  peak memory footprint\n",
+      "peak_rss_bytes": 23969792
+    },
+    {
+      "name": "pipeline_stats",
+      "trial": 1,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "pipeline::tests::performance_pipeline_stats_timing_overhead",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {},
+      "elapsed_s": 0.0122049579999981,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest pipeline::tests::performance_pipeline_stats_timing_overhead ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.01s\n\n",
+      "stderr": "pipeline_stats timed=false writer_update_ns=0.653 snapshot_mean_us=0.089 samples=0\npipeline_stats timed=true writer_update_ns=3.241 snapshot_mean_us=0.972 samples=2048\n        0.00 real         0.00 user         0.00 sys\n             2555904  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                 340  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   0  voluntary context switches\n                   6  involuntary context switches\n            93405887  instructions retired\n            25232573  cycles elapsed\n             1245496  peak memory footprint\n",
+      "peak_rss_bytes": 2555904
+    },
+    {
+      "name": "pipeline_stats",
+      "trial": 2,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "pipeline::tests::performance_pipeline_stats_timing_overhead",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {},
+      "elapsed_s": 0.01136566599999611,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest pipeline::tests::performance_pipeline_stats_timing_overhead ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.00s\n\n",
+      "stderr": "pipeline_stats timed=false writer_update_ns=0.648 snapshot_mean_us=0.065 samples=0\npipeline_stats timed=true writer_update_ns=3.207 snapshot_mean_us=0.935 samples=2048\n        0.00 real         0.00 user         0.00 sys\n             2555904  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                 340  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   0  voluntary context switches\n                   7  involuntary context switches\n            93222208  instructions retired\n            24634571  cycles elapsed\n             1245496  peak memory footprint\n",
+      "peak_rss_bytes": 2555904
+    },
+    {
+      "name": "pipeline_stats",
+      "trial": 3,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/uthmann/Masterarbeit/coding/augur-rs/target/release/deps/augur_core-ba538def08190639",
+        "--exact",
+        "pipeline::tests::performance_pipeline_stats_timing_overhead",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "environment": {},
+      "elapsed_s": 0.011503083999997443,
+      "exit_code": 0,
+      "stdout": "\nrunning 1 test\ntest pipeline::tests::performance_pipeline_stats_timing_overhead ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 124 filtered out; finished in 0.00s\n\n",
+      "stderr": "pipeline_stats timed=false writer_update_ns=0.648 snapshot_mean_us=0.065 samples=0\npipeline_stats timed=true writer_update_ns=3.221 snapshot_mean_us=0.948 samples=2048\n        0.00 real         0.00 user         0.00 sys\n             2555904  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                 340  page reclaims\n                   0  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   0  voluntary context switches\n                   5  involuntary context switches\n            93233878  instructions retired\n            24726666  cycles elapsed\n             1261904  peak memory footprint\n",
+      "peak_rss_bytes": 2555904
+    }
+  ]
+}

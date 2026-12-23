@@ -25,7 +25,7 @@
 - **Execution context:** plugins receive
   `HostContext::execution()` → `{ mode, effects_allowed, session_id }`.
   `hardware_effects_allowed()` is `true` only in the active live-capture
-  worker. Hardware-owning plugins (Stage-A Teensy protocols) must fail
+  worker. Hardware-owning plugins must fail
   closed on everything else — a replayed recording can never re-arm
   laboratory hardware.
 
@@ -43,9 +43,8 @@
   timestamp falls in, and any trailing edges are flushed at EOF. The live
   preview never *forces* a frame on trigger time — doing so injected empty
   (black) frames whenever an edge ran ahead of a sparse CD stream, which
-  showed up as preview flicker. Exact trigger-only windows for A2-style
-  latency protocols come from the replay/offline `fetch_range` path, which is
-  unchanged.
+  showed up as preview flicker. Exact trigger-only windows come from the
+  replay/offline `fetch_range` path.
 - **The pending-annotation buffer is bounded.** Because only a CD-driven frame
   emission or the EOF flush drains it, a stream with too few CD events to close
   a window (a dark box, or a trigger-only protocol) would otherwise accumulate
@@ -61,23 +60,17 @@
 
 - Trigger-only recordings report a duration, advance replay time, produce
   preview frames, and return trigger-only (CD-empty) windows from
-  `fetch_range` — required for A2-style latency protocols.
-- Trigger timestamps are unwrapped across the 24-bit EVT3 rollover against
-  the CD stream's epoch (see ADR 026 for why they cannot self-unwrap).
+  `fetch_range`.
+- The decoder extends CD and trigger timestamps across observed sensor
+  rollovers. Augur applies one fixed seek-epoch offset to both streams and
+  clamps regressions independently; it never adds another rollover per trigger.
 - Only trigger channel 0 is supported; other channels are rejected at
   config validation.
-
-## Consumers
-
-The Stage-A calibration plugins (`stage-a-*` in augur-plugins): A1/A3 phase
-folding on the Teensy phase-0 TTL, A2 step-latency timing on the
-photodiode-comparator edge. See the knowledge-base spec
-(`methodology/stage-a-control-software.md`) for the protocol side.
 
 ## Key code
 
 - `augur-event-types`: `ExternalTriggerEvent`, `EventChunk.triggers`
-- `augur-core/src/evt3_timestamps.rs`: `SecondaryTimestampMapper`
+- `augur-core/src/evt3_timestamps.rs`: `Evt3TimestampMapper`
 - `augur-core/src/pipeline.rs`: decoder + frame windowing + EOF flush;
   `bound_pending_triggers` cap; `PipelineStatsSnapshot.{triggers_total,
   last_trigger_age_s, triggers_dropped}` edge counters

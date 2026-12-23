@@ -58,6 +58,34 @@ impl CompactEvent {
     pub const fn is_on(self) -> bool {
         self.polarity != 0
     }
+
+    /// Convert signed polarity values (`{-1, 0, +1}` or `{0, 1}`) into a canonical
+    /// unsigned polarity byte (`0` = OFF, `1` = ON).
+    pub const fn from_signed_polarity(x: u16, y: u16, timestamp_us: u64, polarity: i32) -> Self {
+        Self::new(x, y, timestamp_us, if polarity > 0 { 1 } else { 0 })
+    }
+}
+
+/// Sensor pixel dimensions `(width, height)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct SensorGeometry {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl SensorGeometry {
+    pub const fn new(width: u16, height: u16) -> Self {
+        Self { width, height }
+    }
+
+    pub const fn pixel_count(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    pub const fn contains(self, x: u16, y: u16) -> bool {
+        x < self.width && y < self.height
+    }
 }
 
 /// Returns the sub-slice of an ascending-timestamp event slice whose timestamps
@@ -71,7 +99,7 @@ pub fn inclusive_window(events: &[CompactEvent], start_us: u64, end_us: u64) -> 
     &events[start..end]
 }
 
-/// An EVT3 `EXT_TRIGGER` edge on the camera clock.
+/// A hardware external trigger edge on the sensor clock.
 ///
 /// The layout is a fixed 16-byte `#[repr(C)]` record so the same type can
 /// cross the dynamic plugin ABI unchanged. `level` is stored as a raw byte
@@ -81,9 +109,9 @@ pub fn inclusive_window(events: &[CompactEvent], start_us: u64, end_us: u64) -> 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ExternalTriggerEvent {
-    /// Camera-clock timestamp, unwrapped across the 24-bit EVT3 rollover.
+    /// Sensor-clock timestamp in microseconds.
     pub timestamp_us: u64,
-    /// EVT3 trigger channel id.
+    /// Trigger input channel id.
     pub id: u8,
     /// Edge level: 0 = falling, 1 = rising.
     pub level: u8,
@@ -204,6 +232,27 @@ impl FrameIndex {
 
     fn pop_front(&mut self) -> Option<FrameWindowEntry> {
         self.entries.pop_front()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventBatch {
+    pub events: Vec<CompactEvent>,
+    pub triggers: Vec<ExternalTriggerEvent>,
+}
+
+impl EventBatch {
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.triggers.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.triggers.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
     }
 }
 
@@ -1051,5 +1100,40 @@ mod tests {
         let chunk = ring.fetch_range(15, 25).expect("fetch");
 
         assert_eq!(chunk.events, vec![event(20, 2)]);
+    }
+
+    #[test]
+    fn signed_polarity_maps_negative_and_zero_to_off_and_positive_to_on() {
+        assert!(!CompactEvent::from_signed_polarity(1, 2, 10, -1).is_on());
+        assert!(!CompactEvent::from_signed_polarity(1, 2, 10, 0).is_on());
+        assert!(CompactEvent::from_signed_polarity(1, 2, 10, 1).is_on());
+    }
+
+    #[test]
+    fn sensor_geometry_checks_bounds_and_pixel_count() {
+        let geom = super::SensorGeometry::new(346, 260);
+        assert_eq!(geom.pixel_count(), 346 * 260);
+        assert!(geom.contains(0, 0));
+        assert!(geom.contains(345, 259));
+        assert!(!geom.contains(346, 0));
+        assert!(!geom.contains(0, 260));
+    }
+
+    #[test]
+    fn event_batch_tracks_length_and_clears_both_streams() {
+        let mut batch = super::EventBatch::default();
+        assert!(batch.is_empty());
+        assert_eq!(batch.len(), 0);
+
+        batch.events.push(event(10, 1));
+        batch
+            .triggers
+            .push(super::ExternalTriggerEvent::new(12, 0, true));
+        assert!(!batch.is_empty());
+        assert_eq!(batch.len(), 1);
+
+        batch.clear();
+        assert!(batch.is_empty());
+        assert!(batch.triggers.is_empty());
     }
 }

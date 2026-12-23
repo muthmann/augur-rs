@@ -3,24 +3,13 @@
 use augur_core::pipeline::{CdEvent, PreviewFrame};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 
-#[path = "../src/colormap.rs"]
-mod colormap;
-#[path = "../src/viewer_tools/line_profile.rs"]
-mod line_profile;
-#[path = "../src/preview.rs"]
-mod preview;
-// `line_profile` refers to its sibling as `super::scale_bar`; mounting it at
-// the bench crate root keeps that path resolvable outside `viewer_tools`.
-#[path = "../src/viewer_tools/scale_bar.rs"]
-mod scale_bar;
-#[path = "../src/theme.rs"]
-mod theme;
-
-use colormap::Colormap;
-use line_profile::LineProfileTool;
-use preview::{
-    compute_frame_histogram, frame_to_color_image, reset_preview_render_cache,
-    with_prepared_preview_frame, PreparedPreviewFrame, PreviewDisplaySettings, PreviewMode,
+use augur_gui::{
+    colormap::Colormap,
+    preview::{
+        compute_frame_histogram, frame_to_color_image, reset_preview_render_cache,
+        with_prepared_preview_frame, PreparedPreviewFrame, PreviewDisplaySettings, PreviewMode,
+    },
+    viewer_tools::line_profile::LineProfileTool,
 };
 
 #[derive(Clone, Copy)]
@@ -84,6 +73,7 @@ fn synthetic_frame(width: u16, height: u16, density: FixtureDensity) -> PreviewF
     }
 
     PreviewFrame {
+        produced_at: std::time::Instant::now(),
         width,
         height,
         pixels_on,

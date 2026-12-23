@@ -95,7 +95,7 @@ Operational notes:
 
 - Coordinates must stay inside the `1280 x 720` sensor area
 - The IMX636 hardware supports up to 64 masked pixels when programming the on-chip DEM slots
-- The GUI includes tooling to copy detected hotpixels into the mask list
+- The Hot-Pixel Detection plugin can add the pixels it finds to the mask list
 
 ## `digital_filter`
 
