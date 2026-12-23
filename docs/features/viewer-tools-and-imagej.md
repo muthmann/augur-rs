@@ -4,14 +4,14 @@
 
 In AugurRS v3.0, the general-purpose 2D inspection tools remain host-owned in `augur-gui`: pixel probing, histogram-based contrast, line profiles, ruler measurements, software annotations and ROI statistics, preview colormaps, and the scale bar. These tools are part of the recorder/investigation workspace, not runtime plugins.
 
-The ImageJ/Fiji streaming bridge has been extracted from `augur-gui` into an **external ABI v7 showcase implementation**. That implementation exists, but public distribution is still pending and there is currently no public download link. The host no longer contains the built-in `Tools -> Stream to ImageJ...` action, `augur-gui/src/external_tools/imagej.rs`, or `augur-gui/imagej-plugin/`. ImageJ-compatible LUT tables are visualization resources shared by the host; they do not imply that the ImageJ transport is still built in.
+Streaming to ImageJ or Fiji is a plugin, the [ImageJ Bridge](https://github.com/muthmann/augur-plugins#use-the-imagej-bridge). The colormaps derived from ImageJ belong to the host and work without it.
 
 ## Host-Owned Viewer Tools
 
 - Hovering the preview shows `x` and `y` plus a mode-aware pixel readout: most modes show `ON`, `OFF`, and `Total`, while `Time Surface` shows the rendered decay `Value` and `Total`.
-- Compact toolbar icons expose ROI, histogram, line-profile, ruler, annotation, zoom, crop, and popup actions. `Esc` clears the active drawing mode; `Delete` / `Backspace` removes the selected software annotation.
-- `Histogram` provides automatic percentile ranging, manual min/max, gamma, draggable range handles, and an inline display ramp. Its axes and caption follow the active preview semantics. A deferred OS viewport is used when supported, with an embedded fallback otherwise.
-- Preview modes cover magenta/cyan polarity, signed net count, summed ON+OFF intensity, and host-side time-surface decay with a configurable `Decay τ [ms]` control. The legacy enum name `PreviewMode::RedBlue` remains in code, but the actual ON/OFF colors are magenta and cyan.
+- Compact toolbar icons expose ROI, line-profile, ruler, annotation, zoom, crop, contrast, and popup actions. `Esc` clears the active drawing mode; `Delete` / `Backspace` removes the selected software annotation.
+- `Contrast` provides automatic ranging with an adjustable clip share, manual min/max, gamma, draggable range markers, and a strip with the resulting colors. Its caption follows the active preview semantics. Empty pixels are named as a share instead of plotted, because they would flatten every other bar. The panel floats inside the viewer window.
+- Preview modes cover magenta/cyan polarity, signed net count, summed ON+OFF intensity, and host-side time-surface decay with a configurable `decay` field. The legacy enum name `PreviewMode::RedBlue` remains in code, but the actual ON/OFF colors are magenta and cyan.
 - Intensity modes share `Colormap::{Grays, Fire, RedHot, Green, CyanHot, MagentaHot, Ice, BlueWhiteRed}` with host-rendered density views. The special polarity and time-surface paths have their own mode-aware display semantics.
 - Time-surface mode requests raw preview events. Until a raw-event frame is available, Augur falls back to grayscale intensity.
 - Preview-mode, time-surface, and contrast changes re-render the current frame immediately, including paused replay frames.
@@ -24,21 +24,13 @@ The ImageJ/Fiji streaming bridge has been extracted from `augur-gui` into an **e
 
 These inspection aids do not add camera-specific behavior to `augur-core`. Plugin analysis overlays use the runtime marker/output path, while interactive viewer-tool overlays are painted by the host workspace.
 
-## External ImageJ/Fiji Showcase Plugin
+## ImageJ Bridge Plugin
 
-ImageJ/Fiji interoperability now follows the same independent-plugin boundary as other domain workflows. The implementation has been validated locally, but it is not yet publicly distributed, so Augur does not currently provide a supported ImageJ installation procedure or repository URL.
+Install the ImageJ Bridge on the first start or with **Plugins ▸ Add Plugins…**, then follow its
+[setup steps](https://github.com/muthmann/augur-plugins#use-the-imagej-bridge). The plugin owns the
+connection, the ImageJ-side companion, and the count of dropped frames.
 
-After public release, use the project's own instructions to obtain compatible artifacts. The generic host-side flow will be:
-
-1. Install its `plugin.toml` and platform library in a dedicated subdirectory under `~/.augur/plugins/`.
-2. Restart AugurRS or choose **Plugins → Scan for New Plugins**.
-3. Enable and configure it through the generic plugin UI it provides.
-
-There is no host-owned ImageJ connection dialog, bundled `AugurBridge_.jar`, ImageJ status chip, or `Tools -> Stream to ImageJ...` menu in v3.0. Connection setup, any ImageJ-side companion artifact, streaming presentation, and transport/drop accounting belong to the external showcase project and must be verified against that project's documentation rather than assumed from the old built-in implementation.
-
-The host **Tools** menu now contains the host-owned Python event ingress action, **Listen for Python Events…** (or **Stop Python Ingress** while active). Generic plugin management remains under **Plugins**. See [Dynamic Plugin Loading](./dynamic-plugins.md) and the [Plugin Authoring Guide](./plugin-authoring-guide.md).
-
-This extraction does not remove TIFF export, host-view images, 2D annotations, scale calibration, or shared colormaps. It removes only the ImageJ-specific transport and its special-case host UI.
+TIFF export, annotations, scale calibration, and colormaps are part of the host and do not need it.
 
 ## Architecture Notes
 
@@ -50,8 +42,6 @@ This extraction does not remove TIFF export, host-view images, 2D annotations, s
 - `augur-gui/src/host_views/` renders plugin-declared datasets and views without plugin-specific transport hooks.
 - `augur-gui/src/app/mod.rs` owns application state. The former monolithic `app.rs` responsibilities are split across `app/ui_shell.rs` (menus and workspace UI), `app/capture_replay.rs` (preview/replay orchestration), `app/plugin_analysis.rs` (worker dispatch and plugin results), and the other focused `app/` modules.
 
-The external ImageJ implementation is intentionally not listed as a host source path: it is no longer part of this workspace.
-
 ## Verification
 
 Host-side checks:
@@ -62,4 +52,4 @@ cargo test -p augur-gui
 cargo fmt --all -- --check
 ```
 
-A manual GUI pass should cover polarity, signed-count, intensity, and time-surface modes in live and replay; histogram/manual contrast during paused replay; annotation movement and crop; line-profile distances; and calibrated versus uncalibrated scale readouts. ImageJ/Fiji connectivity belongs in the external showcase implementation's own test and release validation; public artifacts and instructions must be published before users can follow that flow.
+A manual GUI pass should cover polarity, signed-count, intensity, and time-surface modes in live and replay; histogram/manual contrast during paused replay; annotation movement and crop; line-profile distances; and calibrated versus uncalibrated scale readouts. ImageJ connectivity is tested in the plugin repository.

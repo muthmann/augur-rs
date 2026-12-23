@@ -13,7 +13,7 @@ The short version is:
 - Replay opening, TIFF export, analysis runs, Python ingress, recording finalization, and update checks/downloads use focused background threads where blocking work would otherwise stall repaint.
 - WGPU does not create a host-owned render thread. CPU command encoding is synchronous on the GUI thread; GPU execution proceeds through the driver.
 
-The former built-in ImageJ TCP worker is gone. ImageJ/Fiji streaming was extracted into an external ABI v7 showcase plugin, so any transport threads it creates are owned and documented by that plugin, not by `augur-gui`.
+The former built-in ImageJ TCP worker is gone. ImageJ/Fiji streaming is the external ImageJ Bridge plugin, so any transport threads it creates are owned and documented by that plugin, not by `augur-gui`.
 
 ## Thread Inventory
 
@@ -125,7 +125,7 @@ The `eframe::App` implementation is in `augur-gui/src/app/ui_shell.rs`. Each rep
 6. resolve dirty host-view registries; and
 7. draw menus, panels, viewer canvases, host views, and other egui windows.
 
-`update_preview_texture` sends plugin work to the worker through `dispatch_live_analysis` for active live capture/playback. For paused replay and explicit current-frame recomputation, `CameraApp::run_analysis` also queues a `LiveAnalysisJob` to the same worker, but with effects disabled. It is not a synchronous GUI-side plugin pass. Built-in hotpixel processing remains GUI-owned.
+`update_preview_texture` sends plugin work to the worker through `dispatch_live_analysis` for active live capture/playback. For paused replay and explicit current-frame recomputation, `CameraApp::run_analysis` also queues a `LiveAnalysisJob` to the same worker, but with effects disabled. It is not a synchronous GUI-side plugin pass.
 
 The 2D renderer in `augur-gui/src/preview_renderer/` and 3D renderer in `augur-gui/src/inspection_3d/` build/upload CPU-side scene data and encode WGPU command buffers on this GUI thread.
 
@@ -223,4 +223,4 @@ cargo test -p augur-runtime
 cargo test -p augur-gui
 ```
 
-For changes to this model, also trace every new thread's shutdown/join path, every queue's full behavior, and every plugin callback's lifetime. Validate ImageJ behavior in the external showcase plugin repository rather than adding it back to this host inventory.
+For changes to this model, also trace every new thread's shutdown/join path, every queue's full behavior, and every plugin callback's lifetime. Validate ImageJ behavior in the plugin repository rather than adding it back to this host inventory.

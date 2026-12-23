@@ -6,7 +6,7 @@
 
 Live sensor monitoring can be recorded alongside a native RAW event stream or a
 decoded `.es`/`.dat` event stream. With IMX636 hardware, the operator enables
-**Record sensor monitoring** in the Capture card. The option is off by default
+**Record sensor monitoring** in the **Recording** section of the settings panel. The option is off by default
 and is locked for the duration of a recording.
 
 The option is part of the persisted global camera configuration and named
@@ -102,17 +102,9 @@ polarity balance, and any device overflow counter that becomes available.
 
 ## Capture UX
 
-The left Camera Settings panel now starts with a fixed Capture card containing:
-
-- camera state and direct Probe/Preview/Record/Stop actions;
-- the RAW output target and file chooser;
-- the opt-in telemetry checkbox and companion filename/rates;
-- telemetry written/dropped counts while recording;
-- Apply Settings only when live settings are dirty.
-
-The central idle state also offers Probe Camera/Open Replay actions, followed by
-Preview/Record once a camera has been detected. The Camera/File menus remain
-available as secondary access paths.
+The settings panel starts with a **Recording** section containing the file name, the folder, and
+the opt-in sensor-monitoring checkbox. Record and Stop are in the header above the preview.
+Apply Settings appears below the panel while the camera runs.
 
 ## Files
 
@@ -120,7 +112,7 @@ available as secondary access paths.
 - `augur-core/src/pipeline/{mod,telemetry}.rs` — scheduler, CSV writer, failure
   counters, payload-offset brackets, companion-path helper
 - `augur-prophesee/src/sensors/imx636.rs` — physical field-selective reads
-- `augur-gui/src/app.rs` — opt-in state and Capture card
+- `augur-gui/src/app.rs` — opt-in state and Recording section
 - `augur-gui/src/viewer_widget.rs` — central idle call-to-action
 - `docs/adr/031-sensor-telemetry-companion-recording.md` — architectural
   rationale and time-model decision

@@ -6,7 +6,7 @@ Examples below use the installed `augur` binary. From a source checkout, replace
 
 ```bash
 cargo run --bin augur -- --help
-cargo run --bin augur -- status --driver simulated
+cargo run --bin augur -- devices
 ```
 
 ## Command Summary
@@ -24,6 +24,8 @@ augur config set-bias <KEY> <VALUE> [--config <PATH>]
 augur config set-roi <X> <Y> <WIDTH> <HEIGHT> [--config <PATH>]
 augur config set-mask <X> <Y> [--config <PATH>]
 augur plugins [--plugins-dir <DIR>] list
+augur plugins [--plugins-dir <DIR>] available
+augur plugins [--plugins-dir <DIR>] install <NAME>...
 augur plugins [--plugins-dir <DIR>] check-updates
 augur plugins [--plugins-dir <DIR>] update [--yes]
 augur update [--check-only] [--yes]
@@ -35,11 +37,11 @@ augur update [--check-only] [--yes]
 
 `status` and `record` accept the same selection flags:
 
-- `--driver <ID>` selects a registered camera driver. Use `simulated` for the built-in Simulated Event Camera.
+- `--driver <ID>` selects a registered camera driver (built-in or loaded from a camera-source plugin).
 - `--device <ID>` selects a device ID. It can be combined with `--driver` or used on its own to find a matching registered device.
 - With neither flag, Augur opens the first available physical camera. Virtual drivers are not selected automatically.
 
-Run `augur devices` to see the driver and device IDs available on the current machine. The simulated camera always enumerates device `sim-0` with a `640x480` stream. `devices`, `status`, and `record` also accept `--plugins-dir <DIR>` to load camera-source plugins from an explicit existing directory; without the flag they use `~/.augur/plugins/` when present. Registered drivers are labelled `[hardware]` or `[virtual]`.
+Run `augur devices` to see the driver and device IDs available on the current machine. `devices`, `status`, and `record` also accept `--plugins-dir <DIR>` to load camera-source plugins from an explicit existing directory; without the flag they use `~/.augur/plugins/` when present. Registered drivers are labelled `[hardware]` or `[virtual]`.
 
 ## `devices`
 
@@ -49,7 +51,7 @@ List registered camera drivers and detected devices, including each driver's def
 augur devices
 ```
 
-The registered drivers include the Prophesee hardware backend and the built-in simulated backend, plus any loaded camera-source plugins, so this command is also useful without camera hardware.
+The registered drivers include the built-in Prophesee hardware backend plus any loaded camera-source plugins.
 
 ## `status`
 
@@ -58,13 +60,13 @@ Open a camera and print its identity, geometry, configured ROI and pixel-mask st
 ```bash
 augur status
 augur status --config augur.toml
-augur status --driver simulated
-augur status --driver simulated --device sim-0
+augur status --driver <DRIVER_ID>
+augur status --driver <DRIVER_ID> --device <DEVICE_ID>
 ```
 
 Flags:
 
-- `--config <PATH>` reads camera settings from a TOML file; without an existing file, built-in defaults are shown.
+- `--config <PATH>` reads camera settings from a TOML file. A path that does not exist is an error. Without the flag, the settings that a recording would use are shown.
 - `--driver <ID>` selects the driver.
 - `--device <ID>` selects the device.
 
@@ -72,19 +74,19 @@ Flags:
 
 ## `record`
 
-Record a camera stream to `<OUTPUT>`. For an EVK4, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. For native-packet requests, every extension other than `.raw` (matched case-insensitively) is normalized to `.raw`, including at the core `OpenedCamera` recording boundary. Decoded sources, including the simulated camera and camera-source plugins, default to `.es`; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`. DAT rejects a first timestamp above `u32::MAX`, later timestamp decreases, and ambiguous sparse wraps or gaps of at least `2^32` µs that cannot round-trip; choose ES for arbitrary absolute timestamp epochs or timelines with such gaps.
+Record a camera stream to `<OUTPUT>`. For an EVK4, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. For native-packet requests, every extension other than `.raw` (matched case-insensitively) is normalized to `.raw`, including at the core `OpenedCamera` recording boundary. Decoded sources such as camera-source plugins default to `.es`; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`. DAT rejects a first timestamp above `u32::MAX`, later timestamp decreases, and ambiguous sparse wraps or gaps of at least `2^32` µs that cannot round-trip; choose ES for arbitrary absolute timestamp epochs or timelines with such gaps.
 
 ```bash
 augur record captures/session.raw
 augur record captures/session.raw --config augur.toml --duration-s 30
 augur record captures/session.raw --driver prophesee-evk4 --device <DEVICE_ID>
-augur record captures/simulated.es --driver simulated --duration-s 10
+augur record captures/plugin.es --driver <DRIVER_ID> --duration-s 10
 augur record captures/session.raw --experiment-id exp-42 --operator "Ada Lovelace" --notes "baseline"
 ```
 
 Flags:
 
-- `--config <PATH>` loads the camera configuration; otherwise defaults appropriate to the opened camera are used.
+- `--config <PATH>` loads the camera configuration. A path that does not exist is an error, so a typo cannot start a recording with other settings. Without the flag, defaults appropriate to the opened camera are used.
 - `--plugins-dir <DIR>` loads camera-source plugins from an explicit existing directory instead of the default plugin directory.
 - `--driver <ID>` and `--device <ID>` select the camera as described above.
 - `--duration-s <SECONDS>` stops automatically after the requested whole-second duration. Without it, recording continues until natural source EOF or `Ctrl+C`.
@@ -130,7 +132,7 @@ threshold = 12.5
 
 ## `config`
 
-The mutating subcommands default to `augur.toml` in the current working directory. Each also accepts `--config <PATH>` after its positional arguments to use another file.
+The mutating subcommands default to `augur.toml` in the current working directory. Each also accepts `--config <PATH>` after its positional arguments to use another file. A file that does not exist yet is created with the full sensor area of the built-in camera driver (1280 × 720 for the EVK4). Fields missing from an existing file take their defaults.
 
 ### `config show`
 
@@ -158,7 +160,7 @@ Replace the ROI rectangle with `x`, `y`, `width`, and `height`, then validate it
 
 ```bash
 augur config set-roi 100 50 640 360
-augur config set-roi 0 0 640 480 --config profiles/simulated.toml
+augur config set-roi 0 0 640 480 --config profiles/custom.toml
 ```
 
 ### `config set-mask`
@@ -172,7 +174,7 @@ augur config set-mask 10 20 --config profiles/fast.toml
 
 ## `plugins`
 
-Plugin commands scan `~/.augur/plugins/` by default. Pass the parent-level `--plugins-dir <DIR>` **before** `list`, `check-updates`, or `update` to use another directory.
+Plugin commands scan `~/.augur/plugins/` by default. Pass the parent-level `--plugins-dir <DIR>` **before** the subcommand to use another directory.
 
 ### `plugins list`
 
@@ -181,6 +183,15 @@ Load and list installed plugins, including version, status, stable manifest ID w
 ```bash
 augur plugins list
 augur plugins --plugins-dir ./plugins list
+```
+
+### `plugins available` and `plugins install`
+
+`available` lists the plugins that AugurRS can download. `install` downloads the latest release of one or more of them, verifies it, and places it in the plugin directory. It never overwrites an installed plugin; use `plugins update` for that.
+
+```bash
+augur plugins available
+augur plugins install hot-pixels imagej-bridge
 ```
 
 ### `plugins check-updates`

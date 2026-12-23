@@ -6,6 +6,8 @@ AugurRS v3.0 can check an installed dynamic plugin's own GitHub releases and ins
 
 Update support is compiled through the `self-update` feature, which is enabled by default in both `augur-gui` and `augur-cli`. Plugins without an `[update]` table continue to load normally but are skipped by update checks.
 
+This page covers updates of installed plugins. For the first installation, see [Plugin Catalog And First Start](./plugin-catalog.md).
+
 ## Configure `plugin.toml`
 
 Add an `[update]` table alongside the normal manifest fields:

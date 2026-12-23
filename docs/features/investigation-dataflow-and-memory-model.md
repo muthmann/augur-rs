@@ -196,7 +196,7 @@ Owner: `augur-gui::CameraApp`
 
 - stores the newest processed `PreviewFrame`
 - is the authoritative source for the displayed 2D preview image
-- is also the frame passed into hotpixel detection and runtime plugins
+- is also the frame passed into runtime plugins
 
 ### `PointCloudState`
 
@@ -302,7 +302,6 @@ Source:
 
 Produced by:
 
-- host-owned tools such as hotpixel detection
 - runtime plugins through `HostOutput`
 
 These are painted on top of the preview image in `viewer_widget.rs`.

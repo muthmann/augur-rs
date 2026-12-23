@@ -16,29 +16,35 @@ A single menu bar row at the top of the window:
 
 | Menu | Contents |
 |---|---|
-| `File` | Output path/browse, Open Replay, Save/Load Config, Named Profiles, Close Replay, Export TIFF Stack during replay |
-| `Camera` | Probe Camera, dynamically registered Hardware drivers and Virtual / plugin sources, Preview, Record, Stop, Apply Settings; replay mode adds Play/Pause, Restart, and Speed selection |
+| `File` | Open Recording, Save/Load Config, Named Profiles, Close Replay, Export TIFF Stack during replay |
+| `Camera` | Probe Camera, dynamically registered Hardware drivers and Virtual / plugin sources, Start Preview, Record, Stop, Apply Settings; replay mode adds Play/Pause, Restart, and Speed selection |
 | `Settings` | Pixel scale, sensor geometry, Acq time, EventStore budget, and advanced preview / point-cloud / disk-writer controls |
-| `View` | Freeze live views, toggle Settings/Analysis panels and the scale bar, open plugin views, toggle Dark Mode, switch investigation layout (2D / Split / 3D) |
+| `View` | Freeze live views, toggle Settings/Analysis panels and the scale bar (with its position), link the 2D ROI to 3D and tables, open plugin views, choose the Theme (System / Light / Dark), switch investigation layout (2D / Split / 3D) |
 | `Tools` | Listen for Python Events or stop the active Python ingress listener |
-| `Plugins` | Plugin Manager, Scan for New Plugins, Open Plugins Folder |
-| `Analysis` | New Analysis, Analysis Runs, Hotpixel Detection, and per-plugin enable/disable checkboxes when analysis tools exist |
+| `Plugins` | Add Plugins, Plugin Manager, Scan for New Plugins, Open Plugins Folder |
+| `Analysis` | New Analysis, Analysis Runs, and per-plugin enable/disable checkboxes when analysis tools exist |
 | `Help` | Application version, update controls, documentation, and issue reporting |
 
-The right side of the menu bar shows the investigation layout selector (`2D` / `Split` / `3D`), Python ingress status when active, and the current camera/session status label.
+The panel icons at the far left and far right of the menu bar show or hide the two side panels (`⌘[` and `⌘]`). The right side also shows the investigation layout selector (`2D` / `Split` / `3D`), Python ingress status when active, and the current camera/session status label.
 
-### Hardware-Free Live Preview
+### Camera-Source Plugins
 
-While idle, choose `Camera -> Virtual / plugin sources -> Simulated Event Camera (simulated)` to select the built-in simulator, then choose `Camera -> Preview`. The Camera menu is generated from the registered drivers, so discovered camera-source plugins appear in the same dynamic groups. The simulator generates a `640x480` synthetic stream with moving edges, an orbiting spot, and sparse background noise. Preview, investigation, plugin analysis, and recording work without hardware. Set an output such as `captures/simulated.es` and choose `Camera -> Record` to write Event Stream v2.0 DVS plus a `.toml` sidecar.
+The `Camera` menu is generated from registered hardware drivers and discovered ABI v7 camera-source plugins (`Hardware drivers` and `Virtual / plugin sources`). While idle, select any plugin-provided source and choose `Camera -> Start Preview` to run live preview, investigation, and plugin analysis. Set an output such as `captures/session.es` and choose `Camera -> Record` to write Event Stream v2.0 DVS plus a `.toml` sidecar.
 
 ---
 
 ## Settings Panel (Left)
 
-Camera-only controls are shown in the left panel.
+The left panel holds the recording target and the camera controls.
 
-- the panel collapses from a separator-edge arrow instead of the toolbar
-- the full panel body is scrollable
+- the icon at the far left of the menu bar, or `⌘[`, hides the panel; drag its edge to resize it
+- the panel body scrolls, and `Apply Settings` stays visible below it while the camera runs
+
+### Recording
+
+- `File name` and `Folder` say where the next recording goes. `Choose…` opens a dialog in the current folder
+- a double-clicked app records to `~/AugurRS`; started from a terminal, it records to the current directory
+- `Add timestamp to name`, `Record sensor monitoring` (cameras that support it), and `Lock settings while recording` apply to the next recording
 
 ### Live camera sessions
 
@@ -65,24 +71,29 @@ Camera-only controls are shown in the left panel.
 
 ## Analysis Panel (Right)
 
-When built-in hotpixel detection or at least one runtime plugin is enabled, a
-right-side **Analysis Tools** panel appears.
+The right-side **Analysis** panel shows the layers and one card per installed
+plugin. Without plugins, it offers **Add Plugins…** instead.
 
-- built-in **Hotpixel Detection** gets its own host-owned section in the panel
-- each enabled runtime plugin gets its own section below that
+- the eye icon on a card switches the plugin on or off; the choice is remembered for the next start
 - runtime-loaded plugins expose declarative settings and status entries through the FFI host
 - plugins can exchange per-frame derived data through the shared context bus
 - hiding the panel does not disable plugin execution
-- disabling hotpixel detection and all runtime plugins hides the panel automatically
 - the full panel body is scrollable
 - collapse and expand happen from the panel edge, not the top toolbar
 
 ### Available analysis tools
 
-- **Hotpixel Detection** — built-in persistent hotpixel detection plus one-click DEM-mask copy
-- **Runtime plugins** — ABI v7 plugins loaded from `~/.augur/plugins/`, with host-managed enable toggles, DAG dependency ordering, declarative settings/status, host views, and unified actions/overlays
+ABI v7 plugins loaded from `~/.augur/plugins/`, with host-managed enable toggles, DAG dependency ordering, declarative settings/status, host views, and unified actions/overlays
 
 See the [Plugin Authoring Guide](./features/plugin-authoring-guide.md) for the plugin host model.
+
+## Add Plugins
+
+On the first start, AugurRS asks which plugins you want to use. **Hot-Pixel Detection** is preselected; the **ImageJ Bridge** is the other choice. AugurRS downloads the selected plugins from GitHub, verifies them, and switches them on. Choose **Plugins ▸ Add Plugins…** to do this later.
+
+With Hot-Pixel Detection on, click **Mask detected pixels** on its card to add the highlighted pixels to **Pixel Mask (DEM)** in the camera settings, then click **Apply Settings**.
+
+See [Plugin Catalog And First Start](./features/plugin-catalog.md) for details.
 
 ## Plugin Manager
 
@@ -100,6 +111,15 @@ Use the toolbar **Plugins** menu to open the **Plugin Manager** window.
 - public and private GitHub releases are supported; private feeds use the environment variable named by the manifest's `token_env`, and every downloaded asset must match `SHA256SUMS`
 
 The equivalent CLI workflow is `augur plugins list`, `augur plugins check-updates`, and `augur plugins update`. For release configuration, see the [plugin repository template](../templates/plugin-repo/README.md#3-configure-release-updates).
+
+---
+
+## Start, Record, Replay
+
+- The empty preview offers every way to begin: `Start Camera`, `Start Simulation` when a simulation plugin is installed (a menu if there are several), and `Open Recording…`. Each needs one click; no separate probe is required
+- While a source runs, `Record` and `Stop` are at the top right of the preview. During a recording the red button reads `Stop Recording`
+- After a recording, the empty preview names the saved file and offers `Replay` for it
+- `⌘P` starts the preview and `⌘R` a recording
 
 ---
 
@@ -149,21 +169,22 @@ Additional keyboard shortcuts:
 
 The right-side investigation inspector shows:
 
-- **Workspace** section: ROI linking controls, selected and hovered rows
+- **Results from**: which run or preview the results on screen come from. It only appears when there are results
+- **Selected**: the linked selection, while there is one
 - **Layers** section: grouped controls separating raw-event ON/OFF point-cloud styling from analysis layers, with per-layer visibility toggles, style presets, and color pickers
-- **Status & warnings** section: concrete warning messages, stale-parameter indicators, and provenance notices
-- **Analysis Extensions** cards: host hotpixel detection plus enabled runtime plugins, each showing status metrics, dependency links, and collapsible parameter settings
+- **Notices**: one line at the bottom when there is something to report, such as a warning or an outdated parameter. Click it for the full list
+- **Analysis Extensions** cards: installed plugins, each showing status metrics, dependency links, and collapsible parameter settings
 - a reminder that raw-event history controls live in the 3D toolbar
 
 ### 2D preview tools
 
 - hover the preview to read the current sensor-space `x, y` position together with a mode-aware pixel readout: most modes show ON / OFF / Total, while `Time Surface` shows the rendered decay `Value` plus `Total`
-- the preview toolbar uses compact icon buttons with hover tooltips for ROI, line profile, ruler, annotation, histogram, zoom, and popup actions, and it stays on one row instead of wrapping the hover readout below the preview
-- `Histogram` opens a mode-aware histogram plus brightness/contrast window with labeled intensity/count axes, hover readouts, Auto percentile, manual min/max, gamma controls, draggable marker handles, and a display-ramp preview
-- the scroll area below the preview includes a `Mode` selector for red-blue polarity, signed count, time surface, and summed-intensity colormap rendering
-- when `Time Surface` is active, a logarithmic `Decay τ [ms]` slider controls the temporal decay constant and Augur automatically requests raw preview events
+- the preview toolbar uses compact icon buttons with hover tooltips for ROI, line profile, ruler, annotation, zoom, crop, preview mode, contrast, and popup actions, and it stays on one row
+- `Contrast` opens a panel with the histogram of the current frame. Drag its two markers, or edit `Range`, to set black and white; the strip below shows the resulting colors. `Auto` follows the image, `Manual` keeps the range, and `Reset` restores the defaults
+- the mode list in the toolbar switches between ON/OFF polarity, signed count, time surface, and summed-intensity colormap rendering
+- when `Time Surface` is active, the `decay` field next to the mode list sets the time constant in ms and Augur automatically requests raw preview events
 - `Select ROI` turns the preview into a rectangular drag tool that writes back to `CameraConfig::roi`; during replay the disabled tooltip points users to rectangle annotations instead
-- `Line Profile` samples ON and OFF intensity along a dragged line, opens after the drag completes, and includes labeled axes plus an optional ON+OFF sum trace
+- `Line Profile` samples ON and OFF intensity along a dragged line, opens a panel after the drag completes, and includes labeled axes plus an optional ON+OFF sum trace
 - `Ruler` measures dragged distances in both pixels and µm using the current pixel scale
 - `Rect` and `Ellipse` add host-side software annotations; selecting one shows ROI statistics for ON, OFF, and combined channels
 - the `Annotations` list is directly interactive: each row shows the ROI color, clicking a row selects it immediately, switches back to pointer/edit mode, and keeps visible ROI numbering contiguous after deletes
@@ -172,7 +193,7 @@ The right-side investigation inspector shows:
 - zoom-out, zoom-in, and fit-to-window icon buttons control zoom
 - when zoomed in, dragging the image pans the viewport
 - `Crop to ROI` switches between full-frame and ROI-only rendering without changing the allocated canvas size; with a selected software annotation it crops to that ROI, otherwise it falls back to the hardware ROI, and ellipse crop uses the ellipse bounding box
-- a scale-bar overlay can be toggled from `View` or from the preview controls and positioned in any corner
+- a scale-bar overlay can be toggled and positioned in any corner from `View`
 - `Enlarge` opens a larger resizable popup that reuses the same zoom/crop/ROI state as the main preview
 - host-owned linked markers are painted on top of the preview image, including generic marker-overlay shapes and overlay hit-testing for cross-view selection
 
@@ -190,7 +211,7 @@ The 3D view renders raw events and plugin data on a GPU-accelerated WGPU point c
 - **Double-click / `F`**: focus on selection
 
 **3D toolbar controls:**
-- **Axis presets** (`XY` / `XT` / `YT`): snap to standard orthographic-like views
+- **Axis presets**: `XY` is the front view and matches the 2D image, `XT` looks from above (x against time), and `YT` from the side (time against y)
 - **Depth slab sliders**: clip the visible depth (time) range
 - **Point scale**: adjust rendered point size
 - **History range**: how far back in time to show raw events
@@ -266,7 +287,7 @@ setting still applies to live preview instead of replay.
 time range, acquisition time, optional ROI crop, and output path, then writes one 16-bit grayscale
 TIFF page per accumulation window.
 
-When replay is paused, changing any hotpixel or plugin parameter triggers an immediate recompute of the current frame. All views update in place, providing instant feedback for parameter tuning without re-running the full recording.
+When replay is paused, changing any plugin parameter triggers an immediate recompute of the current frame. All views update in place, providing instant feedback for parameter tuning without re-running the full recording.
 
 At EOF, replay shuts down its controller threads but stays in replay mode so the last frame, timeline, and transport controls remain available. Use `Restart`, drag the timeline, or click `Stop` to leave replay mode.
 
@@ -276,10 +297,10 @@ At EOF, replay shuts down its controller threads but stays in replay mode so the
 
 The 2D preview uses a shared display model for the base image and ROI-grid overlay:
 
-- `Auto` mode updates the display max from the active mode's histogram percentile (`90.0` to `100.0`)
-- `Manual` mode lets you pin display min/max from the histogram window for repeatable inspection
+- `Auto` mode follows the active mode's histogram; `Clip` sets the share of the brightest pixels that may saturate (`0` to `10` %)
+- `Manual` mode lets you pin display min/max in the Contrast panel for repeatable inspection
 - `Gamma` defaults to `0.5`, which keeps the previous square-root-like look while allowing flatter or steeper contrast curves
-- `Red-Blue Polarity` uses red for ON-dominant pixels, blue for OFF-dominant pixels, and magenta when both polarities balance at the same pixel
+- `Polarity` uses magenta for ON-dominant and cyan for OFF-dominant pixels, the same colors as the 3D view and the statistics
 - `Signed Count` maps the net polarity (`ON - OFF`) through a blue-white-red diverging ramp while preserving a black background for pixels with no events
 - `Time Surface` renders `exp(-(t_now - t_last) / τ)` in grayscale; if the current frame does not yet carry raw events, Augur falls back to grayscale summed intensity until a raw-event frame arrives
 - the intensity modes combine ON+OFF into one channel for grayscale or false-color inspection
@@ -287,17 +308,17 @@ The 2D preview uses a shared display model for the base image and ROI-grid overl
 - changing the preview mode, time-surface decay, or histogram contrast controls immediately re-renders the current frame, including paused replay frames
 - ruler, line-profile, and scale-bar overlays use outline/shadow rendering so they remain readable on bright colormaps
 
-In 3D-only layout, the scroll area switches to point-cloud metrics instead of 2D display controls. In split layout, both sets of controls are accessible within their respective panes.
+The 3D canvas has its own controls: view direction, `History`, `Points` (size and maximum count), `Reset`, and `Fit`. All layouts share the replay transport, statistics, and `Diagnostics` below the image; opened diagnostics shrink the image instead of covering it.
 
 ---
 
 ## External Tools And Plugins
 
-ImageJ/Fiji streaming is **not a built-in GUI menu or tool** in v3.0. An external ABI v7 showcase implementation exists, but public distribution is still pending and there is currently no public download link. Once it is published, follow that project's actual installation and ImageJ-side setup instructions; the generic host installation location is a dedicated `plugin.toml` plus platform library directory under `~/.augur/plugins/`. There is no `Tools -> Stream to ImageJ...` menu in the host.
+To stream live frames to ImageJ or Fiji, install the **ImageJ Bridge** with **Plugins ▸ Add Plugins…** and follow its [setup steps](https://github.com/muthmann/augur-plugins#use-the-imagej-bridge).
 
 The built-in `Tools` menu is reserved for **Python Event Ingress**. Choose `Tools -> Listen for Python Events…` to accept finite NumPy event datasets published by the host-owned `augur_events` client. It accepts structured arrays produced by `faery`, `tonic`, and `expelliarmus`, as well as mappings or objects exposing event fields. See [Python Event Ingress](./features/python-event-ingress.md).
 
-Histogram and line-profile tools also use deferred OS windows when the backend supports them, with embedded `egui::Window` fallbacks on backends that do not.
+The contrast and line-profile panels float inside the window that shows the preview and can be moved freely.
 
 ---
 
@@ -305,7 +326,7 @@ Histogram and line-profile tools also use deferred OS windows when the backend s
 
 Status, warning, and error labels adapt to the active GUI theme.
 
-- `View -> Dark Mode` lets you switch the whole GUI between light and dark appearance explicitly instead of relying only on the OS default
+- the GUI follows the appearance of the desktop, also when it changes while the app runs; `View -> Theme` fixes it to light or dark
 - warning and error text uses egui's theme-aware foreground colors, so replay notices, missing-dependency warnings, load errors, and runtime error messages stay readable in both light and dark mode
 - replay and plugin success labels use a darker mid-green instead of a very bright light-green
 - analysis info messages use a darker blue for better contrast on light backgrounds

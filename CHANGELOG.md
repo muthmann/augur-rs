@@ -1,16 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### ⚠ BREAKING CHANGES
-
-* **plugin-api:** `FfiMarkerOverlayItem` gains `source_dataset_id` and `source_row_id` fields and `PLUGIN_ABI_VERSION` bumps from 3 to 4. Runtime plugins must rebuild against current `augur-plugin-api`.
-
-### Features
-
-* ✨ clickable 2D overlays bound to their backing row via marker `source_row`, with reason-first summary card for rejected-fit rows.
-* ✨ generic host action bus: plugins declare `HostActionDescriptor`s with `Dataset`/`Row`/`Cluster` scope and an optional `param_schema`; the host renders scope-aware buttons plus a schema-driven modal and publishes `HostActionRequest`s to `CTX_INVESTIGATION_ACTION_REQUESTS`.
-
 ## [2.2.1](https://github.com/muthmann/augur-rs/compare/v2.2.0...v2.2.1) (2026-09-08)
 
 

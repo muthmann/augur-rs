@@ -48,7 +48,7 @@ because macOS refuses to launch a bundle whose signature no longer validates aft
 modification, which is exactly what the updater does.
 
 The DMG carries the app, an `Applications` symlink, and a first-launch note covering the
-right-click-Open step Gatekeeper requires for unsigned downloads.
+one-time approval Gatekeeper requires for downloads that are not notarized.
 
 ### Linux
 

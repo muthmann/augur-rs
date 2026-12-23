@@ -5,7 +5,7 @@ These notes capture feature-level behavior and implementation constraints useful
 ## Plugin Ecosystem
 
 This repository defines the generic plugin API, runtime loader, host-side analysis UI, and
-built-in tools (hotpixel detection, ROI-grid overlay). Plugin implementations and their
+built-in viewer tools. Plugin implementations and their
 application-specific documentation are maintained independently of the host.
 
 See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the ABI v7 interface spec, [Dynamic Plugin Loading](./dynamic-plugins.md) for the install/reload workflow, and [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) for GitHub release assets, checksum verification, private repositories, and GUI/CLI updates. The standalone [plugin repository template](../../templates/plugin-repo/README.md) includes an ABI v7 starter and release workflow.
@@ -48,13 +48,14 @@ See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the ABI v7 int
 - [Investigation Table Trustworthiness](./investigation-table-trustworthiness.md) — declarative TableV1 provenance/display metadata, summary card, paginated TableWindow, auto-seek on row selection
 - [Clickable 2D Overlays And Row Inspection](./investigation-clickable-overlays.md) — marker `source_row`, linked row selection, metadata-driven inspector, cross-span persistence
 - [Investigation Action Requests](./investigation-action-requests.md) — plugin-declared dataset/row/cluster actions, host-rendered modal, request delivery, and retirement
-- [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md) — host-owned histogram/colormap/measurement/annotation/scale-bar tools, shared LUTs, and the external ABI v7 ImageJ/Fiji showcase implementation (public distribution pending)
+- [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md) — host-owned histogram/colormap/measurement/annotation/scale-bar tools, shared LUTs, and the ImageJ Bridge plugin
 - [Reusable Viewer Widget](./reusable-viewer-widget.md) — one shared central viewer component for the main window and popup host
 - [Viewer Toolbar And Status Layout](./viewer-toolbar-and-status-layout.md) — consistent toolbar/display-strip/footer structure across the 2D and 3D viewers
-- [Built-In Hotpixel Detection](./built-in-hotpixel-detection.md) — host-owned hotpixel detection, overlays, and DEM-mask copy flow
+- [Plugin Catalog And First Start](./plugin-catalog.md) — choosing and installing plugins, and what the GUI remembers between starts
 - [Plugin Authoring Guide](./plugin-authoring-guide.md) — ABI v7 single worker-owned instances, unified marker overlays/actions, DAG dependencies, binary datasets, `StreamMetadata`, and the optional control vtable
 - [Host View Registry](./host-view-registry.md) — generic dataset/view descriptors, precedence rules, host-rendered tables, plots, and images
 - [Dynamic Plugin Loading](./dynamic-plugins.md) — ABI v7 plugin directory layout, manifest expectations, single-instance ownership, and Plugin Manager workflow
 - [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) — `[update]` manifest configuration, platform release assets, mandatory `SHA256SUMS`, private GitHub repositories, safe GUI unload/reload, and `augur plugins` CLI flows
 - [Output File Timestamps](./output-file-timestamps.md) — overwrite protection and automatic timestamp suffixes for recordings
 - [Session Log and Crash Visibility](./session-log-and-crash-visibility.md) — append-only session log with a panic hook and a breadcrumb that detects unclean exits; the activity line identifies the active run (ADR 034)
+- [UI Feedback Tickets](./ui-feedback-tickets.md) — `just dev-gui` development launcher that turns a click on any GUI element into a local ticket with its source line

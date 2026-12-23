@@ -6,29 +6,24 @@
 3D investigation pane:
 
 - the viewport itself
-- a compact `Display` strip for rendering-specific controls
-- the replay transport directly below the display strip when replay is active
+- the replay transport directly below it when replay is active
 - a compact footer for live status plus expandable diagnostics
 
-The 2D viewer keeps editing/navigation tools above the canvas, while display controls, replay
-transport, and diagnostics now live below the image so the data viewport gets first priority.
+All tools and display controls sit in one toolbar above the canvas. Replay transport, statistics,
+and diagnostics are below the image.
 
 ## Behavior
 
 - The 2D viewer toolbar keeps pointer/ROI/measurement/annotation tools, zoom controls, crop,
-  histogram, and popup actions.
-- The 2D `Display` strip now owns:
-  - preview mode selection
-  - scale-bar visibility and position
-  - time-surface decay tuning, visible as a stable control in the strip
-  - annotation count ("Annotations: N shape(s)")
+  and popup actions, plus the display controls: preview mode, decay (only in Time Surface), and
+  contrast.
 - Replay controls are composed by the viewer itself in 2D-only and split layouts, so main and popup
-  viewers use the same row order: header, toolbar, canvas, display strip, transport, footer.
+  viewers use the same row order: header, toolbar, canvas, transport, footer.
 - In split mode, the header and 2D toolbar are shared across the central viewer column; only the
   actual 2D and 3D viewport band is split.
 - The 2D footer now shows a one-line summary with preview throughput (□ Mev/s · ↑ MB/s · ◯ elapsed),
   frame ON/OFF balance, hover readout, and ruler measurements. Expanded diagnostics keep pipeline stats, runtime-dirty state,
-  analysis warnings, notices, hotpixel masking actions, replay-open progress, and errors.
+  analysis warnings, notices, replay-open progress, and errors.
 - The same footer line carries the live **sensor conditions** — scene illumination and die
   temperature — because a bias setting only means something against the light level and
   temperature it was chosen under, and this is the one place both are readable without opening
@@ -47,12 +42,14 @@ transport, and diagnostics now live below the image so the data viewport gets fi
   - raw-event history range
   - raw-event max-point budget
 - The 3D footer now summarizes visible layers, point count, retained history, and active focus
-  volume, with expandable orientation and control guidance below.
-- Both display strips stay open unconditionally; the toggle UI and its associated state field have
-  been removed.
+  volume on one line; its hover text explains the orientation.
+- There is no separate display strip. Scale-bar settings are in the `View` menu.
+- The 3D-only layout uses the same transport, statistics, and diagnostics rows as the other two.
+- The height of the status rows is measured, so opened diagnostics shrink the image (up to 220 px,
+  then they scroll) instead of being cut off.
 - The split divider spans only the viewport band between shared chrome rows. It no longer runs
-  through the header, toolbar, display strip, replay transport, and diagnostics footer.
-- The 2D canvas keeps a minimum vertical budget in tight split panes so the toolbar/display strip
+  through the header, toolbar, replay transport, and diagnostics footer.
+- The 2D canvas keeps a minimum vertical budget in tight split panes so the toolbar
   cannot consume the whole pane and leave only a blank sliver.
 - In replay/read-only viewer paths, the 2D canvas auto-fits the active hardware ROI. If replay
   metadata does not expose a tight ROI, it falls back to a padded active-pixel bound so inactive
@@ -64,15 +61,15 @@ transport, and diagnostics now live below the image so the data viewport gets fi
   active, regardless of whether the file duration was scanned.
 - Switching from a 3D-only layout back to split or 2D-only refreshes the 2D preview texture from
   the latest decoded frame when one is already available.
-- Main, split, and popup viewers use stable per-pane ID scopes for toolbars, display strips, and
+- Main, split, and popup viewers use stable per-pane ID scopes for toolbars and
   split panes to avoid duplicate egui widget IDs.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `augur-gui/src/viewer_widget.rs` | shared 2D toolbar/display-strip/footer composition and diagnostics |
-| `augur-gui/src/inspection_3d.rs` | 3D toolbar/display-strip/footer composition and retained-history status |
+| `augur-gui/src/viewer_widget.rs` | shared 2D toolbar/footer composition and diagnostics |
+| `augur-gui/src/inspection_3d.rs` | 3D toolbar/footer composition and retained-history status |
 
 ## Verification
 

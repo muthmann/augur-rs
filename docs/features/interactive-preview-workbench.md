@@ -9,14 +9,14 @@ Historical note: this document describes the original shared-workspace pass, upd
 ## 2D Preview Behavior
 
 - Hovering the preview shows the current sensor-space `x, y` cursor position and a mode-aware pixel readout.
-- Compact toolbar icons expose ROI, histogram, line-profile, ruler, annotation, zoom, crop, and popup actions with hover tooltips.
+- Compact toolbar icons expose ROI, line-profile, ruler, annotation, zoom, crop, contrast, and popup actions with hover tooltips.
 - `Select ROI` turns the preview into a rectangular drag tool that writes back to `CameraConfig::roi`.
 - The ROI settings section has a `Reset to full frame` button that restores `x 0, y 0` at the reported sensor size; it is disabled while the ROI already covers the whole sensor.
 - Zoom-out, zoom-in, and fit-to-window controls adjust preview zoom, and drag-panning is available while zoomed in.
 - `Crop to ROI` switches between full-sensor and ROI-only rendering without changing the allocated canvas size. It uses the selected software annotation when one exists, otherwise the hardware ROI.
 - `Esc` clears the active drawing state, and `Delete` / `Backspace` removes the selected annotation.
 - Annotation-row clicks select the ROI, return to pointer/edit mode, keep visible numbering contiguous after deletion, and show the annotation's canvas color. Rectangle and ellipse annotations can be moved by dragging in pointer mode.
-- Histogram and line-profile tools use deferred OS viewports when supported, with embedded `egui::Window` fallbacks otherwise. The line-profile window opens after the drag completes.
+- Contrast and line profile are floating panels inside the window that shows the preview. They edit the viewer state directly; the former separate OS windows worked on a copy that the next frame overwrote. The line-profile panel opens after the drag completes.
 - `Enlarge` opens a native popup through `show_viewport_deferred`, reusing the same preview state and replay controls; the main window shows a placeholder while the popup is active.
 
 The configured hardware ROI is outlined on the full-frame preview, and an in-progress drag is drawn live over the image.
@@ -37,16 +37,16 @@ The 3D path:
 ## Side Panels
 
 - Settings and analysis panels are scrollable end to end.
-- Collapse/expand controls live on the panel separator edges instead of the top toolbar.
-- Collapsed arrows are frameless and compact; the collapsed strip remains visible for restoration.
-- The **Analysis Tools** panel appears when built-in hotpixel detection or at least one runtime plugin is enabled; disabling both hides it again. Hiding the panel does not disable execution, and it is not an ImageJ/external-tool status area.
+- The panel icons at both ends of the menu bar show and hide them; hidden panels leave no strip behind.
+- Both panels are resizable.
+- The **Analysis** panel lists the installed plugins, or offers **Add Plugins…** when there are none. Hiding the panel does not disable execution, and it is not an ImageJ/external-tool status area.
 
 ## Menu Bar Layout
 
 A single menu-bar row contains **File**, **Analysis**, **Camera**, **Settings**, **View**, **Tools**, **Plugins**, and **Help**:
 
 - **File** — output/replay actions, configuration persistence, and TIFF export where applicable.
-- **Analysis** — deterministic analysis runs plus live hotpixel/plugin enablement.
+- **Analysis** — deterministic analysis runs plus live plugin enablement.
 - **Camera** — probe, preview, record, stop, apply, and replay transport actions appropriate to the current mode.
 - **Settings** — pixel scale, sensor geometry, acquisition time, retained-history budget, profiles, and advanced tuning.
 - **View** — side panels, investigation layout, scale bar, and appearance controls.
@@ -54,7 +54,7 @@ A single menu-bar row contains **File**, **Analysis**, **Camera**, **Settings**,
 - **Plugins** — **Plugin Manager…**, **Scan for New Plugins**, and **Open Plugins Folder**.
 - **Help** — version, application updates, documentation, and issue reporting.
 
-The right side contains the **2D / Split / 3D** layout selector, current camera/session status, and Python ingress status when active. In v3.0 there is no built-in ImageJ action or ImageJ bridge status. An external ABI v7 ImageJ/Fiji showcase implementation exists, but public distribution is still pending; once published, it will be installed and managed through the generic plugin system. See [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md).
+The right side contains the **2D / Split / 3D** layout selector, current camera/session status, and Python ingress status when active. Streaming to ImageJ or Fiji is a plugin and shows its status on its own card. See [Viewer Tools And ImageJ Bridge](./viewer-tools-and-imagej.md).
 
 ## Replay Transport Bar
 

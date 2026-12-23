@@ -64,7 +64,7 @@ HDF5 replay support is compiled behind the `hdf5` feature on `augur-core` / `aug
 
 ## GUI Workflow
 
-1. Click `Open Replay` from the toolbar while the app is idle.
+1. While the app is idle, click `Open Recording…` in the empty preview or choose `File -> Open Recording…`. After a recording, `Replay` opens the file just written.
 2. AugurRS opens the selected file with `RawFileCamera::open` or `DecodedEventFileCamera::open` and starts a preview-only pipeline.
 3. The center panel switches to `Replay` mode and shows:
    - `Play` / `Pause`

@@ -11,7 +11,7 @@ Augur now has two explicit analysis paths that share the egui-free
 - **Offline analysis** runs the same plugin phases over a whole file with a
   deterministic timestamp windower, then exports plugin host-view datasets.
 
-The built-in hotpixel tool remains host-owned in `augur-gui`; dynamic plugin
+Dynamic plugin
 loading, retained event history, host context callbacks, and offline analysis
 orchestration live in `augur-runtime`.
 

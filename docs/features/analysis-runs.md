@@ -37,8 +37,8 @@ reports a successful run that silently omitted a requested analysis plugin.
 
 ## Provenance
 
-The workspace inspector shows a **Data source** badge naming what it
-displays:
+When there are results, the analysis panel shows a **Results from** chip
+naming what it displays:
 
 - **Live preview ≈** — approximate worker output; cadence can lag under load
 - **run name** — exact results of a finished analysis run (range + window in

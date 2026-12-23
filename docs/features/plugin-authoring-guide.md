@@ -4,7 +4,7 @@
 
 AugurRS v3.0 uses runtime-loaded, independently distributed plugins built against **Plugin ABI v7**. `augur-plugin-api` owns the generic contract, `augur-runtime` loads libraries and executes plugins, and `augur-gui` renders settings, status, overlays, and declarative host views. Domain algorithms and companion payload types belong in external plugin repositories, not in `augur-core` or the host workspace.
 
-Host-owned tools such as hotpixel detection and the 2D viewer tools remain built into `augur-gui`; they are not plugins. An external ABI v7 ImageJ/Fiji showcase implementation exists rather than a built-in host tool, but its public distribution is still pending.
+The 2D viewer tools remain built into `augur-gui`; they are not plugins. [Hot-Pixel Detection](https://github.com/muthmann/augur-plugins) is a compact example of a frame plugin that draws an overlay and uses a host command.
 
 ## Quick Start From The Standalone Template
 

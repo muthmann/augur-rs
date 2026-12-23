@@ -1,9 +1,19 @@
 # Getting Started
 
+## Install
+
+Download the installer for your system from the
+[latest release](https://github.com/muthmann/augur-rs/releases/latest). See
+[Installing](./releases.md#installing) for the first launch on each platform and
+[Known Limitations](./releases.md#known-limitations) before you rely on a binary release.
+
+To build AugurRS yourself, continue below.
+
 ## Requirements
 
 - Rust toolchain with Cargo installed
 - macOS, Linux, or Windows
+- On Linux, the packages listed in [install-linux-deps.sh](../.github/scripts/install-linux-deps.sh)
 
 **For live camera capture only** (not needed for replay and analysis):
 - Prophesee EVK4 with IMX636 sensor
@@ -68,7 +78,7 @@ selection, and plugin analysis.
 cargo run -p augur-gui --bin AugurRS
 ```
 
-1. Use `File -> Open Replay` to load a `.raw`, `.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, or `.h5` / `.hdf5` file.
+1. Use `File -> Open Recording…` to load a `.raw`, `.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, or `.h5` / `.hdf5` file.
 2. Press `2` or use the toolbar to switch to split 2D+3D view.
 3. Use the timeline to scrub through the recording.
 4. Enable plugins from `Analysis` to run live analysis on the replayed data.
@@ -77,22 +87,45 @@ cargo run -p augur-gui --bin AugurRS
 
 HDF5 replay requires a build with the `hdf5` feature as described above. AEDAT 4.0 replay supports uncompressed and LZ4-compressed files; Event Stream replay supports v2.0 DVS and ATIS streams. DAT, ES, and AEDAT4 currently reject input files above 256 MiB because their replay path is eager until file-backed support lands. AEDAT4 additionally enforces cumulative decoded-length and vector-capacity limits, so compressed inputs cannot expand without bound.
 
-## Hardware-Free Live Preview
+## Camera-Source Plugins & Virtual Cameras
 
-The built-in **Simulated Event Camera** generates a `640x480` synthetic event stream, so you can exercise live preview and plugin analysis without connecting hardware.
+AugurRS does not bundle a built-in camera simulator. Virtual cameras, simulators, and third-party hardware backends are loaded dynamically as ABI v7 **camera-source plugins** (`CameraSourcePlugin`).
 
-In the GUI, choose `Camera -> Virtual / plugin sources -> Simulated Event Camera (simulated)`, then `Camera -> Preview`. The Camera menu is populated dynamically from registered hardware and virtual/plugin drivers, so camera-source plugins appear there as well. On the CLI, enumerate the registered drivers and query the simulated device with:
+In the GUI, installed camera-source plugins appear automatically in the `Camera` menu under `Hardware drivers` or `Virtual / plugin sources`; select a source and choose `Camera -> Preview`. On the CLI, enumerate registered drivers and inspect a specific driver with:
 
 ```bash
 cargo run --bin augur -- devices
-cargo run --bin augur -- status --driver simulated
+cargo run --bin augur -- status --driver <DRIVER_ID>
 ```
 
-The simulated device ID is `sim-0`; select it explicitly with `--device sim-0` when needed. Automatic camera opening skips virtual drivers, so use `--driver simulated` for this source.
+Automatic camera opening skips virtual drivers, so pass `--driver <DRIVER_ID>` (and optionally `--device <DEVICE_ID>`) for virtual sources.
 
 If you have a Prophesee EVK4 and want to do physical camera capture, continue below.
 
 ---
+
+## Camera Access
+
+macOS needs no setup.
+
+### Windows Camera Driver
+
+AugurRS opens the EVK4 through libusb, which on Windows only works for devices bound to **WinUSB**.
+Windows ships no driver for the EVK4, so without one the camera appears in Device Manager under
+**Other devices** (Code 28) and AugurRS reports:
+
+```text
+transport error: no Treuzell-compatible EVK device found
+```
+
+Install the [Prophesee Metavision SDK](https://www.prophesee.ai/metavision-intelligence/) for
+Windows. Its installer includes the EVK driver; AugurRS uses only that driver, not the SDK itself.
+Then replug the camera. It should now appear under **Universal Serial Bus devices**.
+
+### Linux Permissions
+
+A non-root user needs write access to the USB device, which is usually granted with a udev rule for
+the camera's USB vendor and product ID.
 
 ## Confirm the Camera Is Reachable
 
@@ -142,13 +175,13 @@ cargo run -p augur-gui --bin AugurRS
 
 Suggested first run:
 
-1. Choose `Camera -> Probe Camera` to detect the EVK4 and populate device information. For a hardware-free session, select `Simulated Event Camera (simulated)` under `Camera -> Virtual / plugin sources` instead.
-2. Choose `Camera -> Preview` to start live display.
+1. Click `Start Camera` in the empty preview to detect the EVK4 and start live display. Without a camera, click `Start Simulation` (needs a simulation plugin) or `Open Recording…`.
+2. Click the contrast icon in the preview toolbar if the image is too dark or too bright.
 3. Press `2` to switch to split 2D+3D view and see live events in both preview and 3D point cloud.
 4. Adjust pixel scale, acquisition time, or retained history budget from the top-bar `Settings` menu.
 5. Adjust ROI, pixel mask, or digital filters in the left settings panel when the selected driver supports those controls.
 6. Click `Apply Settings` to push live camera changes while previewing.
-7. Choose an output path and `Camera -> Record` when ready. Native EVK4 packets produce `.raw`; decoded sources, including the simulator, support `.es` recording (and `.dat` when its timestamp/coordinate limits fit). For example, use `captures/simulated.es` for a simulated recording.
+7. Set the file name and folder under `Recording` in the left panel and click `Record` when ready. Native EVK4 packets produce `.raw`; decoded camera-source plugins support `.es` recording (and `.dat` when its timestamp/coordinate limits fit).
 
 ## Next Steps
 

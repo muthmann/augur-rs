@@ -59,7 +59,7 @@ token_env = "AUGUR_PLUGIN_GITHUB_TOKEN"
 | `description` | no | One-line summary shown by the host. |
 | `domain` | no | Category tag; the manager displays `-` when omitted. |
 | `library` | no | Library file or base name. If omitted or unresolved, the loader auto-discovers exactly one library with the current platform extension. |
-| `host_commands` | no | Closed allowlist of host-operation verbs: `start_recording`, `stop_recording`, `apply_camera_configuration`, and `restore_camera_configuration`. The default is empty. GUI consent and execution checks still apply. |
+| `host_commands` | no | Closed allowlist of host-operation verbs: `start_recording`, `stop_recording`, `apply_camera_configuration`, `restore_camera_configuration`, and `add_to_pixel_mask`. The default is empty. GUI consent and execution checks still apply. |
 | `update` | no | `[update]` table with required `github_repo` and optional `asset_prefix` / `token_env`. Omission disables update checks for this plugin, not loading. |
 
 For `library = "augur_plugin_example"`, the loader tries `augur_plugin_example.<ext>` and `libaugur_plugin_example.<ext>`. A value already ending in the platform extension is also accepted. If auto-discovery finds multiple candidate libraries, specify `library` explicitly.
@@ -81,7 +81,7 @@ Each `DynPlugin` owns its instance and dynamic library. In the GUI, the `LiveAna
 
 `ManagedPlugin` owns the `enabled` flag. Newly discovered plugins start disabled; a successful rescan preserves enablement by plugin directory. Disabling sends `PluginDiscontinuity::Disabled` without destroying the instance. Unload disables and drops it. Reload replaces the instance and preserves the previous enabled state only when the new library loads successfully.
 
-Load failures are recorded per plugin instead of aborting the application. They also appear in the analysis panel's **Status & warnings** section, so an unavailable plugin cannot be hidden by an otherwise clean session.
+Load failures are recorded per plugin instead of aborting the application. They also appear in the notices line at the bottom of the analysis panel, so an unavailable plugin cannot be hidden by an otherwise clean session.
 
 ## Plugin Manager Workflow
 

@@ -45,6 +45,7 @@ Requests are deduplicated by `(source_plugin_id, request_id)`. Reusing an ID for
 | `HostCommand::StopRecording` | `stop_recording` | `RecordingFinalized` or `RecordingPartial` |
 | `HostCommand::ApplyCameraConfiguration` | `apply_camera_configuration` | `CameraConfigurationApplied` |
 | `HostCommand::RestoreCameraConfiguration` | `restore_camera_configuration` | `CameraConfigurationRestored` |
+| `HostCommand::AddToPixelMask` | `add_to_pixel_mask` | `PixelMaskUpdated` |
 
 A command without its manifest declaration is rejected as `undeclared_host_command`. Declaration is only the first gate: the GUI remains the host-command arbiter and applies its own persisted user consent and current-state validation. Replies arrive in the requesting plugin's `PluginControlInbox::host_replies` as `HostCommandReply` values. Other failures use `HostCommandOutcome::Rejected` with a code and message.
 
@@ -64,6 +65,10 @@ Without `root_dir`, the host uses its configured output directory. Absolute base
 `HostCommand::StopRecording` finalizes through the normal pipeline. `RecordingFinalized` reports the actual path, byte size, SHA-256, and duration. `RecordingPartial` reports the actual path and every available file fact plus a `reason`, so a failed finalization is not presented as a complete recording. Hashing runs off the GUI thread.
 
 For a plugin-owned recording started from Preview and stopped by that plugin, the host restores Preview before delivering the final receipt. Manual and pipeline-error stops also produce a terminal receipt under the original start request ID, but do not reopen a device the operator closed or that failed. The write-once reply cache prevents that terminal receipt from displacing a cached `RecordingStarted` response.
+
+## Pixel-Mask Command
+
+`HostCommand::AddToPixelMask` adds pixels to the mask in the camera settings. The user sees them there and sends them to the camera with **Apply**. `PixelMaskUpdated` reports how many pixels were `added`, `already_masked`, and `over_limit` (no free mask slot). The command is rejected with `settings_locked`, `pixel_mask_unsupported`, or `pixel_outside_sensor`; a rejected command changes nothing.
 
 ## Camera-Configuration Commands
 

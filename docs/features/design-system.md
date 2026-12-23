@@ -803,3 +803,18 @@ All pass; 145 tests green in `augur-gui`.
   remain.
 - Optional alternate "Augury" indigo-violet brand accent (chat-2
   proposal — held until you ask).
+
+## 2026-12-23 — review before 3.0
+
+This section supersedes the earlier notes on the capture card, the display strip, the Workspace and
+`Status & warnings` sections, the collapse arrows, and the red/blue raw-event colours of the 3D view.
+
+- Every column starts with `theme::panel_header` (34 px), so the lines of the side panels and the
+  viewer meet.
+- `theme::record_button` is the only red button. Record and Stop are in the viewer header.
+- One polarity pair everywhere: magenta for ON, cyan for OFF, in the preview, the 3D view, the
+  statistics, and the line profile.
+- Floating tool panels use `theme::window_title`; egui's heading size is meant for documents.
+- Messages: a toast confirms what the user cannot see, such as the path of a saved recording. A
+  started or stopped preview is visible and gets none.
+- `Diagnostics` opens by itself for warnings and errors, not for information.
