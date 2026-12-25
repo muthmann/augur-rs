@@ -2,7 +2,7 @@
 
 ## Summary
 
-Plugin marker overlays now carry an optional `source_row = (dataset_id, row_id)`
+Plugin marker overlays carry an optional `source_row = (dataset_id, row_id)`
 that the host uses as the authoritative selection key on click. When a user
 clicks a marker backed by a dataset row, the host selects that row, emphasizes
 its contributing events across the 2D and 3D views, and auto-seeks to the row's
@@ -27,9 +27,9 @@ plugins that have not opted in keep working.
 
 ## Host Behavior
 
-- `pick_overlay_candidate` (`augur-gui/src/viewer_widget.rs`) prefers
+- `pick_overlay_candidate` (`augur-gui/src/viewer_widget/canvas.rs`) prefers
   `marker.source_row` over the layer's dataset id when building the
-  `StableRowKey`. Cross-dataset links are now expressible without the marker
+  `StableRowKey`. Cross-dataset links are expressible without the marker
   layer and the source row needing to share a dataset id.
 - Row selection flows through the shared path
   (`App::handle_viewer_output` → `set_single_selection` +
@@ -45,9 +45,9 @@ plugins that have not opted in keep working.
 | Path | Role |
 | --- | --- |
 | `augur-plugin-api/src/ffi.rs` | `FfiMarkerOverlayItem::{source_dataset_id, source_row_id}` |
-| `augur-core/src/analysis/mod.rs` | `MarkerOverlayItem::source_row` |
+| `augur-core/src/analysis.rs` | `MarkerOverlayItem::source_row` |
 | `augur-runtime/src/lib.rs` | FFI → `MarkerOverlayItem::source_row` bridge in `add_marker_overlay` |
-| `augur-gui/src/viewer_widget.rs` | `pick_overlay_candidate` precedence, regression test `overlay_picker_prefers_explicit_source_row_over_layer_dataset_id` |
+| `augur-gui/src/viewer_widget/canvas.rs` | `pick_overlay_candidate` precedence, regression test `overlay_picker_prefers_explicit_source_row_over_layer_dataset_id` |
 
 ## Related
 

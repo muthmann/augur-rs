@@ -2,7 +2,7 @@
 
 ## Summary
 
-AugurRS can replay Prophesee HDF5 recordings (`.h5` / `.hdf5`) when `augur-gui` is built with the `hdf5` feature, but many real captures are compressed with Prophesee's ECF codec (HDF5 filter `0x8ECF`). Those files need both a system HDF5 installation and the Prophesee HDF5 ECF plugin available through `HDF5_PLUGIN_PATH`.
+AugurRS can replay HDF5 recordings (`.h5` / `.hdf5`) when `augur-gui` is built with the `hdf5` feature. It reads Prophesee `CD/events` datasets and the columnar `events/{t,x,y,p}` layout of Open Neuromorphic and DSEC. Many Prophesee captures are compressed with Prophesee's ECF codec (HDF5 filter `0x8ECF`). Those files need both a system HDF5 installation and the Prophesee HDF5 ECF plugin available through `HDF5_PLUGIN_PATH`.
 
 Without the plugin, HDF5 reads fail inside the native library with errors like `can't open directory (/usr/local/hdf5/lib/plugin)` or `failed to read CD/events`.
 
@@ -26,7 +26,7 @@ HDF5 replay is a build-from-source feature. Tagged binary releases do **not** in
 
 ## ECF Compression Plugin
 
-The ECF plugin is published in [prophesee-ai/hdf5_ecf](https://github.com/prophesee-ai/hdf5_ecf). No prebuilt releases are provided there, so CameraSDK includes a helper script to clone, build, and install it locally.
+The ECF plugin is published in [prophesee-ai/hdf5_ecf](https://github.com/prophesee-ai/hdf5_ecf). No prebuilt releases are provided there, so this repository includes a helper script to clone, build, and install it locally.
 
 ### Automated Setup (recommended)
 

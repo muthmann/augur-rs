@@ -4,7 +4,7 @@ use augur_core::{config::RoiConfig, replay::ReplayFileInfo};
 
 use crate::{
     app::ensure_extension,
-    export::{estimate_tiff_stack_frames, TiffStackExportParams},
+    export::{estimate_tiff_stack_frames, range_end_offset_us, TiffStackExportParams},
 };
 
 #[derive(Debug)]
@@ -95,11 +95,15 @@ impl ExportDialog {
         }
     }
 
-    pub(crate) fn finish_success(&mut self, frame_count: usize, output_path: &Path) {
+    pub(crate) fn finish_success(&mut self, image_count: usize, output_path: &Path) {
         self.exporting = false;
         self.info = Some(format!(
-            "Exported {frame_count} frame(s) to {}",
-            output_path.display()
+            "Saved {} to {}",
+            crate::statistics::plural(image_count, "image"),
+            output_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
         ));
         self.error = None;
     }
@@ -122,9 +126,7 @@ impl ExportDialog {
 
         let mut action = None;
         let mut open = self.open;
-        let mut window = egui::Window::new("Export TIFF Stack")
-            .collapsible(false)
-            .resizable(false);
+        let mut window = crate::theme::window(ctx, "Export TIFF Stack").resizable(false);
         // A running export cannot be stopped, so there is nothing for a close
         // button to mean except "hide the truth". Withdraw it until the export
         // finishes.
@@ -132,8 +134,13 @@ impl ExportDialog {
             window = window.open(&mut open);
         }
         window.show(ctx, |ui| {
-            ui.label("Batch export replay frames as a multi-page 16-bit grayscale TIFF.");
-            ui.small("Each page stores total ON+OFF counts for one accumulation window.");
+            ui.horizontal(|ui| {
+                ui.label("Saves the recording as a stack of images (TIFF, 16-bit grayscale).");
+                crate::help::button(ui, crate::help::Topic::TIFF_EXPORT);
+            });
+            ui.small(
+                "One image per acquisition time. A pixel holds its number of ON and OFF events.",
+            );
             ui.separator();
 
             ui.add_enabled_ui(!self.exporting, |ui| {
@@ -202,15 +209,15 @@ impl ExportDialog {
 
             let estimated_frames = estimate_tiff_stack_frames(
                 seconds_to_us(self.start_seconds),
-                seconds_to_us(self.end_seconds),
+                range_end_offset_us(self.end_seconds, self.total_duration_us),
                 self.acq_time_ms.saturating_mul(1_000),
             );
-            ui.small(format!("Estimated frame count: {estimated_frames}"));
+            ui.small(format!("Images: {estimated_frames}"));
 
             if self.exporting {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Exporting TIFF stack...");
+                    ui.label("Exporting\u{2026}");
                 });
                 // The window's close button is withdrawn below while this
                 // runs, so the state on screen matches the state on disk.
@@ -241,7 +248,8 @@ impl ExportDialog {
                 });
             }
             if let Some(info) = &self.info {
-                ui.colored_label(egui::Color32::from_rgb(40, 140, 90), info);
+                let palette = crate::theme::palette_for_visuals(ui.visuals());
+                ui.colored_label(palette.status_success, info);
             }
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -250,7 +258,7 @@ impl ExportDialog {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!self.exporting, egui::Button::new("Export"))
+                    .add_enabled(!self.exporting, crate::theme::primary_button("Export"))
                     .clicked()
                 {
                     match self.build_export_params() {
@@ -271,8 +279,13 @@ impl ExportDialog {
                         Err(err) => self.error = Some(err),
                     }
                 }
+                let leave = if self.info.is_some() {
+                    "Close"
+                } else {
+                    "Cancel"
+                };
                 if ui
-                    .add_enabled(!self.exporting, egui::Button::new("Cancel"))
+                    .add_enabled(!self.exporting, egui::Button::new(leave))
                     .clicked()
                 {
                     action = Some(ExportDialogAction::Cancel);
@@ -284,9 +297,12 @@ impl ExportDialog {
             // `open` was never handed to the window this frame; keep it true so
             // the dialog does not disappear out from under a running export.
             open = true;
+        } else if crate::theme::closed_by_escape(ctx, "Export TIFF Stack") {
+            open = false;
         }
 
-        self.open = open;
+        // Cancel closes the dialog from inside.
+        self.open &= open;
         if !self.open && action.is_none() {
             return Some(ExportDialogAction::Cancel);
         }
@@ -301,7 +317,7 @@ impl ExportDialog {
         }
 
         let start_offset_us = seconds_to_us(self.start_seconds);
-        let end_offset_us = seconds_to_us(self.end_seconds);
+        let end_offset_us = range_end_offset_us(self.end_seconds, self.total_duration_us);
         if end_offset_us <= start_offset_us {
             return Err("end time must be greater than start time".into());
         }
@@ -341,6 +357,22 @@ fn seconds_to_us(seconds: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::ExportDialog;
+
+    #[test]
+    fn an_untouched_range_reaches_past_the_last_event() {
+        // The slider shows 2.094 s for a recording of 2.094 387 s.
+        let dialog = ExportDialog {
+            total_duration_us: 2_094_387,
+            end_seconds: 2.094,
+            ..dialog_for("/tmp/stack.tiff")
+        };
+        assert_eq!(dialog.build_export_params().unwrap().end_us, 2_094_388);
+        let shorter = ExportDialog {
+            end_seconds: 2.0,
+            ..dialog
+        };
+        assert_eq!(shorter.build_export_params().unwrap().end_us, 2_000_000);
+    }
 
     fn dialog_for(output_path: &str) -> ExportDialog {
         ExportDialog {

@@ -1,12 +1,12 @@
 # Replay Timing Model
 
-Replay now follows recorded event time instead of average file throughput.
+Replay follows recorded event time instead of average file throughput.
 
 ## Behavior
 
 ### Timestamp-driven pacing
 
-Replay speed now maps directly onto event timestamps:
+Replay speed maps directly onto event timestamps:
 
 - `1x` replays one second of recorded event time in about one second of wall-clock time
 - `2x` replays the same data in about half the wall-clock time
@@ -26,7 +26,7 @@ timestamp instead of the previous byte/event position.
 ### Replay display cadence
 
 The top-bar `Settings -> Advanced -> Preview update [Hz]` control remains the
-live-preview cadence preference. During replay, Augur now auto-derives the
+live-preview cadence preference. During replay, Augur auto-derives the
 effective 2D display cadence from:
 
 `effective_interval_ms = clamp(acq_time_ms / speed, 10 ms .. 200 ms)`
@@ -61,7 +61,7 @@ and steps preserve that contract:
 
 ### Acquisition time during replay
 
-The `Settings -> Acquisition time` slider now applies to the running pipeline
+The `Settings -> Acquisition time` slider applies to the running pipeline
 immediately (it is a host-side preview parameter, not a sensor setting, so it
 does not go through Apply Settings — which replay mode locks out). While
 replay is paused, releasing the slider rebuilds the displayed frame at the
@@ -70,7 +70,7 @@ same position with the new window.
 ### Preview-thread load shedding
 
 If the preview-frame queue is already full when the preview thread reaches the
-next frame boundary, the thread now drops that frame before constructing a
+next frame boundary, the thread drops that frame before constructing a
 `PreviewFrame`. The per-frame drop counter still records the loss, but the
 thread avoids building a frame object and reallocating/recycling image buffers
 for work the GUI cannot consume anyway.
@@ -88,8 +88,8 @@ for work the GUI cannot consume anyway.
 |---|---|
 | `augur-core/src/replay.rs` | raw EVT3 timestamp-based replay pacing |
 | `augur-core/src/decoded_replay.rs` | decoded-event timestamp-based replay pacing |
-| `augur-core/src/pipeline.rs` | queue-aware preview-frame drops |
-| `augur-gui/src/app.rs` | replay pipeline wiring, effective replay display cadence, settings UI note |
+| `augur-core/src/pipeline/decoder.rs` | queue-aware preview-frame drops |
+| `augur-gui/src/app/capture_replay.rs` | replay pipeline wiring, effective replay display cadence, settings UI note |
 
 ## Verification
 

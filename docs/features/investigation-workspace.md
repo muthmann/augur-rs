@@ -2,10 +2,8 @@
 
 ## Summary
 
-`augur-gui` now exposes a host-owned investigation workspace instead of treating 2D preview and
-3D inspection as separate, weakly connected modes.
-
-This pass adds:
+`augur-gui` has one host-owned investigation workspace that links 2D preview, 3D inspection, and tables.
+It provides:
 
 - a central `InvestigationState` in `augur-gui`
 - three reusable layouts:
@@ -24,8 +22,8 @@ This pass adds:
   style controls, stage cards, and stale/provenance signals
 - a consistent viewer structure across 2D and 3D: a toolbar for navigation and
   render settings, and a footer for live status plus expandable diagnostics
-- raw-event continuity across drained preview frames so the 3D history no longer shows avoidable
-  temporal holes when the 2D preview coalesces intermediate frames
+- raw-event continuity across drained preview frames, so the 3D history has no avoidable gaps when the
+  2D preview skips frames
 - raw-event depth scaling against the history that is actually retained, so requesting more history
   than the buffer currently holds does not compress the existing cloud into a tiny time box
 - a 3D ROI focus volume for linked raw-event inspection: points inside the ROI stay emphasized
@@ -40,8 +38,8 @@ metadata. Plugin-specific research semantics are still outside this repository.
   consolidated source/status label such as `Live preview · EVK4 / IMX636`, `Replay · file.raw`, or
   `Idle`.
 - The central viewer can show:
-  - the existing 2D preview widget
-  - the new 3D inspection surface
+  - the 2D preview widget
+  - the 3D inspection surface
   - both side by side with a persistent split ratio
 - Split mode shares the viewer header, 2D tool row, replay transport, and
   diagnostics footer across the central column; the divider only separates the 2D and 3D canvas
@@ -49,8 +47,8 @@ metadata. Plugin-specific research semantics are still outside this repository.
 - Popup viewing reuses the same layout model and linked investigation state.
 - In 2D and split layouts, the replay transport is part of the viewer chrome below the canvas
   instead of being injected above the viewer from the outer shell.
-- The split layout now uses a visible draggable divider in both the embedded and popup viewers.
-- Narrow split panes now keep both the 2D preview and the 3D inspection surface clipped to their
+- The split layout uses a visible draggable divider in both the embedded and popup viewers.
+- Narrow split panes keep both the 2D preview and the 3D inspection surface clipped to their
   actual pane rects instead of letting either pane reserve space under the right inspector or over
   the neighboring split pane.
 - The divider caps the 2D pane at the image's natural display width, derived from the hardware ROI
@@ -58,22 +56,18 @@ metadata. Plugin-specific research semantics are still outside this repository.
   pane width: a tall, narrow ROI puts the natural width below the minimum, and letting the cap win
   would invert the divider's clamp range (this panicked the GUI on a `36x720`-style ROI). Keeping
   the pane usable takes priority over honouring the cap.
-- The 2D preview toolbar and 3D controls now scroll horizontally at narrow widths, so hover text,
+- The 2D preview toolbar and 3D controls scroll horizontally at narrow widths, so hover text,
   layer/status labels, and tool buttons no longer force the split panes wider than the divider
   allocation.
-- After the later toolbar/footer reorganization, the status footers and
-  the open investigation inspector were tightened again to the visible inner content width so the
-  right inspector header stays left-anchored and its collapse button remains fully visible during
-  aggressive split/window resizing.
 - Selecting a host-owned inspectable point in 2D highlights the same item in 3D and in linked
   tables.
 - Selecting a point in 3D updates the same host selection state and focuses the camera target.
-- Clicking a rich overlay marker in 2D now resolves into the same host selection model when the
+- Clicking a rich overlay marker in 2D resolves into the same host selection model when the
   plugin provides stable ids, and falls back to the nearest linked dataset point otherwise.
-- After plugin reset or replay re-analysis, the host now invalidates and rebuilds the host-view
+- After plugin reset or replay re-analysis, the host invalidates and rebuilds the host-view
   registry before the next investigation render, so 2D inspectable points keep their coordinate
   metadata instead of disappearing until a later refresh.
-- When a boundary/highlight pixel overlaps a keyed marker overlay, the keyed marker now wins the
+- When a boundary/highlight pixel overlaps a keyed marker overlay, the keyed marker wins the
   2D hit-test so candidate clicks resolve into the linked table/3D selection flow instead of
   silently landing on an unkeyed outline pixel.
 - Table windows filter against the active linked ROI, sort through the shared investigation table
@@ -92,7 +86,7 @@ metadata. Plugin-specific research semantics are still outside this repository.
   - `L` toggles 2D↔3D ROI linking
   - `Esc` clears the linked selection
   - `F` focuses the 3D camera on the current selection
-- The 3D canvas now carries compact overlay controls for reset/fit/focus, axis presets,
+- The 3D canvas carries compact overlay controls for reset/fit/focus, axis presets,
   point scale, raw-event history span, and max-point budget, keeping split-mode tuning close
   to the scene.
 - Those 3D overlay controls are drawn on a dark contrast tray with bounded slider widths and
@@ -105,26 +99,26 @@ metadata. Plugin-specific research semantics are still outside this repository.
 - The open Analysis panel does not force child widgets to the global clip width. Its scroll content
   uses local inner margins so text, cards, and right-aligned controls stay inside the visible panel
   instead of overlapping the central viewport during narrow split layouts.
-- Raw-event point clouds now keep the events from every drained preview frame, not only the newest
+- Raw-event point clouds keep the events from every drained preview frame, not only the newest
   frame chosen for 2D rendering. This removes the avoidable time-axis packet gaps caused by the
   lossy preview queue.
 - When the requested raw-event history is larger than the currently retained buffer, the 3D depth
-  scale now uses the retained span that actually exists. The footer also reports both requested
+  scale uses the retained span that actually exists. The footer also reports both requested
   and retained history so sparse buffers are obvious instead of visually misleading.
 - Raw-event 3D coordinates flip the sensor `y` axis so the cloud reads like the top-left-origin 2D
-  preview: `x` still points right, `y` now points up, and older events extend deeper into the
+  preview: `x` still points right, `y` points up, and older events extend deeper into the
   scene.
-- When a linked ROI is active for raw events, the 3D view now draws a matching focus cuboid across
+- When a linked ROI is active for raw events, the 3D view draws a matching focus cuboid across
   the current retained time span. Points inside that volume stay emphasized, while outside points
   remain visible at low opacity for context.
-- The 3D status text under the viewport now has a little more vertical room and a scrollable footer
+- The 3D status text under the viewport has a little more vertical room and a scrollable footer
   so layer, history, and control guidance does not clip away in shorter panes.
 - When replay is paused, changing a plugin parameter reruns the current frame
   immediately so tuning feedback stays local and fast.
 
 ## Data Contracts
 
-`augur-plugin-api` gained additive metadata so the host can link views without domain knowledge:
+`augur-plugin-api` carries metadata that lets the host link views without domain knowledge:
 
 - `TableSchema.row_id_column`
 - `TableSchema.coordinate_space_3d`
@@ -145,23 +139,20 @@ metadata. Plugin-specific research semantics are still outside this repository.
   - optional stable id
   - optional dataset id / layer id / semantic source label at the overlay level
 
-The plugin FFI now exposes `HostOutput::add_marker_overlay(...)`, and the early-development plugin
-ABI was bumped to require plugin rebuilds against the richer callback table.
+Plugins publish markers through `HostOutput::add_marker_overlay(...)`.
 
 When plugins omit these fields, the host falls back to generated row ids and dataset ids.
 
 ## Host Architecture Notes
 
 - `augur-gui/src/investigation.rs` owns the generic investigation model and row/layer helpers.
-- `augur-gui/src/inspection_3d.rs` owns the offscreen WGPU point renderer and 3D interaction.
-- `augur-gui/src/viewer_widget.rs` now paints host-owned linked 2D markers on top of the existing
+- `augur-gui/src/inspection_3d/` owns the offscreen WGPU point renderer and 3D interaction.
+- `augur-gui/src/viewer_widget/` paints host-owned linked 2D markers on top of the existing
   preview image, including generic marker-overlay shapes and overlay hit-testing.
-- `augur-gui/src/host_views.rs` now supports stable-id linked tables for host-rendered table
+- `augur-gui/src/host_views/` supports stable-id linked tables for host-rendered table
   windows.
-- `augur-gui/src/point_cloud.rs` is now only a retained raw-event history buffer for the new 3D
-  renderer; the old software-rasterized viewer-local 3D path is gone. The retained history now
-  accumulates raw events from every drained preview frame so the 3D view does not inherit avoidable
-  temporal holes from the 2D display-throttling path.
+- `augur-gui/src/point_cloud.rs` keeps the frame ranges of the raw-event history for the 3D
+  renderer. The events themselves stay in the upstream event source.
 
 The host still avoids domain-specific analysis logic. The built-in raw-event layer is exposed as a
 generic pair of host layers (`host.raw_events.on` and `host.raw_events.off`) instead of a
@@ -169,12 +160,8 @@ science-specific semantic type.
 
 ## Current Limits
 
-- This pass now covers the layout shell, GPU 3D inspection, stable-id linking, rich overlay
-  markers, paused replay reruns for current-frame tuning, per-layer style controls, raw-event
-  history continuity, and linked ROI focus volumes in 3D.
-- Explicit wider recompute scopes and generic export actions are still follow-up work.
-- Existing dynamic plugins must be rebuilt against the current early-development ABI after the
-  `add_marker_overlay` callback was added.
+- A changed parameter recomputes the displayed frame only. Use an [analysis run](./analysis-runs.md) for a
+  whole range.
 
 ## Verification
 

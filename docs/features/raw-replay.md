@@ -8,7 +8,7 @@ AugurRS can replay recorded EVT3 `.raw` files plus decoded `.dat`, `.es`, `.aeda
 
 Replay lives in `augur-core` as two file-backed camera adapters, so the rest of the stack can treat file playback like any other packet-stream camera:
 
-- `RawFileCamera` parses the EVT3 header (`% format`, `% geometry`, `% evt`, metadata lines, optional `% end`), tolerates older files that omit `% format` or contain non-UTF-8 header bytes, can end the header at the first non-`% ` payload line, falls back to Prophesee plugin metadata or a first-payload event scan when geometry is missing, scans only the first and last replay windows to estimate duration/byte rate, and reopens at arbitrary EVT3-aligned offsets through `RawFileCamera::open_at`
+- `RawFileCamera` parses the EVT3 header (`% format`, `% geometry`, `% evt`, metadata lines, optional `% end`), tolerates older files that omit `% format` or contain non-UTF-8 header bytes, can end the header at the first non-`% ` payload line, falls back to Prophesee plugin metadata or a first-payload event scan when geometry is missing, reads the time at up to 2,048 places of the file to build a `TimeIndex` with the exact duration, and reopens at arbitrary EVT3-aligned offsets through `RawFileCamera::open_at`
 - `DecodedEventFileCamera` opens decoded formats through the format registry, implements `EventBatchReader` directly instead of re-encoding into an internal transport, and uses decoded replay storage with bounded caching for file-backed inputs
 - `.raw` replay stores parsed header metadata in `ReplayFileInfo` and uses it to rebuild replay `DeviceInfo`; decoded replay restores metadata from its optional companion `.toml` sidecar into the same structure
 - both cameras record geometry and replay timing in `ReplayFileInfo`
@@ -30,11 +30,11 @@ Replay lives in `augur-core` as two file-backed camera adapters, so the rest of 
 - `total_duration_us`
 - `first_timestamp_us`
 
-Replay pacing is now timestamp-driven instead of byte-rate-driven:
+Replay pacing is timestamp-driven:
 
 - raw EVT3 replay updates `ReplayControls::current_timestamp_us` directly from the packet reader
 - raw EVT3 replay preserves decoder-native extended times, applying one shared fixed epoch offset for seeks instead of adding wraps a second time
-- decoded replay reads the current timestamp directly from its cached event vector
+- decoded replay reads the current timestamp directly from its event storage
 - speed changes and seeks reset the local pacing baseline from the current timestamp rather than
   from bytes read or event count
 
@@ -55,7 +55,7 @@ The decoded replay path supports these documented file representations:
 - `.aedat4` — iniVation DV AEDAT 4.0 event streams, uncompressed or LZ4-compressed (ZSTD is not supported)
 - `.csv` — XYPT rows with a required `%geometry:W,H` header
 - `.bin` — `EVT3BIN\0` header + 14-byte packed XYPT records
-- `.npy` — structured NumPy array with fields `x`, `y`, `p`, padding, `t`; geometry is inferred from the event bounds with a minimum of `1280x720`
+- `.npy` — structured NumPy array with fields `x`, `y`, `p`, padding, `t`; geometry is inferred from the event bounds
 - `.h5` / `.hdf5` — Prophesee compound `CD/events` or Open Neuromorphic/DSEC columnar `events/{t,x,y,p}` datasets, with declared geometry when available and bounded inference otherwise
 
 DAT, ES, and AEDAT4 currently use eager replay only. Input files **above 256 MiB** are rejected explicitly until file-backed replay lands for these formats; they do not fall back to unbounded whole-file allocation. For AEDAT4, this is the compressed/on-disk input limit; the decoder additionally enforces cumulative decoded-length and vector-capacity limits so highly compressible input cannot bypass memory bounds. CSV, BIN, NPY, and HDF5 retain the existing bounded file-backed path for large inputs.
@@ -71,7 +71,7 @@ HDF5 replay support is compiled behind the `hdf5` feature on `augur-core` / `aug
    - `Restart`
    - replay speed selection (`0.25x` through `Max`)
    - a timeline slider for seeking
-   - current / total replay time
+   - current / total replay time in milliseconds
    - MB progress as secondary info
    - keyboard shortcuts: `Space` toggles play/pause, while `←` / `→` pause replay if needed and step one acquisition-window frame backward / forward
 4. Enabled analysis plugins continue to run on replayed frames exactly as they do on live preview frames.
@@ -89,16 +89,22 @@ Replay EOF is treated as a normal shutdown path, not as a pipeline error:
 - the final frame, replay metadata, and transport controls remain visible
 - the user can restart, seek somewhere else, or close replay with `Stop`
 
+A file that breaks off in the middle of an event, for example after a power cut, opens up to the last whole event. If its
+sidecar says `finished = false`, the GUI shows a notice. See [Recording Completeness](./recording-completeness.md).
+
 ## Seek Behavior
 
 Seeking repositions the replay source:
 
-- target offsets are computed from the replay data length and requested fraction
+- the GUI asks for a time. For `.raw`, `TimeIndex` gives a position shortly before it, because a recording has more bytes
+  per second when more happens, so a share of the bytes is not the same share of the time
 - `.raw` offsets are aligned to EVT3 word boundaries relative to the data start
-- decoded files seek through their timestamp-aware decoded event storage rather than synthetic byte-transport offsets
-- the decoder naturally resynchronizes from nearby time words after a `.raw` reopen
+- decoded files look up the time in their event storage
+- the pipeline starts with a `PreviewJump`: everything before the wanted time is decoded but not shown, so the first image
+  is the wanted one, also in the middle of a sensor rollover
 
-This is intentionally lightweight and fast rather than perfectly timestamp-aware.
+The time index costs a few small reads when the file opens. Steps of up to 1 MiB cannot miss a rollover (16.8 s), because
+a Prophesee camera writes its time also without events. Files above 2 GiB use longer steps.
 
 Raw replay re-establishes its pacing baseline after a seek on the first decoded packet timestamp.
 Decoded replay can reset from the reopened event index using its decoded storage.
@@ -106,35 +112,27 @@ Decoded replay can reset from the reopened event index using its decoded storage
 Decoded replay files also expose timestamp-range access through
 `DecodedReplayEventSource`, a timestamp-range `EventSource` used by the
 upstream raw-event migration. Raw `.raw` replay exposes `RawReplayEventSource`
-with correct cold-scan range reads. The remaining ADR 020 performance work is a
-sparse `.idx` sidecar keyed by file size, mtime, and header bytes, with
-timestamp / byte-offset checkpoints that let the host seek before a requested
-timestamp, decode forward, and repaginate events without scanning from the data
-start each time.
+with correct cold-scan range reads. It does not use the time index of the
+replay camera yet.
 
 For raw `.raw` seeks, both the packet-reader timing feedback and the preview decoder are seeded
 from the reopened byte position so the first replacement frame lands in the correct EVT3 rollover
 epoch instead of appearing near timestamp `0`.
 
-On the GUI side, the transport reflects the requested seek position immediately, then snaps to the
-actual decoded frame position once the replacement frame arrives. The previous rendered frame stays
+On the GUI side, the transport shows the requested time immediately. The previous rendered frame stays
 visible during that handoff instead of dropping to the empty replay placeholder.
-
-For paused raw replay seeks and `←` / `→` frame steps, Augur keeps decoding after the reopen until
-the requested target timestamp is actually reached; it does not stop on the first decoded frame if
-that frame still lands earlier than the requested acquisition window.
 
 Whenever replay opens or reopens the preview pipeline, it also reapplies the current replay
 acquisition-time setting to the new controller, so seek/restart/step paths keep using the same
 frame-window length instead of drifting back to the default `50 ms` preview window.
 
-Replay preview accumulation also now closes frames at the first decoded event that reaches the
+Replay preview accumulation closes frames at the first decoded event that reaches the
 requested acquisition window, even when one file-read / decode packet spans multiple frame windows.
 That keeps replay event counts and visible frame content responsive to acquisition-time changes
 instead of letting large packet boundaries dominate the frame size.
 
 Paused `→` frame steps reuse the current replay controller whenever it is still active. Instead of
-reopening the file from an approximate byte offset, Augur briefly resumes decoding from the current
+reopening the file, Augur briefly resumes decoding from the current
 position until the requested next acquisition window is reached, so the MB progress keeps advancing
 from the current byte position instead of jumping back.
 
@@ -159,18 +157,10 @@ state.
 
 ## File Compatibility
 
-Some `.raw` files may differ from the standard header convention in three ways:
+Some `.raw` files may differ from the standard header convention in these ways:
 
 1. **Non-UTF-8 header bytes** — the header parser uses lossy text conversion for header lines so stray non-UTF-8 bytes do not immediately reject older files.
 2. **Missing `% end` terminator** — Augur follows Prophesee's RAW parsing rule that `% end` is optional and the payload begins as soon as the next line no longer starts with `% `.
 3. **Missing `% format` line** — if only `% geometry WxH` is present, the parser proceeds and assumes EVT3. A `% format` line that declares a non-EVT3 codec is still rejected.
 4. **Missing geometry** — Augur first tries known Prophesee plugin-family fallbacks such as `hal_plugin_gen41_*`, `hal_plugin_imx636_*`, `hal_plugin_gen31_*`, and `hal_plugin_genx320_*`; if that still fails, it decodes an initial payload window and derives a best-effort geometry from the observed event bounds.
 5. **Single trailing padding byte** — replay EOF uses `finish_stream_lenient()` to discard one benign trailing byte while retaining genuine preview error reporting.
-
-## Verification
-
-- `cargo fmt --all`
-- `cargo build --workspace`
-- `cargo build -p augur-gui --features hdf5`
-- `cargo test --workspace`
-- `cargo test -p augur-core --features hdf5`

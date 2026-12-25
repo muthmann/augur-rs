@@ -141,6 +141,7 @@ impl DecodedEventFileCamera {
             total_duration_us,
             first_timestamp_us,
             nominal_bytes_per_sec,
+            time_index: Default::default(),
         };
         let (camera, controls) = Self::open_at(events.clone(), &info, 0)?;
         Ok((camera, controls, info, events))

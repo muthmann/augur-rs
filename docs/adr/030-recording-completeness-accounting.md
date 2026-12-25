@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted. The buffer sizes in this text are those of the first version. [ADR 044](./044-recording-data-safety.md) raised
+them and added the protection against crashes, power cuts, and a busy computer.
 
 ## Context
 

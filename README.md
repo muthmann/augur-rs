@@ -51,7 +51,7 @@ A fast, native desktop app for macOS, Linux, and Windows, written in Rust.
 Then either
 
 - open a recording with **File ▸ Open Recording…**, or
-- install a camera-source plugin (such as a simulator), choose it under **Camera**, and click **Camera ▸ Preview**.
+- install a camera-source plugin (such as a simulator), choose it under **Camera**, and click **Camera ▸ Start Preview**.
 
 Press <kbd>1</kbd>, <kbd>2</kbd>, or <kbd>3</kbd> to switch between 2D, split, and 3D.
 

@@ -269,7 +269,8 @@ pub fn visuals(mode: ThemeMode) -> egui::Visuals {
     // Inactive: at-rest button.
     widgets.inactive.bg_fill = p.bg_2;
     widgets.inactive.weak_bg_fill = p.bg_1;
-    widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
+    // Strong enough to see an empty checkbox.
+    widgets.inactive.bg_stroke = Stroke::new(1.0, p.line_strong);
     widgets.inactive.fg_stroke = Stroke::new(1.0, p.fg_1);
     widgets.inactive.corner_radius = widget_rounding;
     widgets.inactive.expansion = 0.0;
@@ -277,7 +278,7 @@ pub fn visuals(mode: ThemeMode) -> egui::Visuals {
     // Hovered: ~6% darker fill (light) / lighter fill (dark), no scaling.
     widgets.hovered.bg_fill = p.bg_3;
     widgets.hovered.weak_bg_fill = p.bg_2;
-    widgets.hovered.bg_stroke = Stroke::new(1.0, p.line_strong);
+    widgets.hovered.bg_stroke = Stroke::new(1.0, p.fg_4);
     widgets.hovered.fg_stroke = Stroke::new(1.0, p.fg_0);
     widgets.hovered.corner_radius = widget_rounding;
     widgets.hovered.expansion = 0.0;
@@ -360,7 +361,7 @@ pub enum Tone {
 }
 
 impl Tone {
-    fn fg(self, p: &Palette) -> Color32 {
+    pub fn color(self, p: &Palette) -> Color32 {
         match self {
             Self::Neutral => p.fg_2,
             Self::Success => p.status_success,
@@ -371,7 +372,7 @@ impl Tone {
     }
 
     fn bg(self, p: &Palette) -> Color32 {
-        let fg = self.fg(p);
+        let fg = self.color(p);
         if matches!(self, Self::Neutral) {
             p.bg_2
         } else {
@@ -395,7 +396,7 @@ impl Tone {
 /// indicators, and the layer-count badge in the analysis panel.
 pub fn chip(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
     let p = palette_for_visuals(ui.visuals());
-    let fg = tone.fg(&p);
+    let fg = tone.color(&p);
     let bg = tone.bg(&p);
     let border = tone.border(&p);
 
@@ -428,7 +429,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
 /// Style a button as the primary action — ink-coloured background, light
 /// text, no shadow. Use sparingly: design says one primary per surface.
 pub fn primary_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(Palette::light().ink)
+    egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(Palette::light().accent)
 }
 
 /// Button that starts or stops a recording, in the recording colour.
@@ -441,6 +442,87 @@ pub fn record_button(text: &str) -> egui::Button<'_> {
 /// documents and dwarfs a small panel.
 pub fn window_title(text: &str) -> egui::RichText {
     egui::RichText::new(text).size(13.0).strong()
+}
+
+pub fn window_id(title: &str) -> egui::Id {
+    egui::Id::new(("window", title))
+}
+
+/// A floating window that opens in the middle of the screen, clear of menus and
+/// panels, and stays where the user moves it.
+pub fn window(ctx: &egui::Context, title: &str) -> egui::Window<'static> {
+    egui::Window::new(window_title(title))
+        .id(window_id(title))
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .collapsible(false)
+}
+
+/// Gives checkboxes and number fields in a menu their outline back. egui
+/// removes it there for the sake of the buttons, and an empty checkbox then
+/// cannot be seen. Buttons added after this call get an outline too.
+pub fn outline_menu_controls(ui: &mut egui::Ui) {
+    let palette = palette_for_visuals(ui.visuals());
+    let inactive = &mut ui.visuals_mut().widgets.inactive;
+    inactive.bg_stroke = Stroke::new(1.0, palette.line_strong);
+    inactive.weak_bg_fill = palette.bg_1;
+}
+
+/// A checkbox in a menu.
+pub fn menu_checkbox(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.scope(|ui| {
+        outline_menu_controls(ui);
+        ui.add_enabled(enabled, egui::Checkbox::new(checked, text.into()))
+    })
+    .inner
+}
+
+fn escape_id() -> egui::Id {
+    egui::Id::new("window_closed_by_escape")
+}
+
+/// Once per frame, before anything else reads the keys: Escape belongs to the
+/// window in front, if there is one that [`closed_by_escape`] asked for in the
+/// previous frame. Only without one does it reach the tools.
+pub fn give_escape_to_front_window(ctx: &egui::Context) {
+    let front = ctx.memory(|memory| {
+        memory
+            .areas()
+            .top_layer_id(egui::Order::Middle)
+            .filter(|layer| memory.areas().is_visible(layer))
+            .map(|layer| layer.id)
+    });
+    let menu_open = egui::Popup::is_any_open(ctx);
+    let closable = ctx.data_mut(|data| {
+        data.remove_temp::<Vec<egui::Id>>(escape_id())
+            .unwrap_or_default()
+    });
+    let Some(front) = front.filter(|front| !menu_open && closable.contains(front)) else {
+        return;
+    };
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ctx.data_mut(|data| data.insert_temp(escape_id(), Some(front)));
+    }
+}
+
+/// Whether Escape closes the window from [`window`] with this title. Call it
+/// in every frame in which the window is open.
+pub fn closed_by_escape(ctx: &egui::Context, title: &str) -> bool {
+    let id = window_id(title);
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Vec<egui::Id>>(escape_id())
+            .push(id);
+        let closing = data.get_temp::<Option<egui::Id>>(escape_id()) == Some(Some(id));
+        if closing {
+            data.remove_temp::<Option<egui::Id>>(escape_id());
+        }
+        closing
+    })
 }
 
 /// Height of the header row of every column. The settings panel, the viewer and
@@ -749,6 +831,41 @@ pub fn collapse<R>(
     right: Option<&str>,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
+    collapse_with(
+        ui,
+        id_source,
+        label,
+        default_open,
+        |ui| {
+            if let Some(right) = right {
+                collapse_count(ui, right);
+            }
+        },
+        body,
+    )
+}
+
+/// Counter at the right end of a [`collapse`] header.
+pub fn collapse_count(ui: &mut egui::Ui, text: &str) {
+    let color = palette_for_visuals(ui.visuals()).fg_3;
+    ui.label(
+        egui::RichText::new(text)
+            .monospace()
+            .size(11.0)
+            .color(color),
+    );
+}
+
+/// [`collapse`] with controls of its own at the right end of the header, laid
+/// out from right to left.
+pub fn collapse_with<R>(
+    ui: &mut egui::Ui,
+    id_source: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    default_open: bool,
+    right: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
     let id = ui.id().with(id_source);
     let mut open = ui
         .ctx()
@@ -774,16 +891,7 @@ pub fn collapse<R>(
                     .sense(egui::Sense::click()),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if let Some(right) = right {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(right)
-                            .monospace()
-                            .size(11.0)
-                            .color(p.fg_3),
-                    );
-                });
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
             response
         })
         .inner;
@@ -1032,6 +1140,10 @@ pub fn apply_style(style: &mut egui::Style) {
     s.icon_width_inner = 8.0;
     s.icon_spacing = sp::SP_1;
     s.combo_width = 140.0;
+    // egui's 9 points are hard to read.
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
 }
 
 /// Style both themes of `ctx` and make `mode` the active one. `None` follows

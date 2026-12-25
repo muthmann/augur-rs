@@ -2,7 +2,7 @@
 
 ## Summary
 
-`augur-gui` can now batch-export replay data into a multi-page TIFF stack from the `File` menu.
+`augur-gui` can batch-export replay data into a multi-page TIFF stack from the `File` menu.
 Each page stores one accumulation window as a 16-bit grayscale image of total ON+OFF event counts,
 and the export dialog supports time-range selection, replay-time acquisition overrides, and
 optional cropping to the current hardware ROI.
@@ -17,7 +17,7 @@ The dialog exposes:
 - acquisition time in milliseconds, pre-filled from the current global setting
 - a `Crop to current ROI` toggle using `CameraConfig::roi`
 - an output path field with a `Browse…` save dialog
-- an estimated frame-count label
+- the number of images
 
 When you click `Export`, Augur runs the stack export on a background thread and writes a multi-page
 TIFF where each page corresponds to one accumulation window in the selected time range.
@@ -42,7 +42,7 @@ cancellation it is not:
 - the window's close button is withdrawn for the duration of the export
 - the dialog states that the export writes on a background thread and that the window stays open
   until it finishes
-- `Export` and `Cancel` stay disabled, as before
+- `Export` and `Cancel` stay disabled. Afterwards the dialog names the saved file and offers `Close`
 
 ## Data Model
 
@@ -56,8 +56,8 @@ cancellation it is not:
 
 The export path supports both replay backends already used by the GUI:
 
-- decoded replay files (`.csv`, `.bin`, `.npy`, optional `.h5` / `.hdf5`) export directly from the
-  cached `Arc<Vec<CdEvent>>`
+- decoded replay files (`.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, optional `.h5` / `.hdf5`)
+  export from the opened decoded event storage, which reads large files page by page
 - raw `.raw` EVT3 replays reopen the file at `ReplayFileInfo::data_offset`, decode with
   `Evt3CorePreviewDecoder`, and feed the same accumulation logic used by decoded replays
 
@@ -67,7 +67,7 @@ The export path supports both replay backends already used by the GUI:
 |---|---|
 | `augur-gui/src/export.rs` | TIFF-stack accumulation and multi-page encoder path for decoded and raw replay sources |
 | `augur-gui/src/export_dialog.rs` | modal export-dialog state, validation, and UI |
-| `augur-gui/src/app.rs` | File-menu wiring, background task lifecycle, replay acq-time fix |
+| `augur-gui/src/app/capture_replay.rs` | File-menu wiring, background task lifecycle, replay acq-time fix |
 | `docs/gui.md` | user-facing replay export workflow |
 
 ## Verification

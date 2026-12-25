@@ -1,9 +1,11 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
+
+use super::tally::TallyDelta;
 
 pub(super) const CURRENT_RATE_WINDOW: Duration = Duration::from_secs(1);
 
@@ -71,6 +73,19 @@ pub struct PipelineStatsSnapshot {
     /// Trigger edges that reached the host during a decoded recording but are
     /// missing from the file, because its format stores no triggers.
     pub triggers_not_recorded: u64,
+    /// Decoded events that were left out of the file because their pixel does
+    /// not exist on the sensor.
+    pub events_outside_sensor: u64,
+    /// Decoded events that were stored with the time of the event before them,
+    /// because the camera reported an earlier time.
+    pub events_moved_in_time: u64,
+    /// The recorded file was written to its end and closed without an error.
+    pub recording_closed: bool,
+    /// Room for waiting data between reader and drive, in the same unit as
+    /// `disk_queue_high_water`. Zero without a recording.
+    pub disk_queue_capacity: usize,
+    /// Duration of the slowest write or flush call.
+    pub disk_write_max_us: u64,
 }
 
 impl PipelineStatsSnapshot {
@@ -117,6 +132,19 @@ impl PipelineStatsSnapshot {
                 "{} trigger edge(s) are missing from the recording because its file format \
                  stores events only.",
                 self.triggers_not_recorded
+            ));
+        }
+        if self.events_outside_sensor > 0 {
+            warnings.push(format!(
+                "{} event(s) were left out because the camera reported a pixel outside its sensor.",
+                self.events_outside_sensor
+            ));
+        }
+        if self.events_moved_in_time > 0 {
+            warnings.push(format!(
+                "{} event(s) arrived with a time before the previous event and were stored with \
+                 the time of that event.",
+                self.events_moved_in_time
             ));
         }
         warnings
@@ -182,6 +210,14 @@ pub(super) struct PipelineStatsInner {
     pub(super) stop_drain_packets: u64,
     pub(super) source_packets_dropped: Option<u64>,
     pub(super) triggers_not_recorded: u64,
+    pub(super) events_outside_sensor: u64,
+    pub(super) events_moved_in_time: u64,
+    /// Totals come from a [`StreamTally`](super::StreamTally) that sees every
+    /// packet. The preview, which may skip some, does not add to them.
+    pub(super) tallied: bool,
+    pub(super) recording_closed: bool,
+    pub(super) disk_queue_capacity: usize,
+    pub(super) disk_write_max_us: u64,
     pub(super) recent_samples: VecDeque<PipelineStatsSample>,
 }
 
@@ -223,8 +259,40 @@ impl PipelineStatsInner {
             stop_drain_packets: 0,
             source_packets_dropped: None,
             triggers_not_recorded: 0,
+            events_outside_sensor: 0,
+            events_moved_in_time: 0,
+            tallied: false,
+            recording_closed: false,
+            disk_queue_capacity: 0,
+            disk_write_max_us: 0,
             recent_samples: VecDeque::new(),
         }
+    }
+
+    pub(super) fn record_previewed(&mut self, now: Instant, events: u64, triggers: usize) {
+        if !self.tallied {
+            self.record_packet(now, 0, events);
+            self.record_triggers(now, triggers);
+        }
+    }
+
+    pub(super) fn record_previewed_timestamps(&mut self, first_us: u64, last_us: u64) {
+        if !self.tallied {
+            self.record_event_timestamps(first_us, last_us);
+        }
+    }
+
+    pub(super) fn record_tally(&mut self, now: Instant, delta: TallyDelta) {
+        self.record_packet(now, 0, delta.events);
+        self.record_triggers(now, delta.triggers as usize);
+        if let (Some(first), Some(last)) = (delta.first_timestamp_us, delta.last_timestamp_us) {
+            self.record_event_timestamps(first, last);
+        }
+    }
+
+    pub(super) fn record_repaired_events(&mut self, outside_sensor: usize, moved_in_time: usize) {
+        self.events_outside_sensor += outside_sensor as u64;
+        self.events_moved_in_time += moved_in_time as u64;
     }
 
     pub(super) fn record_triggers(&mut self, now: Instant, count: usize) {
@@ -301,7 +369,7 @@ impl PipelineStatsInner {
                 .last_timestamp_us
                 .zip(self.first_timestamp_us)
                 .and_then(|(last, first)| last.checked_sub(first)),
-            mb_per_s: recent_bytes as f64 / current_window_s / (1024.0 * 1024.0),
+            mb_per_s: recent_bytes as f64 / current_window_s / 1_000_000.0,
             mev_per_s: recent_events as f64 / current_window_s / 1_000_000.0,
             preview_packet_drops: self.preview_packet_drops,
             preview_packet_queue_high_water: self.preview_packet_queue_high_water,
@@ -329,6 +397,11 @@ impl PipelineStatsInner {
             raw_pool_starvation_max_us: self.raw_pool_starvation_max_us,
             stop_drain_packets: self.stop_drain_packets,
             source_packets_dropped: self.source_packets_dropped,
+            events_outside_sensor: self.events_outside_sensor,
+            events_moved_in_time: self.events_moved_in_time,
+            recording_closed: self.recording_closed,
+            disk_queue_capacity: self.disk_queue_capacity,
+            disk_write_max_us: self.disk_write_max_us,
             triggers_not_recorded: self.triggers_not_recorded,
         }
     }
@@ -401,6 +474,7 @@ impl PipelineStatsInner {
             self.disk_write_timings_us.pop_front();
         }
         self.disk_write_timings_us.push_back(elapsed_us);
+        self.disk_write_max_us = self.disk_write_max_us.max(elapsed_us);
     }
 
     pub(super) fn record_preview_decode_time(&mut self, duration: Duration) {
@@ -468,9 +542,7 @@ impl SourceLossPoll {
 
 pub(super) fn pipeline_stats_snapshot(stats: &Mutex<PipelineStatsInner>) -> PipelineStatsSnapshot {
     let (mut snapshot, samples) = {
-        let Ok(mut stats) = stats.lock() else {
-            return PipelineStatsSnapshot::default();
-        };
+        let mut stats = stats.lock().unwrap_or_else(PoisonError::into_inner);
         (
             stats.snapshot_counts_at(Instant::now()),
             stats.disk_write_timings_us.iter().copied().collect(),

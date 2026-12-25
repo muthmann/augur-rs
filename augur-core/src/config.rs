@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{camera::CameraParameterValue, CameraError, Result};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CameraConfig {
     pub biases: BiasConfig,
     pub roi: RoiConfig,
@@ -86,6 +86,52 @@ impl CameraConfig {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
         let raw = fs::read_to_string(path)?;
         toml::from_str(&raw).map_err(|e| CameraError::Config(format!("failed to parse TOML: {e}")))
+    }
+
+    /// Reads a file for `camera`. Sensor size and pixel scale have no sensible
+    /// default without a camera, so where the file leaves them out they come
+    /// from `camera`. Returns the names of those fields.
+    pub fn load_for_camera(
+        path: impl AsRef<Path>,
+        camera: &crate::camera::CameraCapabilities,
+    ) -> Result<(Self, Vec<&'static str>)> {
+        Self::load_with_sensor(
+            path,
+            camera.geometry.width.max(1),
+            camera.geometry.height.max(1),
+            camera.default_pixel_pitch_nm,
+        )
+    }
+
+    /// Like [`Self::load_for_camera`], for a sensor known from elsewhere, such
+    /// as the recording a sidecar belongs to.
+    pub fn load_with_sensor(
+        path: impl AsRef<Path>,
+        width: u16,
+        height: u16,
+        pixel_pitch_nm: Option<f64>,
+    ) -> Result<(Self, Vec<&'static str>)> {
+        let raw = fs::read_to_string(path)?;
+        let parse_error = |e| CameraError::Config(format!("failed to parse TOML: {e}"));
+        let mut config: Self = toml::from_str(&raw).map_err(parse_error)?;
+        let table: toml::Table = toml::from_str(&raw).map_err(parse_error)?;
+        let global = table.get("global").and_then(toml::Value::as_table);
+        let lacks = |key: &str| !global.is_some_and(|global| global.contains_key(key));
+
+        let mut completed = Vec::new();
+        if lacks("sensor_width") {
+            config.global.sensor_width = width;
+            completed.push("sensor_width");
+        }
+        if lacks("sensor_height") {
+            config.global.sensor_height = height;
+            completed.push("sensor_height");
+        }
+        if let Some(pitch) = pixel_pitch_nm.filter(|_| lacks("nm_per_pixel")) {
+            config.global.nm_per_pixel = pitch;
+            completed.push("nm_per_pixel");
+        }
+        Ok((config, completed))
     }
 
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -258,7 +304,7 @@ impl RoiConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct PixelMaskConfig {
     #[serde(default, alias = "hot_pixels")]
     pub masked_pixels: Vec<(u16, u16)>,
@@ -326,7 +372,7 @@ impl PixelMaskConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DigitalFilterConfig {
     pub stc_enabled: bool,
     pub stc_threshold_us: u32,
@@ -368,6 +414,28 @@ mod tests {
         assert_ne!(encoded, shortened);
         let config: CameraConfig = toml::from_str(&shortened).unwrap();
         assert_eq!(config.global, GlobalSettingsConfig::default());
+    }
+
+    #[test]
+    fn a_file_without_a_sensor_size_takes_it_from_the_camera() {
+        let path =
+            std::env::temp_dir().join(format!("augur-old-config-{}.toml", std::process::id()));
+        let encoded = toml::to_string(&CameraConfig::default()).unwrap();
+        let old = encoded.split("[global]").next().unwrap();
+        fs::write(&path, old).unwrap();
+        let (config, completed) =
+            CameraConfig::load_with_sensor(&path, 1280, 720, Some(4_860.0)).unwrap();
+        assert_eq!(config.global.sensor_width, 1280);
+        assert_eq!(config.global.sensor_height, 720);
+        assert_eq!(config.global.nm_per_pixel, 4_860.0);
+        assert_eq!(completed, ["sensor_width", "sensor_height", "nm_per_pixel"]);
+
+        fs::write(&path, format!("{old}[global]\nsensor_width = 640\n")).unwrap();
+        let (config, completed) = CameraConfig::load_with_sensor(&path, 1280, 720, None).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(config.global.sensor_width, 640);
+        assert_eq!(config.global.sensor_height, 720);
+        assert_eq!(completed, ["sensor_height"]);
     }
 
     fn temporary_mask_path(label: &str) -> PathBuf {

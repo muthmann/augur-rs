@@ -2,13 +2,13 @@
 
 ## Summary
 
-`augur-gui` now extracts the full central viewer panel into `viewer_widget.rs`, so the same
+The full central viewer panel of `augur-gui` lives in the `viewer_widget` module, so the same
 viewer component can render inside the main window or inside the popup viewport without diverging
 toolbar, canvas, replay, or footer behavior.
 
 ## Scope
 
-The shared viewer now owns:
+The shared viewer owns:
 
 - the heading and camera-info strip
 - the 2D toolbar, including preview mode, decay, and contrast
@@ -27,7 +27,7 @@ responsive even when focus is in the external window.
 
 ## Host Contract
 
-`viewer_widget.rs` exposes three core types:
+`viewer_widget` exposes three core types:
 
 - `ViewerState` for viewer-owned mutable state such as view mode, zoom/pan, tools, contrast,
   annotations, scale bar, and auxiliary windows
@@ -61,7 +61,7 @@ central panel UI again.
 
 | File | Role |
 |---|---|
-| `augur-gui/src/viewer_widget.rs` | shared viewer state, inputs/outputs, toolbar/canvas/footer rendering |
-| `augur-gui/src/app.rs` | host-side viewer orchestration, popup handoff, pipeline integration, and side effects |
+| `augur-gui/src/viewer_widget/` | shared viewer state, inputs/outputs, toolbar/canvas/footer rendering |
+| `augur-gui/src/app/ui_shell.rs` | host-side viewer orchestration, popup handoff, pipeline integration, and side effects |
 | `augur-gui/src/viewer_tools/` | histogram, line profile, ruler, annotation, and scale-bar helpers owned by `ViewerState` |
 | `docs/adr/011-reusable-viewer-widget.md` | architectural rationale for the extracted viewer-host boundary |

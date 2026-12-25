@@ -32,7 +32,7 @@ fn gpu_instances_survive_idle_orbit_resize_and_popup_but_change_for_data_and_sel
         return;
     };
     let mut popup = WgpuInvestigation3dRenderer::new(render_state.clone()).unwrap();
-    let mut renderer = WgpuInvestigation3dRenderer::new(render_state).unwrap();
+    let mut renderer = WgpuInvestigation3dRenderer::new(render_state.clone()).unwrap();
     for count in [12_000, 100_000] {
         let mut scene = fixture(count);
         let mut camera = Investigation3dState::default();
@@ -82,7 +82,7 @@ fn unkeyed_points_are_not_highlighted_when_nothing_is_selected() {
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = WgpuInvestigation3dRenderer::new(render_state).unwrap();
+    let mut renderer = WgpuInvestigation3dRenderer::new(render_state.clone()).unwrap();
     let mut scene = fixture(2);
     // Raw events carry no row key; only plugin rows do.
     scene.layers[0].points[0].item_key = None;
@@ -98,7 +98,7 @@ fn retained_3d_performance_comparison() {
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = WgpuInvestigation3dRenderer::new(render_state).unwrap();
+    let mut renderer = WgpuInvestigation3dRenderer::new(render_state.clone()).unwrap();
     for count in [12_000, 100_000] {
         let scene = fixture(count);
         let mut camera = Investigation3dState::default();

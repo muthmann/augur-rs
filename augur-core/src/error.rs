@@ -18,6 +18,10 @@ pub enum CameraError {
     #[error("transport error: {0}")]
     Transport(String),
 
+    /// No driver sees a camera. `tried` lists what each of them answered.
+    #[error("No camera found. Check the cable, and that no other program uses the camera.")]
+    NoCamera { tried: String },
+
     #[error("timeout: {0}")]
     Timeout(String),
 

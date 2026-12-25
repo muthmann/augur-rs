@@ -3,6 +3,12 @@
 ## Status
 Accepted
 
+Extended by [ADR 023](./023-split-control-and-stream-transport.md) (camera control on its own thread),
+[ADR 030](./030-recording-completeness-accounting.md) (reader-owned buffers and stall accounting),
+[ADR 042](./042-native-plugin-cameras.md) (cameras with decoded batches use one worker), and
+[ADR 044](./044-recording-data-safety.md) (data safety during a recording). The lossless disk
+path and the lossy preview path remain in force.
+
 ## Context
 The camera stream must feed disk persistence and live preview simultaneously with predictable behavior under load.
 

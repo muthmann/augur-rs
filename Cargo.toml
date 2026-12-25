@@ -32,13 +32,17 @@ egui-wgpu = "0.35"
 egui-phosphor = "0.13"
 egui_extras = "0.35"
 egui_plot = "0.36"
+pulldown-cmark = { version = "0.13", default-features = false }
+fs4 = { version = "1", default-features = false, features = ["sync"] }
 evt3-core = { package = "evt3", version = "0.5.0", default-features = false }
 hdf5 = { package = "hdf5-metno", version = "0.12.3" }
 rusb = { version = "0.9", features = ["vendored"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "1"
 toml = "0.8"
-ctrlc = "3"
+# "termination" also covers SIGTERM and SIGHUP: closing the terminal must
+# finish a recording, not kill it.
+ctrlc = { version = "3", features = ["termination"] }
 rfd = "0.15"
 semver = "1"
 serde_json = "1"
@@ -47,7 +51,7 @@ libloading = "0.8"
 image = { version = "0.24.9", default-features = false, features = ["png", "tiff"] }
 tiff = "0.9"
 gethostname = "1"
-time = { version = "=0.3.36", features = ["formatting"] }
+time = { version = "=0.3.36", features = ["formatting", "local-offset"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 dirs = "5"
 

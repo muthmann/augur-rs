@@ -7,7 +7,7 @@ far right of the menu bar do this, next to the panel each of them controls.
 
 ## Behavior
 
-- `⌘[` and `⌘]`, and the `View` menu, do the same
+- `⌘B` and `⌘J`, and the `View` menu, do the same
 - a hidden panel leaves no strip behind; the icons stay where they are, so the way back is visible
 - both panels can be resized by dragging their edge (settings 224–400 px, analysis 260–520 px)
 - both panels and the preview start with a header of the same height, so their lines meet

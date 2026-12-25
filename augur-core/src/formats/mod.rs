@@ -1,11 +1,15 @@
 use std::{
+    borrow::Cow,
     fs::{File, OpenOptions},
     io::BufWriter,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use crate::{pipeline::CdEvent, CameraError, Result};
+use crate::{
+    pipeline::{CdEvent, WrittenBatch},
+    CameraError, Result,
+};
 
 use self::{dat::DatEventWriter, es::EsEventWriter};
 
@@ -13,7 +17,14 @@ pub(crate) mod aedat4;
 pub(crate) mod dat;
 pub(crate) mod es;
 
-pub(crate) enum DecodedEventWriter {
+pub(crate) struct DecodedEventWriter {
+    format: DecodedFormat,
+    width: u16,
+    height: u16,
+    last_timestamp: u64,
+}
+
+enum DecodedFormat {
     Es(EsEventWriter<BufWriter<File>>),
     Dat(DatEventWriter<BufWriter<File>>),
 }
@@ -49,27 +60,69 @@ impl DecodedEventWriter {
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         let writer = BufWriter::with_capacity(buffer_bytes.max(1), file);
         let result = match format {
-            "es" => EsEventWriter::new(writer, width, height).map(Self::Es),
-            "dat" => DatEventWriter::new(writer, width, height).map(Self::Dat),
+            "es" => EsEventWriter::new(writer, width, height).map(DecodedFormat::Es),
+            "dat" => DatEventWriter::new(writer, width, height).map(DecodedFormat::Dat),
             _ => unreachable!("decoded recording format was validated above"),
         };
         if result.is_err() {
             let _ = std::fs::remove_file(path);
         }
-        result
+        Ok(Self {
+            format: result?,
+            width,
+            height,
+            last_timestamp: 0,
+        })
     }
 
-    pub(crate) fn write_batch(&mut self, events: &[CdEvent]) -> Result<usize> {
-        match self {
-            Self::Es(writer) => writer.write_events(events),
-            Self::Dat(writer) => writer.write_events(events),
+    /// Writes a batch. The formats refuse events outside the sensor and events
+    /// that go back in time. One such event from a camera must not end a
+    /// recording, so it is repaired here and counted.
+    pub(crate) fn write_batch(&mut self, events: &[CdEvent]) -> Result<WrittenBatch> {
+        let mut written = WrittenBatch::default();
+        let mut events = Cow::Borrowed(events);
+        let on_sensor = |event: &CdEvent| event.x < self.width && event.y < self.height;
+        if !events.iter().all(on_sensor) {
+            let before = events.len();
+            events.to_mut().retain(on_sensor);
+            written.outside_sensor = before - events.len();
+        }
+        let mut last = self.last_timestamp;
+        let ordered = events.iter().all(|event| {
+            let ordered = event.timestamp >= last;
+            last = event.timestamp;
+            ordered
+        });
+        if !ordered {
+            last = self.last_timestamp;
+            for event in events.to_mut() {
+                if event.timestamp < last {
+                    event.timestamp = last;
+                    written.moved_in_time += 1;
+                }
+                last = event.timestamp;
+            }
+        }
+        self.last_timestamp = last;
+        written.bytes = match &mut self.format {
+            DecodedFormat::Es(writer) => writer.write_events(&events),
+            DecodedFormat::Dat(writer) => writer.write_events(&events),
+        }?;
+        Ok(written)
+    }
+
+    /// Hands buffered data to the operating system.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        match &mut self.format {
+            DecodedFormat::Es(writer) => writer.flush(),
+            DecodedFormat::Dat(writer) => writer.flush(),
         }
     }
 
     pub(crate) fn flush_and_finish(self) -> Result<u64> {
-        match self {
-            Self::Es(writer) => writer.finish().map(|bytes| bytes as u64),
-            Self::Dat(writer) => writer.finish().map(|bytes| bytes as u64),
+        match self.format {
+            DecodedFormat::Es(writer) => writer.finish().map(|bytes| bytes as u64),
+            DecodedFormat::Dat(writer) => writer.finish().map(|bytes| bytes as u64),
         }
     }
 }

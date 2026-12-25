@@ -80,6 +80,10 @@ impl ReplayPacer {
             thread::sleep(PAUSE_POLL_INTERVAL);
             return Err(CameraError::Timeout("replay paused".into()));
         }
+        let read_us = controls.current_timestamp_us.load(Ordering::Relaxed);
+        if read_us >= controls.slow_from_us.load(Ordering::Relaxed) {
+            thread::sleep(PAUSE_POLL_INTERVAL);
+        }
         self.mark_resumed(now);
         Ok(())
     }

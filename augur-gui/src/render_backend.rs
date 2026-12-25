@@ -87,6 +87,7 @@ fn run_with_renderer(renderer: Renderer, overlay: Option<CreateOverlay<'_>>) -> 
         build_native_options(renderer),
         Box::new(|cc| {
             let app = CameraApp::new(cc);
+            crate::diagnostics::note("no recording yet");
             Ok(match overlay {
                 None => Box::new(app),
                 Some(create) => Box::new(WithOverlay {
@@ -112,6 +113,10 @@ impl eframe::App for WithOverlay {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.app.save(storage);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.app.on_exit(gl);
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -143,6 +148,9 @@ fn build_native_options(renderer: Renderer) -> NativeOptions {
             // `StartupWMClass` in the Linux desktop entry.
             .with_app_id("AugurRS")
             .with_inner_size([1400.0, 860.0])
+            // Below this the menus overlap and the toolbar of the split view
+            // does not fit.
+            .with_min_inner_size([1120.0, 600.0])
             .with_resizable(true)
             .with_icon(load_icon()),
         renderer,

@@ -7,10 +7,8 @@ delivery stay in the host. No local sibling checkout is required to build it.
 ## Dependency and execution
 
 The workspace uses the `evt3` package under the existing `evt3-core` import
-alias. The lockfile pins its exact source. Version 0.5.0 is not yet available on
-crates.io, so the manifest temporarily pins an immutable upstream Git revision;
-replace that source with the published registry version when available. No
-`path` override, bundled source copy or application-specific decoder API is used.
+alias, taken from crates.io. The lockfile pins the exact version. No `path`
+override, bundled source copy or application-specific decoder API is used.
 
 Decoding is serial by default, with optional decoder worker features disabled.
 The preview adapter retains the optimized concrete row API. Generic sinks are

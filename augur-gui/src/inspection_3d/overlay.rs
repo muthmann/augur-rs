@@ -59,7 +59,15 @@ pub(super) fn draw_3d_canvas_overlay(
     // to scroll them out of sight and clip a reading mid-token. Give the tray
     // a second row instead, so everything stays on screen.
     let wrapped = natural_tray_w > max_tray_w;
-    let tray_h = if wrapped { 64.0 } else { 38.0 };
+    // As many rows as the controls took in the last frame.
+    let rows_id = ui.id().with("overlay_rows_h");
+    let tray_h = if wrapped {
+        ui.memory(|mem| mem.data.get_temp::<f32>(rows_id))
+            .unwrap_or(54.0)
+            + 10.0
+    } else {
+        38.0
+    };
     let tray_left = paint_rect.left() + ((paint_rect.width() - tray_w) * 0.5).max(0.0);
     let tray_rect = egui::Rect::from_min_size(
         egui::pos2(tray_left, paint_rect.top() + 8.0),
@@ -165,19 +173,28 @@ pub(super) fn draw_3d_canvas_overlay(
                     .color(egui::Color32::WHITE)
             };
             let point_limit = raw_history.map(|history| {
-                ui.label(btn_text("History"));
-                ui.add_sized(
-                    egui::vec2(58.0, 18.0),
-                    egui::Slider::new(&mut history.time_window_ms, 5.0..=5_000.0)
-                        .logarithmic(true)
-                        .show_value(false),
-                )
-                .on_hover_text("How far back in time the 3D view reaches");
-                let status = RawHistoryFooterStatus::from_state(history, raw_history_anchor_end_us);
-                ui.monospace(format!(
-                    "{:.0} ms",
-                    status.retained_ms.unwrap_or(status.requested_ms)
-                ));
+                // One block, so a narrow tray never separates the label from
+                // its slider.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(170.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(btn_text("History"));
+                        ui.add_sized(
+                            egui::vec2(58.0, 18.0),
+                            egui::Slider::new(&mut history.time_window_ms, 5.0..=5_000.0)
+                                .logarithmic(true)
+                                .show_value(false),
+                        )
+                        .on_hover_text("How far back in time the 3D view reaches");
+                        let status =
+                            RawHistoryFooterStatus::from_state(history, raw_history_anchor_end_us);
+                        ui.monospace(format!(
+                            "{:.0} ms",
+                            status.retained_ms.unwrap_or(status.requested_ms)
+                        ));
+                    },
+                );
                 &mut history.point_limit
             });
             // The popup uses the theme of the app, not the dark tray.
@@ -255,13 +272,13 @@ pub(super) fn draw_3d_canvas_overlay(
                 output.focus_target = selected_focus_target;
             }
         };
-        let content_w = if wrapped {
+        let content_size = if wrapped {
             // No horizontal scroll area here: it would hand the row an
             // unbounded width and the wrapping layout would never wrap.
             ui.scope(|ui| {
                 style_overlay(ui);
                 crate::theme::wrap_row(ui, controls);
-                ui.min_rect().width()
+                ui.min_rect().height()
             })
             .inner
         } else {
@@ -284,8 +301,18 @@ pub(super) fn draw_3d_canvas_overlay(
         // fits. The wrapped branch measures a wrapped row, which is not the
         // natural width, so it leaves the stored value alone; the row unwraps
         // and re-measures as soon as the canvas is wide enough again.
-        if !wrapped {
-            ui.memory_mut(|mem| mem.data.insert_temp(tray_width_id, content_w + 12.0));
+        if wrapped {
+            let changed = ui.memory_mut(|mem| {
+                let rows = mem.data.get_temp_mut_or(rows_id, 0.0_f32);
+                let changed = (*rows - content_size).abs() > 0.5;
+                *rows = content_size;
+                changed
+            });
+            if changed {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            ui.memory_mut(|mem| mem.data.insert_temp(tray_width_id, content_size + 12.0));
         }
     }
 }
@@ -355,7 +382,7 @@ pub(super) fn draw_3d_status_footer(
 
 pub(super) fn draw_inline_separator(ui: &mut egui::Ui, first: &mut bool) {
     if !*first {
-        ui.label(egui::RichText::new("\u{2022}").weak().size(10.0));
+        ui.label(egui::RichText::new("\u{2022}").weak().size(11.0));
     }
     *first = false;
 }

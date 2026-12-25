@@ -11,6 +11,17 @@ pub struct Toast {
     pub created_at: Instant,
 }
 
+impl Toast {
+    /// Long enough to read it. Problems stay longer: they come unexpected.
+    fn lifetime(&self) -> Duration {
+        let reading = Duration::from_millis(1_500 + 70 * self.message.chars().count() as u64);
+        match self.tone {
+            ToastTone::Info | ToastTone::Success => reading.max(Duration::from_secs(4)),
+            ToastTone::Warn | ToastTone::Error => reading.max(Duration::from_secs(8)),
+        }
+    }
+}
+
 /// Tone for the toast left-border accent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTone {
@@ -39,8 +50,9 @@ pub struct ToastQueue {
 }
 
 impl ToastQueue {
-    const LIFETIME: Duration = Duration::from_millis(3200);
     const MAX_TOASTS: usize = 5;
+    /// Clear of the status line and the replay controls.
+    const BOTTOM_MARGIN: f32 = 84.0;
 
     pub fn push(&mut self, message: impl Into<String>, tone: ToastTone) {
         self.toasts.push_back(Toast {
@@ -57,7 +69,7 @@ impl ToastQueue {
     pub fn show(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.toasts
-            .retain(|t| now.duration_since(t.created_at) < Self::LIFETIME);
+            .retain(|toast| now.duration_since(toast.created_at) < toast.lifetime());
 
         if self.toasts.is_empty() {
             return;
@@ -65,18 +77,21 @@ impl ToastQueue {
 
         let screen = ctx.viewport_rect();
         let margin = 16.0;
-        let toast_width = 280.0;
+        let toast_width = 320.0;
         let toast_padding_x = 12.0;
         let toast_padding_y = 7.0;
         let gap = 6.0;
         let border_left = 3.0;
 
-        let mut bottom_right = egui::pos2(screen.right() - margin, screen.bottom() - margin);
+        let mut bottom_right = egui::pos2(
+            screen.right() - margin,
+            screen.bottom() - Self::BOTTOM_MARGIN,
+        );
 
         // Render from bottom to top so the newest toast is at the bottom.
         for toast in self.toasts.iter().rev() {
             let palette = crate::theme::palette_for_visuals(&ctx.style_of(ctx.theme()).visuals);
-            let font = FontId::monospace(12.0);
+            let font = FontId::proportional(12.5);
             let galley = ctx.fonts_mut(|f| {
                 f.layout(
                     toast.message.clone(),

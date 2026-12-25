@@ -16,8 +16,9 @@ See [ADR 034](../adr/034-crash-visibility.md) for why it is built this way.
 | Linux | `$XDG_STATE_HOME/augur/logs/sessions.log` (or `~/.local/state/...`) |
 
 `AUGUR_LOG_DIR` overrides it. The resolved path is printed to stderr at startup
-and shown — with a **Copy path** button — under **Diagnostics** in the viewer
-panel, because a build started by double-clicking has no stderr anyone can read.
+and **View ▸ Statistics ▸ For developers** has a **Copy log path** button, because a build started by double-clicking has no stderr anyone can read.
+On Windows the released app opens no terminal window; started from one, it still
+writes its messages there. If no window can be opened at all, a message box says why.
 
 It is per-user state, not per-measurement: the log has to exist before an output
 folder has been chosen and has to survive choosing a different one.
@@ -79,6 +80,9 @@ completely different directions.
 The breadcrumb carries one line saying what the program was doing, so a crash is
 pinned to a point in the work rather than to a time of night. It is overwritten,
 not accumulated — the question is "what was it doing when it died".
+
+A recording started by hand is named with its file. Before the first one it reads
+`no recording yet`, after one `no recording running`.
 
 Plugin-driven recordings set it from their generic run ID. The host does not
 interpret plugin metadata or know whether a run represents a protocol row,

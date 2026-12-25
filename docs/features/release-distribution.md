@@ -70,6 +70,19 @@ portable zip, which ships with a `AugurRS.cmd` launcher.
 
 ## How A Release Is Built
 
+Releases are automated via [release-please](https://github.com/googleapis/release-please). No manual
+tagging is needed.
+
+1. Merge PRs to `main` using [conventional commits](https://www.conventionalcommits.org/):
+   - `feat: …` → minor bump
+   - `fix: …` → patch bump
+   - `feat!: …` or a `BREAKING CHANGE:` footer → major bump
+   - `chore:`, `docs:`, `test:` → no bump
+2. release-please opens or updates a **Release PR** accumulating `CHANGELOG.md` entries and the
+   `Cargo.toml` version bump.
+3. Merging the Release PR creates the tag and GitHub release, and — in the same workflow run —
+   calls the release build, which attaches all seven assets.
+
 ```
 push to main
   └─ release-please.yml
@@ -92,6 +105,34 @@ this without needing a personal access token.
   run's artifacts.
 - `release.yml` also accepts `workflow_dispatch` with a `tag` and a `publish` toggle, for rebuilding
   an existing release or dry-running from a branch.
+
+### Plugins after a release
+
+The first-start window and **Add Plugins…** install plugins from `muthmann/augur-plugins`. That
+repository builds against an AugurRS release tag, so publish it right after an
+AugurRS release that changes the plugin ABI, and before announcing the release.
+Until then an installation from the window fails with a message. This also applies
+to a plugin that is new in the catalog: its first release must be public before
+the AugurRS release that lists it is announced.
+
+### Manual release (fallback)
+
+```bash
+cargo install cargo-release
+cargo release patch --dry-run
+cargo release patch --execute
+```
+
+A tag pushed this way carries a real user's credentials, so it does trigger workflows normally.
+
+## Toolchain
+
+`rust-toolchain.toml` pins the exact Rust version, and CI reads it rather than tracking `stable`.
+An unpinned toolchain meant a new clippy release could turn a green branch red without a code
+change. Bump it deliberately, in its own commit, with the lint fallout fixed.
+
+Use the rustup shim (`~/.cargo/bin/cargo`) locally — a Homebrew-installed `cargo` earlier on `PATH`
+ignores `rust-toolchain.toml`, so checks would run against a different compiler than CI.
 
 ## Verifying A Download
 

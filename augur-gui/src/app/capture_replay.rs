@@ -13,26 +13,29 @@ use std::{
 use augur_core::{
     analysis::AnalysisOutput,
     camera::{CameraCapabilities, CameraStream},
-    config::{CameraConfig, GlobalSettingsConfig},
+    config::CameraConfig,
     io::{replay_pipeline_config, EventFormatRegistry, OpenedReplaySession},
-    metadata::{RecordingAnnotations, RecordingMetadata},
+    metadata::{RecordingAnnotations, RecordingMetadata, RecordingSidecar},
     pipeline::{
-        sensor_telemetry_path, PipelineController, PipelineOptions, PreviewFrame,
-        SensorTelemetryOptions,
+        sensor_telemetry_path, PipelineController, PipelineOptions, PipelineStatsSnapshot,
+        PipelineWarning, PreviewFrame, PreviewJump, SensorTelemetryOptions,
     },
     replay::{ReplayControls, ReplayFileInfo},
+    CameraError,
 };
 use augur_plugin_api::{HostCommandReply, HostDatasetKind, PluginDiscontinuity};
 
 use crate::{
     export::{export_tiff_stack, ExportEventSource, TiffStackExportParams},
     export_dialog::ExportDialog,
+    help::{self, Topic},
     investigation::{row_key_for_row, StableRowKey},
     preview::{
         cached_frame_histogram, compute_auto_contrast_max, compute_frame_histogram,
         reset_preview_render_cache, PreviewDisplaySettings, PreviewMode,
     },
     preview_renderer::{PreviewDisplayTexture, PreviewRenderRequest, PreviewRenderer},
+    statistics::{Health, OnDrive, RecordingReport},
     viewer_widget::{
         AppMode, PreviewHistogramRequest, ViewerAuxChanges, ViewerReplayState, ViewerState,
     },
@@ -178,7 +181,6 @@ pub(super) fn pipeline_stream_active(
 pub(super) struct ReplayFrameSnapshot {
     pub(super) frame: PreviewFrame,
     pub(super) analysis_output: AnalysisOutput,
-    pub(super) bytes_read: u64,
 }
 
 pub(super) fn replay_snapshot_frame(frame: &PreviewFrame) -> PreviewFrame {
@@ -252,7 +254,6 @@ impl CameraApp {
         self.replay_frame_history.push_back(ReplayFrameSnapshot {
             frame: replay_snapshot_frame(frame),
             analysis_output: self.analysis_output.clone(),
-            bytes_read: self.replay_controller_bytes_read(),
         });
         self.replay_history_cursor = self.replay_frame_history.len().checked_sub(1);
     }
@@ -313,11 +314,11 @@ impl CameraApp {
     }
 
     pub(super) fn viewer_replay_state(&self) -> ViewerReplayState {
-        let (duration_us, data_len) = self
+        let duration_us = self
             .replay_file_info
             .as_ref()
-            .map(|info| (info.total_duration_us, info.data_len()))
-            .unwrap_or((0, 0));
+            .map(|info| info.total_duration_us)
+            .unwrap_or(0);
         ViewerReplayState {
             active: self.mode == AppMode::Replaying,
             paused: self.replay_paused,
@@ -327,8 +328,6 @@ impl CameraApp {
             fraction: self.current_replay_fraction(),
             duration_us,
             time_us: self.current_replay_time_us(),
-            bytes_read: self.current_replay_bytes_read(),
-            data_len,
         }
     }
 
@@ -391,8 +390,17 @@ impl CameraApp {
             path = insert_timestamp_suffix(&path);
         }
 
-        if path.exists() {
+        if recording_files_exist(&path) {
             path = insert_timestamp_suffix(&path);
+        }
+        // Two recordings within one second.
+        let stamped = path.clone();
+        let mut number = 2;
+        while recording_files_exist(&path) {
+            let stem = stamped.file_stem().unwrap_or_default().to_string_lossy();
+            let extension = stamped.extension().unwrap_or_default().to_string_lossy();
+            path = stamped.with_file_name(format!("{stem}_{number}.{extension}"));
+            number += 1;
         }
 
         Ok(path)
@@ -488,13 +496,23 @@ impl CameraApp {
     /// Where a recording goes and what is stored with it.
     pub(super) fn draw_recording_section(&mut self, ui: &mut egui::Ui, mode: AppMode) {
         let editable = mode != AppMode::Recording;
-        crate::theme::collapse(ui, "settings_recording", "Recording", true, None, |ui| {
+        let help = |ui: &mut egui::Ui| help::button(ui, Topic::RECORDING);
+        crate::theme::collapse_with(ui, "settings_recording", "Recording", true, help, |ui| {
             let path = PathBuf::from(self.output_path.trim());
             let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
             let mut name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
+
+            // The ending follows the active camera, so show the one it gets.
+            if let Some(actual) =
+                normalize_recording_output_path(path, self.active_driver_uses_decoded_recording())
+                    .file_name()
+                    .filter(|_| !name.is_empty())
+            {
+                name = actual.to_string_lossy().into_owned();
+            }
 
             crate::theme::field_label(ui, "File name", None);
             if ui
@@ -533,12 +551,13 @@ impl CameraApp {
             // pipeline writes to the path that survived timestamping and
             // collision avoidance. Show that one whenever they differ.
             if let Some(actual) = self.active_recording_path.as_deref() {
-                if actual != Path::new(self.output_path.trim()) {
-                    ui.small(format!("Writing to {}", actual.display()))
-                        .on_hover_text(
-                            "The configured path was already taken or timestamping is on, \
-                             so the pipeline writes this file instead.",
-                        );
+                let actual_name = actual.file_name().unwrap_or_default().to_string_lossy();
+                if actual_name != name || actual.parent() != Some(folder.as_path()) {
+                    ui.small(format!("Writing to {actual_name}"))
+                        .on_hover_text(format!(
+                            "{}\nThe name above was already taken, or a timestamp is added.",
+                            actual.display()
+                        ));
                 }
             }
 
@@ -554,22 +573,23 @@ impl CameraApp {
                 );
             });
             if self.record_sensor_telemetry {
-                let telemetry_base = self
+                // The name of the recording is only certain once it runs.
+                let about = ui.small(
+                    "In a CSV file next to the recording: illumination every 0.7 s, temperature \
+                     and dead time every 5 s.",
+                );
+                if let Some(csv) = self
                     .active_recording_path
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(self.output_path.trim()));
-                let companion = sensor_telemetry_path(&telemetry_base)
-                    .and_then(|path| path.file_name().map(|name| name.to_owned()))
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "<recording>.sensor-monitoring.csv".into());
-                ui.small(format!(
-                    "{companion}\nLux 1.5 Hz · temperature/dead time 0.2 Hz"
-                ));
+                    .as_deref()
+                    .and_then(sensor_telemetry_path)
+                {
+                    about.on_hover_text(csv.display().to_string());
+                }
                 if let Some(controller) = self.controller.as_ref() {
                     let telemetry = controller.sensor_telemetry();
                     if telemetry.output_path.is_some() {
                         ui.small(format!(
-                            "{} samples written · {} dropped",
+                            "{} readings written, {} dropped",
                             telemetry.samples_written, telemetry.samples_dropped
                         ));
                         if let Some(error) = telemetry.write_error {
@@ -703,10 +723,10 @@ impl CameraApp {
                 }
             }
             Err(e) => {
-                self.camera_status = format!("Probe failed: {e}");
+                let msg = camera_error_message("camera probe failed", &e);
+                self.camera_status = msg.clone();
                 self.camera_info = None;
                 self.clear_active_source_provenance();
-                let msg = format!("camera probe failed: {e}");
                 self.last_error = Some(msg.clone());
                 self.toast_queue.push(msg, crate::toast::ToastTone::Error);
             }
@@ -782,10 +802,8 @@ impl CameraApp {
                 self.last_error = None;
                 self.camera_status = "Previewing.".into();
             }
-            Err(e) => {
-                self.last_error = Some(e.clone());
-                self.toast_queue.push(e, crate::toast::ToastTone::Error);
-            }
+            // The empty viewer shows it in place of an image.
+            Err(e) => self.last_error = Some(e),
         }
     }
 
@@ -793,7 +811,10 @@ impl CameraApp {
         match self.begin_recording(None, BTreeMap::new(), None) {
             Ok(path) => {
                 self.toast_queue.push(
-                    format!("Recording started: {}", path.display()),
+                    format!(
+                        "Recording to {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
                     crate::toast::ToastTone::Info,
                 );
                 if self.active_source_decoded_recording && self.config.external_triggers.enabled {
@@ -804,10 +825,8 @@ impl CameraApp {
                     );
                 }
             }
-            Err(e) => {
-                self.last_error = Some(e.clone());
-                self.toast_queue.push(e, crate::toast::ToastTone::Error);
-            }
+            // The empty viewer shows it in place of an image.
+            Err(e) => self.last_error = Some(e),
         }
     }
 
@@ -841,6 +860,10 @@ impl CameraApp {
         let actual_path = actual_path.ok_or_else(|| {
             "recording pipeline did not return its resolved output path".to_owned()
         })?;
+        // A plugin's recording has already been noted with its run ID.
+        if camera_configuration_owner.is_none() {
+            crate::diagnostics::note(format!("recording → {}", actual_path.display()));
+        }
         self.sync_pipeline_requirements(&controller);
         // Coverage is a per-session statement about this stream's live series.
         self.live_analysis_windows_seen = 0;
@@ -855,6 +878,10 @@ impl CameraApp {
         self.config_dirty = false;
         self.acq_dirty = false;
         self.last_error = None;
+        if let Some(warning) = self.statistics.drive_warning(0.0) {
+            self.toast_queue
+                .push(warning, crate::toast::ToastTone::Warn);
+        }
         self.camera_status = "Recording in progress.".into();
         Ok(actual_path)
     }
@@ -985,11 +1012,11 @@ impl CameraApp {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        self.toast_queue.push(
-            format!("Loaded replay: {filename}"),
-            crate::toast::ToastTone::Success,
-        );
         self.camera_status = format!("Replaying {filename}.");
+        if self.replay_notice.as_deref() == Some(UNFINISHED_RECORDING) {
+            self.toast_queue
+                .push(UNFINISHED_RECORDING, crate::toast::ToastTone::Warn);
+        }
     }
 
     pub(super) fn poll_replay_open_task(&mut self) {
@@ -1084,20 +1111,9 @@ impl CameraApp {
             Ok(Ok(frame_count)) => {
                 self.export_dialog
                     .finish_success(frame_count, &task.output_path);
-                self.last_error = None;
-                self.toast_queue.push(
-                    format!(
-                        "Exported {frame_count} frame(s) to {}",
-                        task.output_path.display()
-                    ),
-                    crate::toast::ToastTone::Success,
-                );
             }
-            Ok(Err(err)) => {
-                self.export_dialog.finish_error(err.clone());
-                self.last_error = Some(err.clone());
-                self.toast_queue.push(err, crate::toast::ToastTone::Error);
-            }
+            // The dialog stays open during an export and shows the result.
+            Ok(Err(err)) => self.export_dialog.finish_error(err),
             Err(mpsc::TryRecvError::Empty) => {
                 self.export_task = Some(task);
             }
@@ -1120,7 +1136,10 @@ impl CameraApp {
             return (
                 default_config,
                 String::new(),
-                Some("Replay sidecar path could not be derived; showing default settings.".into()),
+                Some(
+                    "The settings of this recording are not known. Default settings are shown."
+                        .into(),
+                ),
             );
         };
 
@@ -1128,32 +1147,37 @@ impl CameraApp {
             return (
                 default_config,
                 String::new(),
-                Some("No companion .toml sidecar found; showing default settings.".into()),
+                Some(
+                    "There is no settings file (.toml) next to this recording. Default settings are \
+                     shown."
+                        .into(),
+                ),
             );
         }
 
-        match CameraConfig::load_from_path(&config_path) {
-            Ok(mut config) => {
-                if config.global == GlobalSettingsConfig::default() {
-                    config.global.sensor_width = info.width;
-                    config.global.sensor_height = info.height;
-                    if let Some(pixel_pitch_nm) = info.metadata.pixel_pitch_nm {
-                        config.global.nm_per_pixel = pixel_pitch_nm;
-                    }
-                }
+        match CameraConfig::load_with_sensor(
+            &config_path,
+            info.width,
+            info.height,
+            info.metadata.pixel_pitch_nm,
+        ) {
+            Ok((config, _)) => {
                 let mask_file = config
                     .pixel_mask
                     .mask_file
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default();
-                (config, mask_file, None)
+                let notice = RecordingSidecar::load_from_path(&config_path)
+                    .is_ok_and(|sidecar| sidecar.metadata.finished == Some(false))
+                    .then(|| UNFINISHED_RECORDING.to_owned());
+                (config, mask_file, notice)
             }
             Err(err) => (
                 default_config,
                 String::new(),
                 Some(format!(
-                    "Replay sidecar {} could not be loaded: {err}",
+                    "The settings file {} could not be read. Default settings are shown. ({err})",
                     config_path.display()
                 )),
             ),
@@ -1183,11 +1207,7 @@ impl CameraApp {
                 .open(id, self.selected_device_id.as_deref()),
             None => self.camera_registry.open_first(),
         }
-        .map_err(|e| {
-            let message = format!("open camera failed: {e}");
-            crate::diagnostics::error(&message);
-            message
-        })?;
+        .map_err(|e| camera_error_message("open camera failed", &e))?;
         let camera_info = opened.device_info().clone();
         let capabilities = opened.capabilities().clone();
         let driver_id = opened.descriptor.driver_id.clone();
@@ -1287,8 +1307,32 @@ impl CameraApp {
         }
     }
 
+    /// A jump reads ahead at full speed. Shortly after its target the reader
+    /// slows down, so that playing on does not start with a burst.
+    fn slow_reading_after(&self, controls: &ReplayControls, target_us: u64) {
+        let margin_us = self.acq_time_ms.max(1).saturating_mul(2_000);
+        controls
+            .slow_from_us
+            .store(target_us.saturating_add(margin_us), Ordering::Relaxed);
+    }
+
+    /// Play and pause. At the end, playing starts over.
+    pub(super) fn toggle_replay(&mut self) {
+        if self.replay_finished {
+            self.reopen_replay_at_fraction(0.0, false);
+        } else {
+            self.set_replay_paused(!self.replay_paused);
+        }
+    }
+
     pub(super) fn set_replay_paused(&mut self, paused: bool) {
-        if !paused && self.replay_has_display_override() {
+        // A stream that has been read to its end cannot continue from an
+        // earlier moment.
+        let used_up = self
+            .controller
+            .as_ref()
+            .is_none_or(PipelineController::is_finished);
+        if !paused && (used_up || self.replay_has_display_override()) {
             self.reopen_replay_at_fraction(self.current_replay_fraction(), false);
             return;
         }
@@ -1297,7 +1341,15 @@ impl CameraApp {
             return;
         };
         self.set_replay_paused_internal(controls, paused);
+        if let Some(controller) = &self.controller {
+            if paused {
+                controller.hold_preview();
+            } else {
+                controller.resume_preview();
+            }
+        }
         if !paused {
+            controls.slow_from_us.store(u64::MAX, Ordering::Relaxed);
             // Resuming can interrupt a seek sprint; make sure playback runs at
             // the user's speed, not the sprint's unthrottled speed.
             self.set_replay_speed_internal(controls, self.replay_speed);
@@ -1530,7 +1582,7 @@ impl CameraApp {
             && self
                 .controller
                 .as_ref()
-                .is_some_and(|ctrl| !ctrl.is_stopped());
+                .is_some_and(|ctrl| !ctrl.is_finished());
 
         if replay_step_uses_current_controller(
             frame_steps,
@@ -1557,10 +1609,17 @@ impl CameraApp {
             return;
         };
 
+        if let Some(controller) = &self.controller {
+            controller.jump_preview(PreviewJump {
+                target_us: target_timestamp_us,
+                then_wait: true,
+            });
+        }
         self.set_replay_paused_internal(&controls, false);
         // Sprint to the step target unthrottled; the user's speed is restored
         // when the target frame is displayed.
         self.set_replay_speed_internal(&controls, f32::INFINITY);
+        self.slow_reading_after(&controls, target_timestamp_us);
         self.replay_paused = true;
         self.replay_finished = false;
         self.replay_pause_after_seek_frame = true;
@@ -1647,6 +1706,11 @@ impl CameraApp {
         let decode_fraction = replay_fraction_from_time(decode_time_us, info.total_duration_us);
         let mut options = PipelineOptions::preview_only(info.width, info.height);
         options.plugin_event_history = false;
+        options.raw_events = self.raw_events_required();
+        options.preview_jump = Some(PreviewJump {
+            target_us: target_timestamp_us,
+            then_wait: desired_paused,
+        });
         let reopen_result = source
             .reopen_at_fraction(decode_fraction, self.acq_time_ms, options)
             .map_err(|err| format!("seek pipeline start failed: {err}"));
@@ -1674,6 +1738,9 @@ impl CameraApp {
             self.replay_speed
         };
         self.set_replay_speed_internal(&controls, seek_speed);
+        if desired_paused {
+            self.slow_reading_after(&controls, target_timestamp_us);
+        }
         self.sync_pipeline_requirements(&controller);
         // Coverage is a per-session statement about this stream's live series.
         self.live_analysis_windows_seen = 0;
@@ -1785,9 +1852,12 @@ impl CameraApp {
             .as_ref()
             .and_then(|controller| controller.stats_snapshot().recording_duration_us)
             .unwrap_or_default();
+        let mut final_stats = PipelineStatsSnapshot::default();
         if let Some(controller) = self.controller.take() {
-            if let Err(e) = controller.shutdown() {
-                let msg = format!("pipeline shutdown failed: {e}");
+            let (stats, stopped) = controller.shutdown_with_report();
+            final_stats = stats;
+            if let Err(e) = stopped {
+                let msg = format!("Stopping failed: {e}");
                 crate::diagnostics::error(&msg);
                 pipeline_failure.get_or_insert_with(|| msg.clone());
                 self.last_error = Some(msg.clone());
@@ -1833,11 +1903,20 @@ impl CameraApp {
             }
         };
         if let Some(path) = finished_recording {
+            if plugin_recording.is_none() {
+                crate::diagnostics::note("no recording running");
+            }
+            self.statistics.confirm_on_drive(&path);
+            let report = RecordingReport::new(path, final_stats, pipeline_failure.clone());
             self.toast_queue.push(
-                format!("Recording saved: {}", path.display()),
-                crate::toast::ToastTone::Success,
+                report.summary(),
+                match report.health() {
+                    Health::Complete => crate::toast::ToastTone::Success,
+                    Health::Notes => crate::toast::ToastTone::Warn,
+                    Health::PossibleGaps | Health::Incomplete => crate::toast::ToastTone::Error,
+                },
             );
-            self.last_recording = Some(path);
+            self.last_recording = Some(report);
         }
         if let Some(session) = plugin_recording {
             self.toast_queue.push(
@@ -1908,12 +1987,49 @@ impl CameraApp {
         self.replay_pending_fraction = None;
         if self.last_error.is_none() {
             self.camera_status = "Replay finished.".into();
-            self.toast_queue
-                .push("Replay finished", crate::toast::ToastTone::Info);
         }
     }
 
+    /// A problem that leaves the stream running: tell the user, and take a
+    /// waiting plugin out of its uncertainty.
+    fn handle_pipeline_warning(&mut self, warning: PipelineWarning) {
+        if let PipelineWarning::SettingsRefused(reason) = &warning {
+            if let Some(pending) = self.pending_camera_configuration.take() {
+                self.refuse_pending_camera_configuration(
+                    pending,
+                    "camera_configuration_refused",
+                    format!("the camera refused the configuration: {reason}"),
+                );
+                return;
+            }
+            // The panel shows values that the sensor does not have.
+            self.config_dirty = true;
+        }
+        let message = warning.to_string();
+        self.last_error = Some(message.clone());
+        self.toast_queue
+            .push(message, crate::toast::ToastTone::Error);
+    }
+
+    /// Whether a paused replay shows a moment before the end of the file.
+    fn replay_shows_an_earlier_moment(&self) -> bool {
+        self.replay_paused
+            && !self.replay_pause_after_seek_frame
+            && self
+                .replay_file_info
+                .as_ref()
+                .zip(self.replay_displayed_time_us())
+                .is_some_and(|(info, time_us)| time_us < info.total_duration_us)
+    }
+
     pub(super) fn poll_pipeline_state(&mut self) {
+        while let Some(warning) = self
+            .controller
+            .as_ref()
+            .and_then(PipelineController::try_recv_warning)
+        {
+            self.handle_pipeline_warning(warning);
+        }
         let maybe_error = self
             .controller
             .as_ref()
@@ -1929,7 +2045,12 @@ impl CameraApp {
             && self
                 .controller
                 .as_ref()
-                .is_some_and(|ctrl| ctrl.is_stopped() && ctrl.frame_rx.is_empty());
+                .is_some_and(PipelineController::is_finished);
+        if replay_finished && self.replay_shows_an_earlier_moment() {
+            // The file was read to its end, but the user looks at a moment
+            // before it. The picture and the position stay there.
+            return;
+        }
         if replay_finished {
             self.last_error = None;
             self.finish_replay();
@@ -1945,7 +2066,7 @@ impl CameraApp {
             && self
                 .controller
                 .as_ref()
-                .is_some_and(|ctrl| ctrl.is_stopped() && ctrl.frame_rx.is_empty());
+                .is_some_and(PipelineController::is_finished);
         if live_source_finished {
             if matches!(
                 self.natural_eof_analysis,
@@ -1975,7 +2096,7 @@ impl CameraApp {
             && self
                 .controller
                 .as_ref()
-                .is_some_and(|ctrl| ctrl.is_stopped() && ctrl.frame_rx.is_empty());
+                .is_some_and(PipelineController::is_finished);
         if python_finished && self.last_error.is_none() {
             let name = self
                 .python_stream_name
@@ -2035,6 +2156,66 @@ impl CameraApp {
         None
     }
 
+    /// Closing the window ends a running recording, so it asks first. It also
+    /// waits until the drive has the last recording. Asking again skips the
+    /// wait, because a broken drive may never answer.
+    pub(super) fn guard_close(&mut self, ctx: &egui::Context) {
+        let requested = ctx.input(|input| input.viewport().close_requested());
+        if requested && self.mode == AppMode::Recording {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm_open = true;
+        } else if requested && self.statistics.waits_for_drive() && !self.close_when_stored {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_when_stored = true;
+            self.toast_queue.push(
+                "AugurRS closes as soon as the drive has stored the recording.",
+                crate::toast::ToastTone::Info,
+            );
+        }
+        if self.close_when_stored && !self.statistics.waits_for_drive() {
+            self.close_when_stored = false;
+            // A message about a damaged recording must stay on the screen.
+            if !self.last_recording.as_ref().is_some_and(|report| {
+                report.error.is_some() || matches!(report.on_drive, OnDrive::Failed(_))
+            }) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if !self.close_confirm_open {
+            return;
+        }
+        if self.mode != AppMode::Recording {
+            self.close_confirm_open = false;
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut keep = false;
+        crate::theme::window(ctx, "A recording is running")
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                ui.label("Closing AugurRS ends the recording. Everything up to now is saved.");
+                ui.add_space(crate::theme::sp::SP_2);
+                ui.horizontal(|ui| {
+                    keep = ui
+                        .add(crate::theme::primary_button("Keep recording"))
+                        .clicked();
+                    close = ui.button("Stop and close").clicked();
+                });
+            });
+        if close {
+            self.stop_pipeline();
+            self.close_when_stored = true;
+            ctx.request_repaint();
+        }
+        self.close_confirm_open &= open
+            && !keep
+            && !close
+            && !crate::theme::closed_by_escape(ctx, "A recording is running");
+    }
+
     pub(super) fn render_apply_settings_confirm(&mut self, ctx: &egui::Context) {
         if !self.apply_settings_confirm_open {
             return;
@@ -2048,8 +2229,7 @@ impl CameraApp {
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new("Apply settings while recording?")
-            .collapsible(false)
+        crate::theme::window(ctx, "Apply settings while recording?")
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -2059,8 +2239,8 @@ impl CameraApp {
                      disturbance around it) becomes part of the recorded data.",
                 );
                 ui.small(
-                    "Recording stays gap-free: the stream keeps being read and \
-                     written while the new settings are applied.",
+                    "The recording continues, and the change is noted in its description file \
+                     with the time.",
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -2078,7 +2258,10 @@ impl CameraApp {
         if apply {
             self.apply_settings_confirm_open = false;
             self.apply_runtime_changes_now();
-        } else if cancel || !open {
+        } else if cancel
+            || !open
+            || crate::theme::closed_by_escape(ctx, "Apply settings while recording?")
+        {
             self.apply_settings_confirm_open = false;
         }
     }
@@ -2137,8 +2320,10 @@ impl CameraApp {
 
         self.last_error = None;
         if report_success {
-            self.toast_queue
-                .push("Settings applied", crate::toast::ToastTone::Success);
+            self.toast_queue.push(
+                "Settings sent to the camera",
+                crate::toast::ToastTone::Success,
+            );
         }
         Ok(configuration_generation)
     }
@@ -2148,6 +2333,16 @@ impl CameraApp {
             return;
         };
 
+        // While a replay is paused, the images after the shown one stay in the
+        // queue. The next step or playing on takes them.
+        if self.mode == AppMode::Replaying
+            && self.replay_paused
+            && !self.replay_pause_after_seek_frame
+            && self.latest_frame.is_some()
+        {
+            return;
+        }
+
         let dequeue_started = Instant::now();
         let seek_target_us = (self.mode == AppMode::Replaying
             && self.replay_pause_after_seek_frame)
@@ -2156,9 +2351,22 @@ impl CameraApp {
         let mut newest_frame = self.pending_preview_frame.take();
         let mut seek_target_frame: Option<PreviewFrame> = None;
         let mut drained_frame = false;
-        while let Ok(frame) = frame_rx.try_recv() {
+        // Images from before a plugin was on do not count as left out by it.
+        let plugins_on = self.runtime_plugins_enabled();
+        // An image that waited for its turn can already be the wanted one.
+        if newest_frame.as_ref().is_some_and(|frame| {
+            seek_target_us.is_some_and(|target_us| frame.window_end_us >= target_us)
+        }) {
+            seek_target_frame = newest_frame.take();
+        }
+        while seek_target_frame.is_none() {
+            let Ok(frame) = frame_rx.try_recv() else {
+                break;
+            };
             drained_frame = true;
-            self.live_analysis_windows_seen = self.live_analysis_windows_seen.saturating_add(1);
+            if plugins_on {
+                self.live_analysis_windows_seen = self.live_analysis_windows_seen.saturating_add(1);
+            }
             // Trigger edges ride on individual preview frames, but frames are
             // dropped freely below (drain-to-newest, process throttle). Bank
             // every drained frame's edges so the next *processed* frame
@@ -2166,17 +2374,11 @@ impl CameraApp {
             self.carried_external_triggers
                 .extend_from_slice(&frame.external_triggers);
             self.with_active_viewer_mut(|viewer| viewer.workspace.point_cloud.push_frame(&frame));
-            // During a seek sprint, display the first frame that reaches the
-            // target. Later frames still feed the 3D history above, but must
-            // not overshoot the paused 2D view past the seek target.
-            if let Some(target_us) = seek_target_us {
-                if seek_target_frame.is_some() {
-                    continue;
-                }
-                if frame.window_end_us >= target_us {
-                    seek_target_frame = Some(frame);
-                    continue;
-                }
+            // A jump shows the first frame that reaches the target. Later
+            // frames stay in the queue for the next step.
+            if seek_target_us.is_some_and(|target_us| frame.window_end_us >= target_us) {
+                seek_target_frame = Some(frame);
+                continue;
             }
             newest_frame = Some(frame);
         }
@@ -2197,18 +2399,6 @@ impl CameraApp {
         let dispatch_live_analysis = self.should_dispatch_live_analysis();
         if drained_frame {
             self.preview_perf.record_dequeue(dequeue_started.elapsed());
-        }
-
-        // Frames arriving while replay is already paused are seek-sprint
-        // leftovers or packets that were in flight before the pause. They are
-        // part of the 3D history above, but must not advance the paused 2D
-        // display.
-        if self.mode == AppMode::Replaying
-            && self.replay_paused
-            && !self.replay_pause_after_seek_frame
-            && self.latest_frame.is_some()
-        {
-            return;
         }
 
         let needs_texture = self.active_investigation_layout().shows_2d();
@@ -2420,18 +2610,6 @@ impl CameraApp {
         self.current_replay_byte_fraction()
     }
 
-    pub(super) fn current_replay_bytes_read(&self) -> u64 {
-        if self.replay_has_display_override() {
-            return self
-                .replay_history_cursor()
-                .and_then(|cursor| self.replay_frame_history.get(cursor))
-                .map(|snapshot| snapshot.bytes_read)
-                .unwrap_or_else(|| self.replay_controller_bytes_read());
-        }
-
-        self.replay_controller_bytes_read()
-    }
-
     pub(super) fn current_replay_time_us(&self) -> u64 {
         let Some(info) = &self.replay_file_info else {
             return 0;
@@ -2457,4 +2635,29 @@ impl CameraApp {
             self.point_cloud_interval_ms,
         )
     }
+}
+
+/// Shown for a recording whose sidecar says that it was never closed.
+const UNFINISHED_RECORDING: &str =
+    "This recording was not closed properly. Everything that reached the drive is shown, but the \
+     end may be missing.";
+
+/// What to tell the user when a camera does not open. The session log gets the
+/// answers of the drivers as well.
+fn camera_error_message(action: &str, error: &CameraError) -> String {
+    if let CameraError::NoCamera { tried } = error {
+        crate::diagnostics::error(format!("no camera found: {tried}"));
+        return error.to_string();
+    }
+    let message = format!("{action}: {error}");
+    crate::diagnostics::error(&message);
+    message
+}
+
+/// Whether a recording to `path` would touch files that are already there:
+/// the recording itself, its description, or its sensor readings.
+pub(super) fn recording_files_exist(path: &Path) -> bool {
+    path.exists()
+        || path.with_extension("toml").exists()
+        || sensor_telemetry_path(path).is_some_and(|companion| companion.exists())
 }

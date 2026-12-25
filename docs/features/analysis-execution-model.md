@@ -22,8 +22,6 @@ every live/replay plugin instance. The GUI does **not** construct a second
 settings mirror or a synchronous plugin executor. It sends lifecycle,
 enablement, settings, action, and frame commands to the worker and receives
 `PluginUiDescriptor` values, status, analysis output, and host-view snapshots.
-`UiMirror`, `PluginRuntimeRole`, and `LivePluginStateSnapshot` are not part of
-ABI v7.
 
 Offline analysis is deliberately separate: each deterministic run creates its
 own `PluginManager` and plugin instances with `ExecutionMode::OfflineAnalysis`

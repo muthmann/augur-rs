@@ -6,6 +6,13 @@ description = "A domain-neutral starter plugin that counts events and reports ac
 domain = "template"
 library = "template_plugin"
 host_commands = []
+# Shown behind the `?` on the plugin's card, as Markdown.
+help = """
+Counts the events of each frame and reports frames with many events.
+
+1. Switch the plugin on with the eye icon on its card.
+2. Raise **Minimum events per reported window** until a scene without movement is not reported.
+"""
 
 [update]
 github_repo = "your-org/your-augur-plugins"

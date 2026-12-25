@@ -75,13 +75,14 @@ impl LineProfileTool {
         }
         let mut open = true;
         egui::Window::new(crate::theme::window_title("Line profile"))
-            .id(egui::Id::new("viewer_line_profile_panel"))
+            .id(crate::theme::window_id("Line profile"))
             .open(&mut open)
             .collapsible(false)
             .default_size([460.0, 280.0])
+            .pivot(egui::Align2::LEFT_BOTTOM)
             .default_pos(self.anchor)
             .show(ctx, |ui| render_line_profile(ui, self, scale));
-        self.window_open = open;
+        self.window_open = open && !crate::theme::closed_by_escape(ctx, "Line profile");
     }
 }
 

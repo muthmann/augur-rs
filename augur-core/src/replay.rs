@@ -345,6 +345,22 @@ pub struct ReplayFileInfo {
     pub total_duration_us: u64,
     pub first_timestamp_us: u64,
     pub nominal_bytes_per_sec: Option<f64>,
+    /// Where in the file which time is. Empty for sources that can look up a
+    /// time directly.
+    pub time_index: TimeIndex,
+}
+
+/// Times read at regular distances in a recording, in file order.
+///
+/// A recording has more bytes per second when more happens, so a share of the
+/// bytes is not the same share of the time.
+#[derive(Debug, Clone, Default)]
+pub struct TimeIndex(Arc<[TimeIndexEntry]>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeIndexEntry {
+    data_bytes: u64,
+    timestamp_us: u64,
 }
 
 impl ReplayFileInfo {
@@ -352,23 +368,64 @@ impl ReplayFileInfo {
         self.file_size.saturating_sub(self.data_offset)
     }
 
+    /// The time at a position in the data: interpolated between the entries of
+    /// the time index, or over the whole file without one.
     pub fn estimated_timestamp_us_for_data_bytes(&self, data_bytes: u64) -> u64 {
         let data_len = self.data_len();
         if data_len == 0 || self.total_duration_us == 0 {
             return self.first_timestamp_us;
         }
 
-        let relative_time_us = ((self.total_duration_us as f64 * data_bytes.min(data_len) as f64
-            / data_len as f64)
-            .round() as u64)
-            .min(self.total_duration_us);
-        self.first_timestamp_us.saturating_add(relative_time_us)
+        let end_us = self
+            .first_timestamp_us
+            .saturating_add(self.total_duration_us);
+        let data_bytes = data_bytes.min(data_len);
+        let entries = &self.time_index.0;
+        let next = entries.partition_point(|entry| entry.data_bytes <= data_bytes);
+        let before = next.checked_sub(1).map_or(
+            TimeIndexEntry {
+                data_bytes: 0,
+                timestamp_us: self.first_timestamp_us,
+            },
+            |index| entries[index],
+        );
+        let after = entries.get(next).copied().unwrap_or(TimeIndexEntry {
+            data_bytes: data_len,
+            timestamp_us: end_us,
+        });
+        let bytes = after.data_bytes.saturating_sub(before.data_bytes).max(1);
+        let share = (data_bytes - before.data_bytes) as f64 / bytes as f64;
+        let time_us = after.timestamp_us.saturating_sub(before.timestamp_us);
+        before
+            .timestamp_us
+            .saturating_add((time_us as f64 * share).round() as u64)
+            .clamp(self.first_timestamp_us, end_us)
+    }
+
+    /// A position in the data from which reading reaches `timestamp_us` without
+    /// having passed it. Without a time index this is only an estimate.
+    pub fn data_bytes_before(&self, timestamp_us: u64) -> u64 {
+        let entries = &self.time_index.0;
+        if entries.is_empty() {
+            let relative_us = timestamp_us.saturating_sub(self.first_timestamp_us);
+            let share = relative_us as f64 / self.total_duration_us.max(1) as f64;
+            return (self.data_len() as f64 * share.min(1.0)) as u64;
+        }
+        entries
+            .partition_point(|entry| entry.timestamp_us <= timestamp_us)
+            // One entry earlier: the time of an entry is a little further into
+            // the data than its position.
+            .checked_sub(2)
+            .map_or(0, |index| entries[index].data_bytes)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ReplayControls {
     pub paused: Arc<AtomicBool>,
+    /// From this time on, reading goes slowly. A jump reads as fast as it can
+    /// and must not run far past its target. `u64::MAX` for no limit.
+    pub slow_from_us: Arc<AtomicU64>,
     pub speed_bits: Arc<AtomicU32>,
     pub speed_epoch: Arc<AtomicU32>,
     pub bytes_read: Arc<AtomicU64>,
@@ -385,6 +442,7 @@ impl ReplayControls {
     pub(crate) fn new(info: &ReplayFileInfo, bytes_read: u64) -> Self {
         Self {
             paused: Arc::new(AtomicBool::new(false)),
+            slow_from_us: Arc::new(AtomicU64::new(u64::MAX)),
             speed_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             speed_epoch: Arc::new(AtomicU32::new(0)),
             bytes_read: Arc::new(AtomicU64::new(bytes_read)),
@@ -527,8 +585,12 @@ impl RawFileCamera {
         }
 
         let data_len = file_size.saturating_sub(data_offset);
-        let (first_timestamp_us, last_timestamp_us, nominal_bytes_per_sec) =
-            scan_duration_fast(&file, data_offset, data_len)?;
+        let ScannedTimes {
+            first_us: first_timestamp_us,
+            last_us: last_timestamp_us,
+            bytes_per_sec: nominal_bytes_per_sec,
+            index: time_index,
+        } = scan_duration_fast(&file, data_offset, data_len)?;
         let total_duration_us = last_timestamp_us
             .zip(first_timestamp_us)
             .and_then(|(last, first)| last.checked_sub(first))
@@ -543,6 +605,7 @@ impl RawFileCamera {
             total_duration_us,
             first_timestamp_us: first_timestamp_us.unwrap_or(0),
             nominal_bytes_per_sec,
+            time_index,
         };
         let (camera, controls) = Self::open_at(path, &info, info.data_offset)?;
         Ok((camera, controls, info))
@@ -926,13 +989,18 @@ fn metadata_extra_value(metadata: &RecordingMetadata, keys: &[&str]) -> Option<S
     })
 }
 
-fn scan_duration_fast(
-    file: &File,
-    data_offset: u64,
-    data_len: u64,
-) -> Result<(Option<u64>, Option<u64>, Option<f64>)> {
+/// What a quick look into a recording tells about its times.
+#[derive(Default)]
+struct ScannedTimes {
+    first_us: Option<u64>,
+    last_us: Option<u64>,
+    bytes_per_sec: Option<f64>,
+    index: TimeIndex,
+}
+
+fn scan_duration_fast(file: &File, data_offset: u64, data_len: u64) -> Result<ScannedTimes> {
     if data_len < 2 {
-        return Ok((None, None, None));
+        return Ok(ScannedTimes::default());
     }
 
     let window_len = data_len.min(FAST_SCAN_WINDOW_BYTES);
@@ -943,7 +1011,11 @@ fn scan_duration_fast(
     let (_, last_ts_raw) = scan_timestamp_window(file, last_start, window_len)?;
     // A fresh decoder knows only the timestamp wraps inside its scan window, so
     // the tail lacks those before it.
-    let earlier_wraps = count_timestamp_wraps(file, data_offset, last_start)?;
+    let time_index = build_time_index(file, data_offset, last_start)?;
+    let earlier_wraps = time_index
+        .0
+        .last()
+        .map_or(0, |entry| entry.timestamp_us / EVT3_TIMESTAMP_PERIOD_US);
     let last_ts = last_ts_raw
         .map(|last| last.saturating_add(earlier_wraps.saturating_mul(EVT3_TIMESTAMP_PERIOD_US)));
 
@@ -953,19 +1025,24 @@ fn scan_duration_fast(
         .filter(|&d| d > 0)
         .map(|d| data_len as f64 / (d as f64 / 1_000_000.0));
 
-    Ok((first_ts, last_ts, nominal_bytes_per_sec))
+    Ok(ScannedTimes {
+        first_us: first_ts,
+        last_us: last_ts,
+        bytes_per_sec: nominal_bytes_per_sec,
+        index: time_index,
+    })
 }
 
-/// Counts how often the 24-bit EVT3 timestamp wraps between two file offsets.
+/// Reads the time at regular distances between two file offsets and counts how
+/// often the 24-bit EVT3 timestamp wraps on the way.
 ///
-/// Reads the time at regular distances instead of the whole file. Extrapolating
-/// from the data rate is not enough: a recording that starts calm and gets busy
+/// Extrapolating from the data rate is not enough: a recording that starts calm and gets busy
 /// would appear several wraps (16.8 s each) too long. A Prophesee camera writes
 /// its time every 16 µs even without events, at least 125 kB/s, so steps of up
 /// to 1 MiB cannot miss a wrap. Files above 2 GiB use longer steps to keep
 /// opening fast, and a wrap would be missed only in a stretch far below their
 /// average data rate.
-fn count_timestamp_wraps(file: &File, start: u64, end: u64) -> Result<u64> {
+fn build_time_index(file: &File, start: u64, end: u64) -> Result<TimeIndex> {
     const MIN_STEP_BYTES: u64 = 64 * 1024;
     const MAX_STEPS: u64 = 2048;
 
@@ -973,6 +1050,7 @@ fn count_timestamp_wraps(file: &File, start: u64, end: u64) -> Result<u64> {
         (end.saturating_sub(start) / MAX_STEPS).max(MIN_STEP_BYTES),
     );
     let mut file = file.try_clone()?;
+    let mut entries = Vec::new();
     let mut wraps = 0;
     let mut previous = None;
     let mut offset = start;
@@ -982,9 +1060,13 @@ fn count_timestamp_wraps(file: &File, start: u64, end: u64) -> Result<u64> {
                 wraps += 1;
             }
             previous = Some(time_high);
+            entries.push(TimeIndexEntry {
+                data_bytes: offset - start,
+                timestamp_us: wraps * EVT3_TIMESTAMP_PERIOD_US + (u64::from(time_high) << 12),
+            });
         }
         if offset >= end {
-            return Ok(wraps);
+            return Ok(TimeIndex(entries.into()));
         }
         offset = (offset + step).min(end);
     }
@@ -1058,6 +1140,27 @@ mod tests {
         env, fs, thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn a_position_in_time_is_found_although_the_event_rate_changes() {
+        // 10 s with an event every 50 us, then 10 s with one every 10 us.
+        let calm = (0..200_000_u64).map(|index| index * 50);
+        let busy = (0..1_000_000_u64).map(|index| 10_000_000 + index * 10);
+        let timestamps: Vec<u64> = calm.chain(busy).collect();
+        let path = temp_path("uneven-rate");
+        let info = write_forward_fixture(&path, &timestamps, false);
+        assert_eq!(info.total_duration_us, 19_999_990);
+
+        for target_us in [5_000_000_u64, 11_000_000, 19_000_000] {
+            let position = info.data_bytes_before(target_us);
+            let there_us = info.estimated_timestamp_us_for_data_bytes(position);
+            assert!(there_us <= target_us, "{there_us} is after {target_us}");
+            assert!(target_us - there_us < 1_000_000, "{there_us} {target_us}");
+        }
+        // Half of the time is a sixth of the data.
+        assert!(info.data_bytes_before(10_000_000) < info.data_len() / 5);
+        fs::remove_file(path).unwrap();
+    }
 
     fn write_forward_fixture(path: &Path, timestamps: &[u64], triggers: bool) -> ReplayFileInfo {
         let mut words = Vec::new();
@@ -1800,6 +1903,7 @@ mod tests {
             total_duration_us: 32,
             first_timestamp_us: EVT3_TIMESTAMP_PERIOD_US - 16,
             nominal_bytes_per_sec: None,
+            time_index: Default::default(),
         };
         let start_byte = data_offset + 8;
 

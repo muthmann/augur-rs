@@ -1476,6 +1476,7 @@ pub(super) fn test_fixture_plugin(
         version: "1.0.0".into(),
         min_augur_version: None,
         description: None,
+        help: None,
         domain: None,
         library: None,
         host_commands: Vec::new(),

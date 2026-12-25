@@ -26,62 +26,17 @@ The short version is:
   bytes, the host copies those bytes, decodes them into cached snapshots, and
   then builds 2D/3D investigation layers from those snapshots
 
-So yes: the current implementation still has multiple histories, but the raw
-3D cloud and GUI-hosted plugin history are now projections over the upstream
-event source instead of independent raw-event owners.
-
-The migration target is now documented in ADR 020:
-
-- one upstream raw-event `EventSource` receives decoded `CompactEvent`s before
-  the bounded preview-frame channel
-- recording and runtime plugins read from that upstream source through
-  lossless cursors
-- the 2D preview, 3D raw-event cloud, and replay UI become lossy projections
-  that keep only derived caches such as count planes or GPU sample buffers
-- host-view datasets stay in `host_views.rs`; the raw-event ring unifies raw
-  events only, not plugin-provided tables/images/series
-
-The upstream ring, GUI projection, dedicated plugin-history cursor, decoded
-replay `EventSource`, and cold-scan raw replay `EventSource` are in place. The
-remaining target gap is indexed raw replay / recording-file repagination as
-described in ADR 020.
-
-## Existing Documentation Audit
-
-The current docs already cover important slices of the system:
-
-- [Replay](./raw-replay.md)
-- [WGPU Preview Rendering](./wgpu-preview-rendering.md)
-- [Investigation Workspace](./investigation-workspace.md)
-- [Plugin Authoring Guide](./plugin-authoring-guide.md)
-- ADR 007, 008, 015, and 016 in `docs/adr/`
-
-What was missing before this note was an end-to-end explanation of ownership,
-allocation, and the boundaries between those subsystems.
-
-### Current accuracy
-
-- `docs/features/investigation-workspace.md` is broadly up to date about the
-  host-owned layout and linked-selection model.
-- `docs/features/raw-replay.md` is broadly up to date about replay mechanics.
-- `docs/features/plugin-authoring-guide.md` is broadly up to date about the
-  runtime plugin contract.
-
-### Stale or incomplete points
-
-- `docs/features/interactive-preview-workbench.md` still reflects the older
-  transition period where `point_cloud.rs` was described as the full 3D
-  renderer. Today it is only the raw-event history buffer; rendering lives in
-  `augur-gui/src/inspection_3d.rs`.
-- `docs/gui.md` previously implied that 3D plugin data comes from timestamped
-  marker overlays or a `coordinate_columns_3d` contract. The current 3D plugin
-  path is `HostViewKind::Scatter3dFromTable` backed by table datasets.
+The raw 3D cloud and the plugin history are projections over one upstream event
+source, not independent owners of raw events (ADR 020). That source receives
+decoded events before the bounded preview-frame channel can drop a frame. The
+remaining gap is an index for raw replay, see
+[below](#raw-replay-has-no-index).
 
 ## End-To-End Runtime Flow
 
 ### 1. Decode and accumulate in `augur-core`
 
-`augur-core/src/pipeline.rs` owns the capture/replay preview pipeline.
+`augur-core/src/pipeline/` owns the capture/replay preview pipeline.
 
 For each decoded batch of `CdEvent`s, the preview thread:
 
@@ -165,14 +120,10 @@ Owner: `augur-core`, then `augur-gui`
 
 - allocated only when `raw_events_needed` is true
 - moved into the emitted `PreviewFrame`
-- later materialized through `PreviewFrame::events_snapshot()` only for
-  compatibility consumers that still need a vector
-- kept temporarily for compatibility while GUI consumers migrate to
-  `PreviewFrame::events_snapshot()`
+- consumers call `PreviewFrame::events_snapshot()`, which returns this vector or
+  reads the frame's range from the upstream source
 
-This raw-event vector used to be the branching point for most later
-duplication. During the upstream-source migration, `PreviewFrame.event_range`
-is the preferred identity for the raw events represented by a frame.
+`PreviewFrame.event_range` is the preferred identity of a frame's raw events.
 
 ### `LiveEventSource`
 
@@ -185,10 +136,6 @@ Owner: `augur-core`, shared with `augur-gui` through cloned handles
 - registers a recording cursor in recording sessions; this cursor is advanced
   after each append because the raw-byte disk writer has already received the
   packet stream independently
-
-This is the first landed piece of ADR 020. Runtime plugins still receive the
-current compatibility snapshots in this phase, but the source of those
-snapshots can now be upstream of preview-frame drops.
 
 ### `latest_frame`
 
@@ -207,14 +154,14 @@ Owner: `augur-gui`
   frame
 - trimmed by time and point-count limits, not by the plugin memory budget
 
-This is no longer a raw-event owner. It stores upstream source handles and
+It owns no raw events. It stores upstream source handles and
 logical frame ranges, then materializes a sampled `Vec<CdEvent>` only when the
 3D scene asks for visible events. It remains independent from the plugin
 retained-history projection.
 
 ### Plugin retained history / `EventStoreHandle`
 
-Owner: `augur-runtime`, implementation in `augur-runtime/src/lib.rs`
+Owner: `augur-runtime`, implementation in `augur-runtime/src/event_history.rs`
 
 - type: `VecDeque<PluginEventFrame>`
 - each stored frame normally keeps a `LiveEventSource` handle plus a logical
@@ -222,19 +169,13 @@ Owner: `augur-runtime`, implementation in `augur-runtime/src/lib.rs`
 - fallback inline storage exists only for compatibility frames that do not
   carry an upstream source/range
 - limited by `event_store_budget_bytes`
-- in live mode, filled by the worker's dedicated upstream cursor
-- in synchronous replay recomputation, appended from the newest processed frame
-  when `append_current_frame_to_event_store == true`
+- filled by the worker's dedicated upstream cursor, in live mode and replay
 
 This is the retained-history source for plugins. The ABI-facing
 `EventStoreHandle` remains unchanged: plugins still request frame counts,
 specific frames, timestamp ranges, and the oldest timestamp. The host resolves
 those requests by materializing `FfiCdEvent` frame slices on demand from the
 upstream source.
-
-`augur-plugin-api/src/event_store.rs` remains as the public helper and
-compatibility implementation for plugin-side tests, but it is no longer the
-GUI host's runtime retained-history owner.
 
 ### Host-view dataset cache
 
@@ -261,10 +202,10 @@ Owner: `augur-gui`
   instance buffer
 
 These are presentation-side copies/derivations, not authoritative data
-stores. A semantic `Investigation3dScene` cache is intentionally not part of
-this model: the scene must be rebuilt from current viewer state, raw-history
-projection metadata, and host-view dataset generations so ROI, layer, selection,
-and history-control edits are visible without waiting for another frame.
+stores. `CameraApp` also keeps the last built `Investigation3dScene`. Its key covers
+the viewer state, the raw-history revision, the displayed frame, and the dataset
+generations, so an edit to the ROI, a layer, the selection, or the history rebuilds
+the scene at once.
 
 ## How The 2D Scene Is Rendered
 
@@ -283,9 +224,9 @@ Path:
 
 1. `CameraApp::render_preview_texture_payload()`
 2. `preview.rs::with_prepared_preview_frame(...)`
-3. `preview_renderer.rs`
+3. `preview_renderer/`
 4. `PreviewDisplayTexture`
-5. `viewer_widget.rs` paints the resulting texture
+5. `viewer_widget/` paints the resulting texture
 
 Important detail:
 
@@ -304,7 +245,7 @@ Produced by:
 
 - runtime plugins through `HostOutput`
 
-These are painted on top of the preview image in `viewer_widget.rs`.
+These are painted on top of the preview image in `viewer_widget/`.
 
 ### 3. Host-owned 2D investigation points
 
@@ -317,7 +258,7 @@ Path:
 1. `CameraApp::build_investigation_points_2d()`
 2. filter rows by active ROI and current frame span
 3. convert rows into `Investigation2dPoint`
-4. paint them in `viewer_widget.rs`
+4. paint them in `viewer_widget/`
 
 These points are not derived from raw preview events. They are derived from
 plugin datasets cached in the host-view system.
@@ -330,26 +271,25 @@ The 3D scene has two independent data families.
 
 Source:
 
-- `viewer.workspace.point_cloud.visible_events()`
+- `viewer.workspace.point_cloud.visible_summary_at()`
 
 Those events came from:
 
 - drained `PreviewFrame.event_range` values
 - retained in `PointCloudState` as source/range projection metadata
-- materialized into a sampled temporary `Vec<CdEvent>` when `visible_events()`
+- materialized into a sampled temporary `Vec<CdEvent>` when `visible_summary_at()`
   is called
 
 Path:
 
 1. `update_preview_texture()` drains all queued frames
 2. all drained frame projections are appended into `PointCloudState`
-3. `build_investigation_scene_3d()` pulls `visible_events()`
+3. `build_investigation_scene_3d()` pulls `visible_summary_at()`
 4. each event becomes an `Investigation3dPoint`
-5. `inspection_3d.rs` prepares GPU instance data and uploads it
+5. `inspection_3d/` prepares GPU instance data and uploads it
 
-`build_investigation_scene_3d()` is deliberately a projection builder rather
-than a cache lookup. It may allocate temporary scene vectors, but it must not
-retain a semantic scene snapshot across frames or UI edits.
+`build_investigation_scene_3d()` returns the previous scene while its key is
+unchanged. Without a visible 3D pane it builds nothing.
 
 Coordinate mapping:
 
@@ -379,17 +319,9 @@ Important detail:
 
 ### 3. GPU upload path
 
-`inspection_3d.rs` rebuilds CPU-side render vectors each render:
-
-- `prepare_scene_points(...)` allocates a fresh `Vec<PreparedPoint>`
-- render then allocates a fresh `Vec<PointInstanceRaw>` for GPU upload
-- the GPU instance buffer itself is persistent and only grows when capacity is
-  insufficient
-
-So the 3D renderer is allocation-aware on the GPU-resource side, but it still
-rebuilds per-frame CPU staging vectors. Persistent caches are limited to
-presentation resources; they are not allowed to decide which points, layers,
-ROI focus volume, or raw-history window are visible.
+`inspection_3d/renderer.rs` fills one persistent staging buffer and uploads it to a
+GPU instance buffer that only grows. An unchanged scene keeps its instances; moving
+the camera updates only the uniforms.
 
 ## Do 2D And 3D Share The Exact Same Data?
 
@@ -429,7 +361,7 @@ is set to `y ms`, the raw 3D cloud is selected from `[t-y, t]`.
 ### Replay sources
 
 - raw `.raw` replay uses `RawFileCamera`
-- decoded `.csv` / `.bin` / `.npy` / `.h5` replay uses
+- decoded replay (all other formats) uses
   `DecodedEventFileCamera`
 
 ### Replay allocation model
@@ -441,14 +373,14 @@ Raw replay:
 
 Decoded replay:
 
-- decodes the entire file once into `Arc<Vec<CdEvent>>`
-- seek/reopen reuses that shared event vector
+- opens the file as `DecodedEventData`: small files are read completely, larger
+  `.csv`, `.bin`, `.npy`, and HDF5 files are read page by page through a bounded
+  cache (ADR 038)
+- seek/reopen reuses that storage
 - each emitted replay frame can still create a new per-frame raw-event vector,
   but the GUI point cloud and plugin retained history keep upstream ranges
   rather than owning additional raw-event copies
 
-So decoded replay is seek-friendly, but it has the highest number of live
-representations of the same event data.
 
 ### Replay seeking details that matter for investigation state
 
@@ -486,7 +418,7 @@ reflect the later controller state.
 
 ## Plugin Interface Boundary
 
-At runtime, the worker or synchronous replay path calls each enabled plugin
+At runtime, the worker calls each enabled plugin
 with four main inputs:
 
 1. `PluginFrame`
@@ -519,11 +451,9 @@ This means the plugin boundary itself already has three distinct data paths:
 - retained raw-event history
 - structured host-view datasets
 
-## Observed Refactor Pressure Points
+## Known Differences And Limits
 
-These are observations about the current implementation, not decisions.
-
-### 1. Raw 3D history and plugin history are separate projections
+### Raw 3D history and plugin history are separate projections
 
 They retain different metadata, under different policies, with different
 temporal coverage:
@@ -532,12 +462,9 @@ temporal coverage:
 - `PluginEventHistory`: memory-budgeted frame windows exposed through
   `EventStoreHandle`
 
-ADR 020 resolves this directionally: raw-event indexing moves to the upstream
-`EventSource`; GUI 3D state is now a lossy projection, and plugin retained
-history is copied from a dedicated lossless cursor upstream of UI frame drops.
-The remaining gap is indexed raw replay / recording-file repagination.
+Both are projections over the upstream event source.
 
-### 2. Queue draining favors 3D continuity over single-source consistency
+### Queue draining favors 3D continuity over single-source consistency
 
 Drained intermediate frames feed the upstream source and can feed the raw 3D
 projection. Runtime plugin retained history now catches those frames by draining
@@ -551,57 +478,34 @@ the same display-frame end timestamp as the 2D preview. The remaining
 current-frame plugin input, plugin retained history, and sampled 3D raw history
 can have different storage and retention windows.
 
-### 3. Raw-event marshaling is demand-gated
+### Raw-event marshaling is demand-gated
 
 Current-frame `Vec<FfiCdEvent>` materialization happens only when an enabled
 `RawEvents` plugin needs it. Frame-only and derived-data-only plugins do not
 force current-frame raw-event copies.
 
-### 4. Decoded replay is efficient for seeks, but still has a compatibility cache
+### Raw replay has no index
 
-Decoded replay keeps one shared `Arc<Vec<CdEvent>>`, but later stages still
-can still materialize:
-
-- per-frame `PreviewFrame.events`
-- renderer/plugin callback staging vectors
-- optional plugin-owned datasets
-
-### 5. Raw replay EventSource is correct but not indexed yet
-
-Decoded replay files expose their shared `Arc<Vec<CdEvent>>` through a
-timestamp-based `EventSource`. Raw `.raw` replay has a cold-scan
-`RawReplayEventSource` for correctness, but it does not yet have sparse `.idx`
-checkpoints for efficient arbitrary timestamp-range fetches after the live ring
-evicts old windows.
+`RawReplayEventSource` answers a time-range request by decoding the file from the
+start. The result is correct, but late ranges in long files take longer. Offline
+analysis avoids this by reading forward only (ADR 038).
 
 ## File Guide
 
-| File | Current role |
+| File | Role |
 |---|---|
-| `augur-core/src/pipeline.rs` | preview-frame creation, upstream live event source, buffer pooling, optional raw-event compatibility cache |
-| `augur-core/src/replay.rs` | raw EVT3 replay, reopen-at-offset behavior |
-| `augur-core/src/decoded_replay.rs` | decoded replay, whole-file shared event vector |
-| `augur-event-types/src/lib.rs` | shared compact event type, frame index, event ring, event-source trait, and cursor policy |
-| `augur-gui/src/app.rs` | queue drain policy, analysis execution, replay stepping, scene assembly |
-| `augur-gui/src/preview.rs` | CPU preview preparation and time-surface scratch state |
-| `augur-gui/src/preview_renderer.rs` | CPU/WGPU 2D preview rendering and GPU-side staging |
-| `augur-gui/src/point_cloud.rs` | GUI-owned 3D projection metadata over upstream event ranges |
-| `augur-gui/src/inspection_3d.rs` | WGPU 3D renderer and interaction |
-| `augur-gui/src/host_views.rs` | host dataset/view resolution, decoding, and rendering |
-| `augur-runtime/src/lib.rs` | runtime plugin bridge, retained-history projection, and live worker |
-| `augur-plugin-api/src/event_store.rs` | public retained-event helper / compatibility implementation for plugin-side tests |
-| `augur-plugin-api/src/helpers.rs` | safe plugin-side wrappers (`PluginFrame`, `EventStoreHandle`, `HostContext`) |
-| `augur-plugin-api/src/context.rs` | host-view registry and dataset/view/action schema |
-
-## Verification
-
-- Code paths traced against the current implementation in:
-  - `augur-core`
-  - `augur-gui`
-  - `augur-plugin-api`
-- Targeted tests recommended for spot-checking the documented behavior:
-  - replay seek / step behavior in `augur-gui/src/app.rs`
-  - replay reopen behavior in `augur-core/src/replay.rs` and
-    `augur-core/src/decoded_replay.rs`
-  - plugin retained-history callback tests in `augur-runtime/src/lib.rs`
-  - compatibility `EventStore` retention tests in `augur-plugin-api/src/event_store.rs`
+| `augur-core/src/pipeline/` | preview frames, upstream event source, buffer pooling |
+| `augur-core/src/replay.rs` | raw EVT3 replay |
+| `augur-core/src/decoded_replay.rs`, `decoded_replay/storage.rs` | decoded replay and its paged storage |
+| `augur-event-types/src/lib.rs` | event type, event ring, `EventSource` trait, cursor policy |
+| `augur-runtime/src/worker.rs` | live worker |
+| `augur-runtime/src/event_history.rs` | retained plugin history |
+| `augur-gui/src/app/capture_replay.rs` | queue drain policy, replay stepping |
+| `augur-gui/src/app/plugin_analysis.rs` | analysis jobs and results |
+| `augur-gui/src/app/investigation_panel.rs` | 2D points and 3D scene |
+| `augur-gui/src/preview.rs`, `preview_renderer/` | 2D rendering |
+| `augur-gui/src/point_cloud.rs` | 3D projection metadata |
+| `augur-gui/src/inspection_3d/` | 3D renderer and interaction |
+| `augur-gui/src/host_views/` | host datasets and views |
+| `augur-plugin-api/src/helpers.rs` | `PluginFrame`, `EventStoreHandle`, `HostContext` |
+| `augur-plugin-api/src/context/` | host-view, action, and metadata types |

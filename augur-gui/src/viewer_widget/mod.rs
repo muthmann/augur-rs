@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use augur_core::{
     analysis::{AnalysisWarning, Overlay},
     camera::DeviceInfo,
@@ -14,6 +12,7 @@ use crate::{
     point_cloud::PointCloudState,
     preview::{PreviewDisplaySettings, PreviewMode},
     preview_renderer::PreviewDisplayTexture,
+    shortcuts::Shortcut,
     viewer_tools::{
         AnnotationManager, ContrastMode, ContrastSettings, HistogramWindow, LineProfileTool,
         PixelScale, RulerTool, ScaleBarSettings,
@@ -241,8 +240,8 @@ impl ViewerOutput {
     }
 }
 
-/// Statistics row plus the closed diagnostics header.
-const STATUS_FOOTER_MIN_HEIGHT: f32 = 56.0;
+/// The status line on its own.
+const STATUS_FOOTER_MIN_HEIGHT: f32 = 28.0;
 /// More than this scrolls.
 const STATUS_FOOTER_MAX_HEIGHT: f32 = 220.0;
 
@@ -263,6 +262,8 @@ pub(crate) struct ViewerState {
     /// Height the status rows needed last frame, so that opened diagnostics
     /// shrink the image instead of being cut off below it.
     pub(super) status_footer_height: f32,
+    /// The canvas shows the last error in place of an image.
+    pub(super) canvas_shows_error: bool,
 }
 
 impl Default for ViewerState {
@@ -281,6 +282,7 @@ impl Default for ViewerState {
             annotation_manager: AnnotationManager::default(),
             replay_seek_drag: None,
             status_footer_height: STATUS_FOOTER_MIN_HEIGHT,
+            canvas_shows_error: false,
         }
     }
 }
@@ -296,6 +298,47 @@ impl ViewerState {
     pub(crate) fn clear_session_state(&mut self) {
         self.workspace.clear_session_state();
         self.replay_seek_drag = None;
+    }
+
+    /// Keys that change the viewer itself, the same in the main window and in
+    /// the separate preview window. Returns whether something changed.
+    pub(crate) fn handle_edit_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        let mut changed = false;
+        if Shortcut::Cancel.pressed(ctx) {
+            // One press leaves the tool, the next one clears the selection.
+            if !self.cancel_active_tool() {
+                self.investigation.clear_selection();
+                self.investigation.hovered_row = None;
+            }
+            changed = true;
+        }
+        if Shortcut::DeleteAnnotation.pressed(ctx) {
+            if let Some(annotation_id) = self.annotation_manager.delete_selected() {
+                self.workspace
+                    .clear_crop_target_if_annotation(annotation_id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Returns to the pointer and drops what the tool had drawn so far. False
+    /// when no tool was active.
+    fn cancel_active_tool(&mut self) -> bool {
+        match self.workspace.tool {
+            PreviewTool::None => return false,
+            PreviewTool::SelectRoi => {
+                self.workspace.selection_anchor = None;
+                self.workspace.pending_roi = None;
+            }
+            PreviewTool::LineProfile => self.line_profile_tool.clear(),
+            PreviewTool::Ruler => self.ruler_tool.clear(),
+            PreviewTool::AnnotateRect | PreviewTool::AnnotateEllipse => {
+                self.annotation_manager.cancel_drawing();
+            }
+        }
+        self.workspace.tool = PreviewTool::None;
+        true
     }
 
     pub(crate) fn preview_display_settings(&self) -> PreviewDisplaySettings {
@@ -389,8 +432,6 @@ pub(crate) struct ViewerReplayState {
     pub(crate) fraction: f32,
     pub(crate) duration_us: u64,
     pub(crate) time_us: u64,
-    pub(crate) bytes_read: u64,
-    pub(crate) data_len: u64,
 }
 
 pub(crate) struct ViewerInput<'a> {
@@ -401,7 +442,7 @@ pub(crate) struct ViewerInput<'a> {
     pub(crate) camera_info: Option<&'a DeviceInfo>,
     /// Driver id and name of the installed simulations and other virtual sources.
     pub(crate) virtual_sources: &'a [(String, String)],
-    pub(crate) last_recording: Option<&'a Path>,
+    pub(crate) last_recording: Option<&'a crate::statistics::RecordingReport>,
     pub(crate) pixel_scale: PixelScale,
     pub(crate) config: &'a CameraConfig,
     pub(crate) investigation_points_2d: &'a [Investigation2dPoint],
@@ -525,7 +566,8 @@ pub(crate) fn draw_viewer_canvas(
                 scale_bar_settings,
                 pixel_scale: input.pixel_scale,
                 settings_locked: input.settings_locked,
-                auto_focus_roi: input.mode == AppMode::Replaying || input.settings_locked,
+                // Outside the ROI of a recording there is nothing to see.
+                auto_focus_roi: input.mode == AppMode::Replaying,
                 investigation_points: input.investigation_points_2d,
                 selected_row: input.selected_row,
                 max_height: max_image_height,
@@ -534,6 +576,7 @@ pub(crate) fn draw_viewer_canvas(
         ));
     } else {
         state.workspace.hover_sensor = None;
+        state.canvas_shows_error = input.mode == AppMode::Idle && input.last_error.is_some();
         output.merge(draw_empty_preview_placeholder(ui, max_image_height, input));
     }
     output

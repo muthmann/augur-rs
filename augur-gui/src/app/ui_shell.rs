@@ -10,6 +10,7 @@ use augur_plugin_api::{ActionScopePayload, PluginDiscontinuity};
 
 use crate::{
     export_dialog::ExportDialogAction,
+    help::{self, Topic},
     host_views::{HostViewProviderKey, ResolvedHostView},
     inspection_3d::{
         draw_investigation_3d, draw_investigation_3d_canvas, Investigation3dViewInput,
@@ -20,6 +21,7 @@ use crate::{
     profile_store::ProfileStore,
     python_ingress::PythonIngressStatus,
     settings::draw_settings,
+    shortcuts::Shortcut,
     viewer_widget::{
         draw_replay_transport, draw_text_placeholder, draw_viewer, draw_viewer_bottom_chrome,
         draw_viewer_canvas, draw_viewer_title, draw_viewer_top_chrome, replay_speed_matches,
@@ -42,6 +44,7 @@ impl eframe::App for CameraApp {
         let gui_update_started = Instant::now();
         let ctx = &ui.ctx().clone();
         self.apply_theme_to_ctx(ctx);
+        crate::theme::give_escape_to_front_window(ctx);
         self.poll_replay_open_task();
         self.poll_python_ingress_requests();
         self.poll_tiff_stack_export_task();
@@ -58,6 +61,8 @@ impl eframe::App for CameraApp {
             }
         }
         self.poll_pipeline_state();
+        self.poll_statistics(ctx);
+        self.guard_close(ctx);
         // Plugin-initiated recordings finish asynchronously (worker control
         // results + the finalize task), and after StopRecording the app may be
         // Idle with nothing scheduling repaints — without this, the receipts
@@ -76,12 +81,16 @@ impl eframe::App for CameraApp {
         let mut plugin_scan_requested = false;
         let mut open_plugins_dir_requested = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
+            // Menus hold sliders, checkboxes and text fields, so a click inside
+            // must not close them. Entries that finish something close them.
+            let menus = egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::MenuBar::new().config(menus).ui(ui, |ui| {
                 if crate::theme::icon_toggle_button(
                     ui,
                     self.settings_panel_open,
                     egui_phosphor::regular::SIDEBAR_SIMPLE,
-                    "Camera settings  (\u{2318}[)",
+                    &Shortcut::ToggleSettingsPanel.hint(ctx, "Camera settings"),
                 )
                 .clicked()
                 {
@@ -109,12 +118,7 @@ impl eframe::App for CameraApp {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| path.clone());
-                            ui.add_enabled(
-                                false,
-                                egui::Label::new(
-                                    egui::RichText::new(format!("Replaying: {fname}")).weak(),
-                                ),
-                            );
+                            ui.weak(format!("Replaying: {fname}"));
                         }
                         if ui
                             .add_enabled(
@@ -138,7 +142,8 @@ impl eframe::App for CameraApp {
                         if ui
                             .add_enabled(
                                 mode == AppMode::Idle,
-                                egui::Button::new("Open Recording…").shortcut_text("\u{2318}O"),
+                                egui::Button::new("Open Recording…")
+                                    .shortcut_text(Shortcut::OpenRecording.label(ctx)),
                             )
                             .clicked()
                         {
@@ -152,6 +157,7 @@ impl eframe::App for CameraApp {
                             mode != AppMode::Replaying,
                             egui::Button::new("Save Config…"),
                         )
+                        .on_disabled_hover_text("Close the replay first.")
                         .clicked()
                     {
                         self.sync_config_global_from_runtime();
@@ -161,12 +167,12 @@ impl eframe::App for CameraApp {
                             .save_file()
                         {
                             if let Err(e) = self.config.save_to_path(&path) {
-                                let msg = format!("save config failed: {e}");
+                                let msg = format!("The config could not be saved: {e}");
                                 self.last_error = Some(msg.clone());
                                 self.toast_queue.push(msg, crate::toast::ToastTone::Error);
                             } else {
                                 self.toast_queue.push(
-                                    format!("Config saved to {}", path.display()),
+                                    format!("Config saved as {}", file_name(&path)),
                                     crate::toast::ToastTone::Success,
                                 );
                             }
@@ -180,14 +186,15 @@ impl eframe::App for CameraApp {
                                 && !settings_locked,
                             egui::Button::new("Load Config…"),
                         )
+                        .on_disabled_hover_text("Stop the recording or close the replay first.")
                         .clicked()
                     {
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("TOML", &["toml"])
                             .pick_file()
                         {
-                            match CameraConfig::load_from_path(&path) {
-                                Ok(cfg) => {
+                            match CameraConfig::load_for_camera(&path, &self.camera_capabilities) {
+                                Ok((cfg, completed)) => {
                                     let mask_file = cfg
                                         .pixel_mask
                                         .mask_file
@@ -208,15 +215,21 @@ impl eframe::App for CameraApp {
                                     self.config_dirty = camera_running;
                                     self.acq_dirty = camera_running;
                                     self.last_error = None;
-                                    let message = if camera_running {
+                                    let mut message = if camera_running {
                                         format!(
-                                            "Config loaded from {} — click Apply Settings to \
+                                            "Config loaded from {}. Click Apply Settings to \
                                              send it to the running camera.",
-                                            path.display()
+                                            file_name(&path)
                                         )
                                     } else {
-                                        format!("Config loaded from {}", path.display())
+                                        format!("Config loaded from {}.", file_name(&path))
                                     };
+                                    if !completed.is_empty() {
+                                        message.push_str(
+                                            " The file has no complete sensor size and pixel \
+                                             scale, so the camera's own values fill the gap.",
+                                        );
+                                    }
                                     self.toast_queue.push(
                                         message,
                                         if camera_running {
@@ -227,7 +240,7 @@ impl eframe::App for CameraApp {
                                     );
                                 }
                                 Err(e) => {
-                                    let msg = format!("load config failed: {e}");
+                                    let msg = format!("The config could not be loaded: {e}");
                                     self.last_error = Some(msg.clone());
                                     self.toast_queue.push(msg, crate::toast::ToastTone::Error);
                                 }
@@ -237,6 +250,7 @@ impl eframe::App for CameraApp {
                     }
                     ui.separator();
                     ui.menu_button("Named Profiles", |ui| {
+                        crate::theme::outline_menu_controls(ui);
                         ui.label("Profile name");
                         ui.text_edit_singleline(&mut self.profile_name);
                         if ui
@@ -258,10 +272,7 @@ impl eframe::App for CameraApp {
                                 )
                             }) {
                                 Ok(loaded) => self.toast_queue.push(
-                                    format!(
-                                        "Profile '{}' saved as revision {}",
-                                        loaded.identity.name, loaded.identity.revision
-                                    ),
+                                    format!("Profile '{}' saved", loaded.identity.name),
                                     crate::toast::ToastTone::Success,
                                 ),
                                 Err(error) => {
@@ -283,12 +294,10 @@ impl eframe::App for CameraApp {
                                             mode != AppMode::Recording
                                                 && mode != AppMode::Replaying
                                                 && !settings_locked,
-                                            egui::Button::new(format!(
-                                                "{} (r{})",
-                                                entry.name, entry.revision
-                                            )),
+                                            egui::Button::new(entry.name.as_str()),
                                         );
                                         let provenance_parts: Vec<String> = [
+                                            Some(format!("Revision: {}", entry.revision)),
                                             entry
                                                 .driver_id
                                                 .as_deref()
@@ -350,6 +359,7 @@ impl eframe::App for CameraApp {
                                                     self.config_dirty = running;
                                                     self.acq_dirty = running;
                                                     self.profile_name = entry.name.clone();
+                                                    ui.close();
                                                     let mut msg = format!(
                                                         "Profile '{}' loaded",
                                                         entry.name
@@ -379,7 +389,17 @@ impl eframe::App for CameraApp {
                                                 }
                                             }
                                         }
-                                        if ui.small_button("Delete").clicked() {
+                                        // A second click, because it cannot be undone.
+                                        let delete = ui.menu_button("Delete", |ui| {
+                                            let clicked = ui
+                                                .button(format!("Delete \u{201C}{}\u{201D}", entry.name))
+                                                .clicked();
+                                            if clicked {
+                                                ui.close();
+                                            }
+                                            clicked
+                                        });
+                                        if delete.inner == Some(true) {
                                             match ProfileStore::in_app_config_dir()
                                                 .and_then(|store| store.delete(&entry.name))
                                             {
@@ -459,11 +479,12 @@ impl eframe::App for CameraApp {
                             .collect();
                         let mut toggled_plugin = None;
                         for (index, name, mut enabled) in plugin_toggles {
-                            if ui
-                                .add_enabled(
-                                    !camera_configuration_workflow_active,
-                                    egui::Checkbox::new(&mut enabled, name),
-                                )
+                            if crate::theme::menu_checkbox(
+                                ui,
+                                !camera_configuration_workflow_active,
+                                &mut enabled,
+                                name,
+                            )
                                 .changed()
                             {
                                 toggled_plugin = Some((index, enabled));
@@ -563,7 +584,8 @@ impl eframe::App for CameraApp {
                         .add_enabled(
                             mode == AppMode::Idle
                                 && !camera_configuration_workflow_active,
-                            egui::Button::new("Start Preview").shortcut_text("\u{2318}P"),
+                            egui::Button::new("Start Preview")
+                                .shortcut_text(Shortcut::StartPreview.label(ctx)),
                         )
                         .clicked()
                     {
@@ -574,7 +596,8 @@ impl eframe::App for CameraApp {
                         .add_enabled(
                             (mode == AppMode::Idle || mode == AppMode::Previewing)
                                 && !camera_configuration_workflow_active,
-                            egui::Button::new("Record").shortcut_text("\u{2318}R"),
+                            egui::Button::new("Record")
+                                .shortcut_text(Shortcut::Record.label(ctx)),
                         )
                         .clicked()
                     {
@@ -586,7 +609,8 @@ impl eframe::App for CameraApp {
                             mode != AppMode::Idle
                                 && (mode == AppMode::Recording
                                     || !camera_configuration_workflow_active),
-                            egui::Button::new("Stop").shortcut_text("\u{2318}."),
+                            egui::Button::new("Stop")
+                                .shortcut_text(Shortcut::Stop.label(ctx)),
                         )
                         .clicked()
                     {
@@ -596,7 +620,8 @@ impl eframe::App for CameraApp {
                     if ui
                         .add_enabled(
                             (mode == AppMode::Previewing || mode == AppMode::Recording)
-                                && !settings_locked,
+                                && !settings_locked
+                                && (self.config_dirty || self.acq_dirty),
                             egui::Button::new("Apply Settings"),
                         )
                         .clicked()
@@ -608,10 +633,13 @@ impl eframe::App for CameraApp {
                         ui.separator();
                         let play_pause_label = if self.replay_paused { "Play" } else { "Pause" };
                         if ui
-                            .add_enabled(!self.replay_finished, egui::Button::new(play_pause_label))
+                            .add(
+                                egui::Button::new(play_pause_label)
+                                    .shortcut_text(Shortcut::PlayPause.label(ctx)),
+                            )
                             .clicked()
                         {
-                            self.set_replay_paused(!self.replay_paused);
+                            self.toggle_replay();
                             ui.close();
                         }
                         if ui.button("Restart").clicked() {
@@ -629,6 +657,7 @@ impl eframe::App for CameraApp {
                                 .clicked()
                             {
                                 self.set_replay_speed(speed);
+                                ui.close();
                             }
                         }
                     }
@@ -640,32 +669,18 @@ impl eframe::App for CameraApp {
                     const SENSOR_DIMENSIONS_TOOLTIP: &str = "Sensor pixel dimensions. Must match the connected camera or replay source. Seeded from the active camera driver's reported geometry. Used for ROI validation and plugin coordinate systems. Only editable when idle.";
                     const ACQ_TIME_TOOLTIP: &str = "Duration of each preview frame's accumulation window. Lower values give finer temporal resolution but fewer events per frame. Higher values integrate more events for a brighter preview but reduce temporal detail.";
                     const EVENT_HISTORY_TOOLTIP: &str = "Maximum memory for retained decoded event history. Plugins can access past frames from this buffer. Increase for longer analysis windows; decrease to save RAM.";
-                    const PREVIEW_UPDATE_TOOLTIP: &str = "Maximum redraw interval for the 2D preview. Lower values give a smoother display but higher CPU/GPU load. Does not affect recording or replay timing. Default 33 ms is about 30 fps.";
-                    const POINT_CLOUD_UPDATE_TOOLTIP: &str = "Maximum redraw interval for the 3D point cloud view. Lower values are smoother but more GPU-intensive. Default 67 ms is about 15 fps.";
+                    const PREVIEW_UPDATE_TOOLTIP: &str = "How often the 2D preview is redrawn per second. Higher is smoother and costs more CPU and GPU time. Does not affect recording or replay timing. Default: 30 Hz.";
+                    const POINT_CLOUD_UPDATE_TOOLTIP: &str = "How often the 3D view is redrawn per second. Higher is smoother and costs more GPU time. Default: 15 Hz.";
                     const DISK_WRITER_BUFFER_TOOLTIP: &str = "Write buffer size for the recording output file. Larger buffers reduce disk I/O pressure during high-bandwidth recordings. Only editable when idle.";
-                    const PREVIEW_RENDERER_TOOLTIP: &str = "Developer-facing diagnostics for the active graphics backend and preview timings. For glow versus wgpu, compare the same replay or live workload with matching preview mode, zoom, and window size.";
-                    const REQUESTED_RENDERER_TOOLTIP: &str = "The renderer preference requested through AUGUR_RENDERER. In auto mode this is the preferred backend, not necessarily the one that ended up active.";
-                    const ACTIVE_APP_RENDERER_TOOLTIP: &str = "The renderer backend currently used by eframe for the app window. This is the high-level GUI backend, for example glow or wgpu.";
-                    const ACTIVE_PREVIEW_RENDERER_TOOLTIP: &str = "The renderer currently generating preview textures. On a wgpu app run this can still fall back to the CPU path if the preview shader pipeline fails.";
-                    const BACKEND_TOOLTIP: &str = "The low-level graphics API backend selected by wgpu, such as Metal, Vulkan, D3D12, or the OpenGL compatibility path.";
-                    const ADAPTER_TOOLTIP: &str = "The GPU adapter string reported by wgpu for the active device and driver.";
-                    const PERF_STAGE_TOOLTIP: &str = "Rolling timings for the accepted preview-frame hot path. Use Frame total as the main glow versus wgpu comparison, then use the rows below it to explain where time goes.";
-                    const PERF_LAST_TOOLTIP: &str = "Duration of the most recent sample for this stage in milliseconds.";
-                    const PERF_AVG_TOOLTIP: &str = "Rolling arithmetic mean for this stage since app start or the last timing reset.";
-                    const PERF_MAX_TOOLTIP: &str = "Slowest observed sample for this stage since app start or the last timing reset.";
-                    const FRAME_TOTAL_TOOLTIP: &str = "Primary apples-to-apples comparison metric for glow versus wgpu. This measures the end-to-end CPU-side work for one accepted preview frame after throttling has allowed it through, including analysis, optional derived work, bridge send, and preview rendering when the 2D viewer is active.";
-                    const DEQUEUE_TOOLTIP: &str = "Time spent draining pending preview frames and keeping only the newest one. Useful for backlog diagnosis, but not the main glow versus wgpu comparison metric because queue pressure can vary with workload.";
-                    const ANALYSIS_TOOLTIP: &str = "Time spent in host-side frame analysis, including built-in analysis and enabled plugin processing.";
-                    const HISTOGRAM_TOOLTIP: &str = "Time spent computing the preview histogram when auto-contrast or the histogram window requires it.";
-                    const LINE_PROFILE_TOOLTIP: &str = "Time spent recomputing the ON/OFF line profile for the active measurement line.";
-                    const CPU_FALLBACK_RENDER_TOOLTIP: &str = "CPU time to convert prepared preview payloads into an egui ColorImage. This is specific to the glow path and CPU fallback path, so treat it as a supporting diagnostic rather than the cross-backend headline number.";
-                    const UPLOAD_SUBMIT_TOOLTIP: &str = "CPU-side time to stage preview image or payload data and submit render work to the active backend. This does not wait for GPU completion, so it is useful for pipeline breakdowns but not as the main renderer A/B metric.";
-                    const RESET_PREVIEW_TIMINGS_TOOLTIP: &str = "Clear the rolling preview timing history so the next samples reflect the current replay, mode, zoom, and window size.";
                     let mut global_settings_changed = false;
 
-                    ui.menu_button("Acquisition time…", |ui| {
-                        ui.label("Acquisition time [ms]")
-                            .on_hover_text(ACQ_TIME_TOOLTIP);
+                    ui.menu_button("Acquisition time", |ui| {
+                        crate::theme::outline_menu_controls(ui);
+                        ui.horizontal(|ui| {
+                            ui.label("Acquisition time [ms]")
+                                .on_hover_text(ACQ_TIME_TOOLTIP);
+                            help::menu_button(ui, Topic::ACQUISITION_TIME);
+                        });
                         let acq_time_locked = camera_configuration_workflow_active
                             || (mode == AppMode::Recording && settings_locked);
                         let response = ui
@@ -707,13 +722,18 @@ impl eframe::App for CameraApp {
                     });
 
                     let pixel_scale_label = if self.pixel_scale_calibrated {
-                        "Pixel scale (nm/px)\u{2026}".to_owned()
+                        "Pixel scale (nm/px)".to_owned()
                     } else {
-                        "Pixel scale (nm/px) \u{2014} uncalibrated\u{2026}".to_owned()
+                        "Pixel scale (nm/px), uncalibrated".to_owned()
                     };
                     ui.menu_button(pixel_scale_label, |ui| {
-                        ui.label("Physical pixel scale")
-                            .on_hover_text(PIXEL_SCALE_TOOLTIP);
+                        crate::theme::outline_menu_controls(ui);
+                        ui.set_max_width(320.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Physical pixel scale")
+                                .on_hover_text(PIXEL_SCALE_TOOLTIP);
+                            help::menu_button(ui, Topic::PIXEL_SCALE);
+                        });
                         let response = ui
                             .add_enabled(
                                 !camera_configuration_workflow_active,
@@ -747,11 +767,15 @@ impl eframe::App for CameraApp {
                             global_settings_changed = true;
                         }
                         if !self.pixel_scale_calibrated {
-                            ui.small(crate::viewer_tools::UNCALIBRATED_TOOLTIP);
+                            ui.small(
+                                "Lengths are marked (uncal.) until you enter the scale of your optics \
+                                 and tick the box.",
+                            );
                         }
                     });
 
-                    ui.menu_button("Sensor geometry…", |ui| {
+                    ui.menu_button("Sensor geometry", |ui| {
+                        crate::theme::outline_menu_controls(ui);
                         ui.label("Sensor dimensions")
                             .on_hover_text(SENSOR_DIMENSIONS_TOOLTIP);
                         ui.horizontal(|ui| {
@@ -782,7 +806,8 @@ impl eframe::App for CameraApp {
                         });
                     });
 
-                    ui.menu_button("EventStore budget…", |ui| {
+                    ui.menu_button("Memory for past events", |ui| {
+                        crate::theme::outline_menu_controls(ui);
                         let mut event_store_budget_mb = self.event_store_budget_mib();
                         ui.label("Budget [MB]").on_hover_text(EVENT_HISTORY_TOOLTIP);
                         let event_store_response = ui
@@ -798,14 +823,15 @@ impl eframe::App for CameraApp {
                             global_settings_changed = true;
                         }
                         ui.small(format!(
-                            "Retained {:.1} MiB across {} frame(s).",
+                            "{:.1} MB in use for {}.",
                             self.event_store_usage_bytes as f32 / EVENT_STORE_MEBIBYTE as f32,
-                            self.event_store_frame_count
+                            crate::statistics::plural(self.event_store_frame_count, "image")
                         ));
                     });
 
                     ui.separator();
-                    crate::theme::collapse(ui, "settings_menu_advanced", "Advanced", false, None, |ui| {
+                    ui.menu_button("Advanced", |ui| {
+                        crate::theme::outline_menu_controls(ui);
                         ui.horizontal(|ui| {
                             let mut preview_hz = interval_ms_to_hz(self.preview_interval_ms);
                             ui.label("Preview update [Hz]")
@@ -815,7 +841,8 @@ impl eframe::App for CameraApp {
                                     !camera_configuration_workflow_active,
                                     egui::DragValue::new(&mut preview_hz)
                                         .range(5.0..=100.0)
-                                        .speed(0.5),
+                                        .speed(0.5)
+                                        .max_decimals(0),
                                 )
                                 .on_hover_text(PREVIEW_UPDATE_TOOLTIP);
                             if response.changed() {
@@ -839,7 +866,8 @@ impl eframe::App for CameraApp {
                                     !camera_configuration_workflow_active,
                                     egui::DragValue::new(&mut point_cloud_hz)
                                         .range(2.0..=50.0)
-                                        .speed(0.5),
+                                        .speed(0.5)
+                                        .max_decimals(0),
                                 )
                                 .on_hover_text(POINT_CLOUD_UPDATE_TOOLTIP);
                             if response.changed() {
@@ -864,115 +892,6 @@ impl eframe::App for CameraApp {
                             }
                         });
 
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Preview renderer")
-                                .on_hover_text(PREVIEW_RENDERER_TOOLTIP);
-                            if ui
-                                .small_button("Reset timings")
-                                .on_hover_text(RESET_PREVIEW_TIMINGS_TOOLTIP)
-                                .clicked()
-                            {
-                                self.preview_perf.reset();
-                            }
-                        });
-                        let gpu_timing_supported = self.preview_renderer.gpu_timing_supported();
-                        if ui.add_enabled(gpu_timing_supported, egui::Checkbox::new(&mut self.gpu_timing_enabled, "Measure GPU render pass"))
-                            .on_hover_text("Optional asynchronous pass-boundary timestamps. Adds query and readback work while enabled.")
-                            .changed() {
-                            self.preview_renderer.set_gpu_timing_enabled(self.gpu_timing_enabled);
-                        }
-                        if !gpu_timing_supported { ui.weak("GPU timestamps unavailable on this device."); }
-                        egui::Grid::new("preview_renderer_info_grid")
-                            .num_columns(2)
-                            .spacing([10.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.small("Requested renderer")
-                                    .on_hover_text(REQUESTED_RENDERER_TOOLTIP);
-                                ui.monospace(self.renderer_info.requested.label());
-                                ui.end_row();
-
-                                ui.small("App renderer")
-                                    .on_hover_text(ACTIVE_APP_RENDERER_TOOLTIP);
-                                ui.monospace(&self.renderer_info.active_renderer);
-                                ui.end_row();
-
-                                ui.small("Preview renderer")
-                                    .on_hover_text(ACTIVE_PREVIEW_RENDERER_TOOLTIP);
-                                ui.monospace(self.preview_renderer.label());
-                                ui.end_row();
-
-                                ui.small("Backend").on_hover_text(BACKEND_TOOLTIP);
-                                ui.monospace(&self.renderer_info.backend);
-                                ui.end_row();
-
-                                ui.small("Adapter").on_hover_text(ADAPTER_TOOLTIP);
-                                ui.monospace(&self.renderer_info.adapter);
-                                ui.end_row();
-                            });
-                        if let Some(notice) = &self.preview_renderer_notice {
-                            ui.colored_label(ui.visuals().warn_fg_color, notice);
-                        }
-
-                        let perf = self.preview_perf.snapshot();
-                        egui::Grid::new("preview_perf_grid")
-                            .num_columns(6)
-                            .spacing([10.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.strong("Stage").on_hover_text(PERF_STAGE_TOOLTIP);
-                                ui.strong("Last [ms]").on_hover_text(PERF_LAST_TOOLTIP);
-                                ui.strong("Avg [ms]").on_hover_text(PERF_AVG_TOOLTIP);
-                                ui.strong("Max [ms]").on_hover_text(PERF_MAX_TOOLTIP);
-                                ui.strong("p95 [ms]").on_hover_text("Nearest rank over the last 512 samples.");
-                                ui.strong("p99 [ms]").on_hover_text("Nearest rank over the last 512 samples.");
-                                ui.end_row();
-                                draw_preview_perf_row(ui, "GPU render pass", "Completed GPU render-pass timestamps, when supported. Excludes event accumulation, texture staging, UI rendering and presentation.", perf.gpu_render_pass);
-                                draw_preview_perf_row(ui, "GUI update", "Complete root UI update, including 3D, panels, and update servicing. CPU duration only.", perf.gui_update);
-                                draw_preview_perf_row(ui, "Frame input age", "Age from producer publication to GUI acceptance. Includes queue and throttle delay; sampled once per accepted frame.", perf.frame_input_age);
-                                draw_preview_perf_row(ui, "Latest frame age", "Age since producer publication at each GUI update. Includes paused time; excludes sensor acquisition and presentation latency.", perf.frame_age);
-                                draw_preview_perf_row(
-                                    ui,
-                                    "Frame total",
-                                    FRAME_TOTAL_TOOLTIP,
-                                    perf.frame_total,
-                                );
-                                draw_preview_perf_row(
-                                    ui,
-                                    "Dequeue",
-                                    DEQUEUE_TOOLTIP,
-                                    perf.dequeue,
-                                );
-                                draw_preview_perf_row(
-                                    ui,
-                                    "Analysis",
-                                    ANALYSIS_TOOLTIP,
-                                    perf.analysis,
-                                );
-                                draw_preview_perf_row(
-                                    ui,
-                                    "Histogram",
-                                    HISTOGRAM_TOOLTIP,
-                                    perf.histogram,
-                                );
-                                draw_preview_perf_row(
-                                    ui,
-                                    "Line profile",
-                                    LINE_PROFILE_TOOLTIP,
-                                    perf.line_profile,
-                                );
-                                draw_preview_perf_row(
-                                    ui,
-                                    "CPU fallback render",
-                                    CPU_FALLBACK_RENDER_TOOLTIP,
-                                    perf.cpu_fallback_render,
-                                );
-                                draw_preview_perf_row(
-                                    ui,
-                                    "Texture stage/submit",
-                                    UPLOAD_SUBMIT_TOOLTIP,
-                                    perf.upload_submit,
-                                );
-                            });
                     });
 
                     if global_settings_changed {
@@ -983,7 +902,7 @@ impl eframe::App for CameraApp {
 
                 // ── View ──────────────────────────────────────────────────────
                 ui.menu_button("View", |ui| {
-                    ui.checkbox(&mut self.host_views_frozen_all, "Freeze live views")
+                    crate::theme::menu_checkbox(ui, true, &mut self.host_views_frozen_all, "Freeze live views")
                         .on_hover_text(
                             "Pin every plugin view's snapshot at once for a consistent \
                              cross-plugin cut. Acquisition keeps running; unchecking \
@@ -997,7 +916,7 @@ impl eframe::App for CameraApp {
                             } else {
                                 "Show Settings panel"
                             })
-                            .shortcut_text("\u{2318}["),
+                            .shortcut_text(Shortcut::ToggleSettingsPanel.label(ctx)),
                         )
                         .clicked()
                     {
@@ -1011,7 +930,7 @@ impl eframe::App for CameraApp {
                             } else {
                                 "Show Analysis panel"
                             })
-                            .shortcut_text("\u{2318}]"),
+                            .shortcut_text(Shortcut::ToggleAnalysisPanel.label(ctx)),
                         )
                         .clicked()
                     {
@@ -1020,7 +939,7 @@ impl eframe::App for CameraApp {
                     }
                     let mut scale_bar_show =
                         self.with_active_viewer(|viewer| viewer.scale_bar_settings.show);
-                    if ui.checkbox(&mut scale_bar_show, "Show Scale Bar").changed() {
+                    if crate::theme::menu_checkbox(ui, true, &mut scale_bar_show, "Show Scale Bar").changed() {
                         self.with_active_viewer_mut(|viewer| {
                             viewer.scale_bar_settings.show = scale_bar_show;
                         });
@@ -1046,8 +965,12 @@ impl eframe::App for CameraApp {
                     let mut link_roi = self.with_active_viewer(|viewer| {
                         viewer.investigation.link_roi_between_2d_and_3d
                     });
-                    if ui
-                        .checkbox(&mut link_roi, "Link 2D ROI to 3D and Tables        L")
+                    if crate::theme::menu_checkbox(
+                            ui,
+                            true,
+                            &mut link_roi,
+                            Shortcut::LinkRoi.hint(ctx, "Link 2D ROI to 3D and Tables"),
+                        )
                         .on_hover_text(
                             "The selected 2D ROI filters linked tables and marks the focus \
                              box in 3D.",
@@ -1081,27 +1004,30 @@ impl eframe::App for CameraApp {
                             .host_view_window_open
                             .entry(view.descriptor.id.clone())
                             .or_insert(false);
-                        ui.checkbox(open, &view.descriptor.title);
+                        crate::theme::menu_checkbox(ui, true, open, &view.descriptor.title);
+                    }
+                    if ui.button("Statistics").clicked() {
+                        crate::statistics::open(ctx);
+                        ui.close();
                     }
                     ui.separator();
                     let mut layout = self.active_investigation_layout();
                     let layout_items = [
-                        (InvestigationLayout::Preview2dOnly, "2D only", "1"),
-                        (InvestigationLayout::Split2d3d, "Split 2D + 3D", "2"),
-                        (InvestigationLayout::Inspection3dOnly, "3D only", "3"),
+                        (InvestigationLayout::Preview2dOnly, "2D only", Shortcut::Layout2d),
+                        (InvestigationLayout::Split2d3d, "Split 2D + 3D", Shortcut::LayoutSplit),
+                        (InvestigationLayout::Inspection3dOnly, "3D only", Shortcut::Layout3d),
                     ];
-                    for (candidate, label, kbd) in layout_items {
+                    for (candidate, label, shortcut) in layout_items {
                         let enabled = self.investigation_renderer.is_wgpu()
                             || candidate == InvestigationLayout::Preview2dOnly;
                         let response = ui.add_enabled(
                             enabled,
-                            egui::RadioButton::new(
-                                layout == candidate,
-                                format!("{label}        {kbd}"),
-                            ),
+                            egui::Button::selectable(layout == candidate, label)
+                                .shortcut_text(shortcut.label(ctx)),
                         );
                         if response.clicked() {
                             layout = candidate;
+                            ui.close();
                         }
                     }
                     if layout != self.active_investigation_layout() {
@@ -1113,11 +1039,8 @@ impl eframe::App for CameraApp {
                 ui.menu_button("Tools", |ui| {
                     match self.python_ingress_status() {
                         Some(status) => {
-                            ui.label(egui::RichText::new(format!(
-                                "Python ingress: {}",
-                                status.label()
-                            )));
-                            if ui.button("Stop Python Ingress").clicked() {
+                            ui.weak(status.label());
+                            if ui.button("Stop Listening for Python Events").clicked() {
                                 self.stop_python_ingress_listener();
                                 ui.close();
                             }
@@ -1162,6 +1085,27 @@ impl eframe::App for CameraApp {
 
                 // ── Help ──────────────────────────────────────────────────────
                 ui.menu_button("Help", |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("AugurRS Help")
+                                .shortcut_text(Shortcut::Help.label(ctx)),
+                        )
+                        .clicked()
+                    {
+                        self.help_window.open();
+                        ui.close();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Keyboard Shortcuts")
+                                .shortcut_text(Shortcut::AllKeys.label(ctx)),
+                        )
+                        .clicked()
+                    {
+                        help::open_shortcuts(ctx);
+                        ui.close();
+                    }
+                    ui.separator();
                     ui.label(
                         egui::RichText::new(format!("AugurRS {}", env!("CARGO_PKG_VERSION")))
                             .strong(),
@@ -1169,12 +1113,6 @@ impl eframe::App for CameraApp {
                     ui.separator();
                     self.updates.menu(ui);
                     ui.separator();
-                    if ui.button("Documentation").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                            "https://github.com/muthmann/augur-rs#readme",
-                        ));
-                        ui.close();
-                    }
                     if ui.button("Report an issue").clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(
                             "https://github.com/muthmann/augur-rs/issues",
@@ -1189,7 +1127,7 @@ impl eframe::App for CameraApp {
                         ui,
                         self.analysis_panel_open,
                         egui_phosphor::regular::SIDEBAR_SIMPLE,
-                        "Analysis  (\u{2318}])",
+                        &Shortcut::ToggleAnalysisPanel.hint(ctx, "Analysis"),
                     )
                     .clicked()
                     {
@@ -1237,7 +1175,7 @@ impl eframe::App for CameraApp {
                     if let Some(status) = self.python_ingress_status() {
                         crate::theme::chip(
                             ui,
-                            &format!("Python: {}", status.label()),
+                            &status.label(),
                             match status {
                                 PythonIngressStatus::Error(_) => crate::theme::Tone::Error,
                                 _ => crate::theme::Tone::Info,
@@ -1262,10 +1200,11 @@ impl eframe::App for CameraApp {
                     // The keyboard shortcut is taught here, on the control it
                     // drives, rather than as a standing hint in the viewer head.
                     let tooltips = [
-                        "2D preview only  (1)",
-                        "Split 2D + 3D  (2)",
-                        "3D inspection only  (3)",
+                        Shortcut::Layout2d.hint(ctx, "2D preview only"),
+                        Shortcut::LayoutSplit.hint(ctx, "Split 2D + 3D"),
+                        Shortcut::Layout3d.hint(ctx, "3D inspection only"),
                     ];
+                    let tooltips = tooltips.each_ref().map(String::as_str);
                     if let Some(i) =
                         crate::theme::pill_cluster(ui, &labels, selected, &enabled, &tooltips)
                     {
@@ -1294,18 +1233,6 @@ impl eframe::App for CameraApp {
 
         if analysis_toggle_changed {
             self.reset_analysis();
-        }
-
-        if ctx.input(|input| {
-            input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
-        }) {
-            self.with_active_viewer_mut(|viewer| {
-                if let Some(annotation_id) = viewer.annotation_manager.delete_selected() {
-                    viewer
-                        .workspace
-                        .clear_crop_target_if_annotation(annotation_id);
-                }
-            });
         }
 
         if settings_locked {
@@ -1445,6 +1372,7 @@ impl eframe::App for CameraApp {
                                 {
                                     self.analysis_runs.panel_open = !self.analysis_runs.panel_open;
                                 }
+                                help::button(ui, Topic::ANALYSIS);
                             });
                         });
                         self.render_notices_footer(ui);
@@ -1469,7 +1397,13 @@ impl eframe::App for CameraApp {
                                         self.render_investigation_inspector(ui);
 
                                         ui.separator();
-                                        crate::theme::section_subhead(ui, "Extensions");
+                                        ui.horizontal(|ui| {
+                                            crate::theme::section_subhead(ui, "Extensions");
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| help::button(ui, Topic::PLUGINS),
+                                            );
+                                        });
                                         if self.plugin_ui_descriptors.is_empty() {
                                             ui.weak("No plugins are installed.");
                                             if self.add_plugins_button(ui).clicked() {
@@ -1577,7 +1511,11 @@ impl eframe::App for CameraApp {
                                                                     },
                                                                 );
                                                                 ui.small(
-                                                                    "Enable here or from Analysis to configure.",
+                                                                    if descriptor.description.is_empty() {
+                                                                        "Switch it on to see its settings."
+                                                                    } else {
+                                                                        &descriptor.description
+                                                                    },
                                                                 );
                                                             },
                                                         );
@@ -1640,6 +1578,13 @@ impl eframe::App for CameraApp {
                                                                     "\u{25CF} active",
                                                                     crate::theme::Tone::Success,
                                                                 );
+                                                                if let Some(text) = &descriptor.help {
+                                                                    help::plugin_button(
+                                                                        ui,
+                                                                        plugin_name,
+                                                                        text,
+                                                                    );
+                                                                }
                                                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                                 ui.add(
                                                                     egui::Label::new(
@@ -1756,7 +1701,7 @@ impl eframe::App for CameraApp {
             || camera_configuration_workflow_active;
         let plugin_updates = &self.plugin_updates;
         let mut plugins_window_open = self.plugins_window_open;
-        egui::Window::new("Plugin Manager")
+        crate::theme::window(ctx, "Plugin Manager")
             .open(&mut plugins_window_open)
             .resizable(true)
             .default_width(760.0)
@@ -1799,6 +1744,7 @@ impl eframe::App for CameraApp {
                     {
                         open_dir_requested = true;
                     }
+                    help::button(ui, Topic::PLUGIN_MANAGER);
                 });
                 ui.separator();
 
@@ -1814,7 +1760,7 @@ impl eframe::App for CameraApp {
                         ui.strong("Name");
                         ui.strong("Version");
                         ui.strong("Domain");
-                        ui.strong("Phase");
+                        ui.strong("Works on");
                         ui.strong("Status");
                         ui.strong("Enabled");
                         ui.strong("Action");
@@ -1832,15 +1778,15 @@ impl eframe::App for CameraApp {
                             ui.horizontal(|ui| {
                                 ui.label(descriptor.phase_label);
                                 if descriptor.has_source_extension {
-                                    ui.label("[Source]").on_hover_text(
-                                        "Provides a decoded camera/event source in the Camera menu",
+                                    ui.weak("also a camera").on_hover_text(
+                                        "Its camera is in the Camera menu",
                                     );
                                 }
                             });
                             let status_color = if descriptor.load_error.is_some() {
                                 ui.visuals().warn_fg_color
                             } else {
-                                status_success_color()
+                                crate::theme::palette_for_visuals(ui.visuals()).status_success
                             };
                             ui.colored_label(status_color, descriptor.status_label);
 
@@ -1881,7 +1827,7 @@ impl eframe::App for CameraApp {
                                     ui.label("Checking…");
                                 }
                                 crate::updates::PluginUpdateRowState::UpToDate => {
-                                    ui.colored_label(status_success_color(), "Up to date");
+                                    ui.colored_label(crate::theme::palette_for_visuals(ui.visuals()).status_success, "Up to date");
                                 }
                                 crate::updates::PluginUpdateRowState::Available(version) => {
                                     ui.horizontal(|ui| {
@@ -1926,7 +1872,8 @@ impl eframe::App for CameraApp {
                         }
                     });
             });
-        self.plugins_window_open = plugins_window_open;
+        self.plugins_window_open =
+            plugins_window_open && !crate::theme::closed_by_escape(ctx, "Plugin Manager");
         if add_plugins_requested {
             self.plugin_picker.open();
         }
@@ -1967,10 +1914,10 @@ impl eframe::App for CameraApp {
 
         if analysis_toggle_changed {
             self.analysis_output = AnalysisOutput::default();
-            self.note_analysis_change(ctx, "analysis stage enablement");
+            self.note_analysis_change(ctx, "Active plugins");
         }
         if analysis_parameter_changed {
-            self.note_analysis_change(ctx, "analysis parameters");
+            self.note_analysis_change(ctx, "Plugin settings");
         }
 
         let external_streaming = false;
@@ -2008,39 +1955,34 @@ impl eframe::App for CameraApp {
         }
         self.handle_investigation_shortcuts(ctx, &investigation_scene_3d);
 
-        // Global camera and panel shortcuts shown by the menus.
-        if !ctx.egui_wants_keyboard_input() {
-            let (start_preview, start_recording, stop_capture, toggle_settings, toggle_analysis) =
-                ctx.input_mut(|input| {
-                    (
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::P),
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::R),
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::Period),
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::OpenBracket),
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
-                    )
-                });
-            if start_preview && mode == AppMode::Idle && !camera_configuration_workflow_active {
-                self.start_preview();
-            }
-            if start_recording
-                && matches!(mode, AppMode::Idle | AppMode::Previewing)
-                && !camera_configuration_workflow_active
-            {
-                self.start_recording();
-            }
-            if stop_capture
-                && mode != AppMode::Idle
-                && (mode == AppMode::Recording || !camera_configuration_workflow_active)
-            {
-                self.stop_pipeline();
-            }
-            if toggle_settings {
-                self.settings_panel_open = !self.settings_panel_open;
-            }
-            if toggle_analysis {
-                self.analysis_panel_open = !self.analysis_panel_open;
-            }
+        // Camera, file, and panel shortcuts shown by the menus, under the same
+        // conditions as the menu entries.
+        if Shortcut::OpenRecording.pressed(ctx) && mode == AppMode::Idle {
+            self.open_replay_file();
+        }
+        if Shortcut::StartPreview.pressed(ctx)
+            && mode == AppMode::Idle
+            && !camera_configuration_workflow_active
+        {
+            self.start_preview();
+        }
+        if Shortcut::Record.pressed(ctx)
+            && matches!(mode, AppMode::Idle | AppMode::Previewing)
+            && !camera_configuration_workflow_active
+        {
+            self.start_recording();
+        }
+        if Shortcut::Stop.pressed(ctx)
+            && mode != AppMode::Idle
+            && (mode == AppMode::Recording || !camera_configuration_workflow_active)
+        {
+            self.stop_pipeline();
+        }
+        if Shortcut::ToggleSettingsPanel.pressed(ctx) {
+            self.settings_panel_open = !self.settings_panel_open;
+        }
+        if Shortcut::ToggleAnalysisPanel.pressed(ctx) {
+            self.analysis_panel_open = !self.analysis_panel_open;
         }
 
         if self.popup_open {
@@ -2108,7 +2050,7 @@ impl eframe::App for CameraApp {
                         overlays: &self.analysis_output.overlays,
                         camera_info: self.camera_info.as_ref(),
                         virtual_sources: &virtual_sources,
-                        last_recording: self.last_recording.as_deref(),
+                        last_recording: self.last_recording.as_ref(),
                         pixel_scale,
                         config: &self.config,
                         investigation_points_2d: &investigation_points_2d,
@@ -2118,8 +2060,16 @@ impl eframe::App for CameraApp {
                         pipeline_stats: pipeline_stats.as_ref(),
                         sensor_monitoring: sensor_monitoring.as_ref(),
                         replay: replay_state,
-                        analysis_warnings: &self.analysis_output.warnings,
-                        analysis_notice: self.analysis_notice.as_deref(),
+                        analysis_warnings: if self.analysis_panel_open {
+                            &[]
+                        } else {
+                            &self.analysis_output.warnings
+                        },
+                        // The analysis panel lists them when it is open.
+                        analysis_notice: self
+                            .analysis_notice
+                            .as_deref()
+                            .filter(|_| !self.analysis_panel_open),
                         config_dirty: self.config_dirty,
                         acq_dirty: self.acq_dirty,
                         replay_open_task_active: self.replay_open_task.is_some(),
@@ -2287,6 +2237,8 @@ impl eframe::App for CameraApp {
             self.apply_aux_window_changes(ctx, aux);
         }
         self.handle_analysis_ui(ctx);
+        self.help_window.show(ctx);
+        self.show_statistics(ctx, pipeline_stats.as_ref());
         if let Some(action) = self.export_dialog.show(ctx) {
             match action {
                 ExportDialogAction::Export(params) => self.start_tiff_stack_export(params),
@@ -2308,6 +2260,7 @@ impl eframe::App for CameraApp {
                             let mut root_repaint_requested = false;
                             let mut repaint_after = None;
                             if let Ok(mut data) = shared.lock() {
+                                data.viewer.handle_edit_shortcuts(ctx);
                                 egui::CentralPanel::default().show(ui, |ui| {
                                     let PopupSharedData {
                                         viewer,
@@ -2350,7 +2303,7 @@ impl eframe::App for CameraApp {
                                         overlays,
                                         camera_info: camera_info.as_ref(),
                                         virtual_sources,
-                                        last_recording: last_recording.as_deref(),
+                                        last_recording: last_recording.as_ref(),
                                         pixel_scale: *pixel_scale,
                                         config,
                                         investigation_points_2d: investigation_points_2d.as_slice(),
@@ -2512,7 +2465,7 @@ impl eframe::App for CameraApp {
                         }
                         egui::viewport::ViewportClass::EmbeddedWindow => {
                             let mut open = true;
-                            egui::Window::new("Preview \u{2014} AugurRS")
+                            crate::theme::window(ctx, "Preview \u{2014} AugurRS")
                                 .open(&mut open)
                                 .default_size([1100.0, 760.0])
                                 .show(ctx, |ui| {
@@ -2558,7 +2511,7 @@ impl eframe::App for CameraApp {
                                             overlays,
                                             camera_info: camera_info.as_ref(),
                                             virtual_sources,
-                                            last_recording: last_recording.as_deref(),
+                                            last_recording: last_recording.as_ref(),
                                             pixel_scale: *pixel_scale,
                                             config,
                                             investigation_points_2d: investigation_points_2d
@@ -2781,6 +2734,11 @@ impl eframe::App for CameraApp {
         }
     }
 
+    /// Quitting from the menu of the operating system skips the close request.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_pipeline();
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if let Ok(value) = serde_json::to_string(&self.theme_preference) {
             storage.set_string(UI_THEME_STORAGE_KEY, value);
@@ -2825,4 +2783,95 @@ impl eframe::App for CameraApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
+}
+
+impl CameraApp {
+    /// Where the next recording goes, or the running one is written.
+    fn recording_target(&self) -> PathBuf {
+        self.active_recording_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(self.output_path.trim()))
+    }
+
+    fn poll_statistics(&mut self, ctx: &egui::Context) {
+        let lost = self
+            .statistics
+            .poll_confirmation(ctx, self.last_recording.as_mut());
+        let recording = (self.mode == AppMode::Recording)
+            .then(|| {
+                self.controller
+                    .as_ref()
+                    .map(PipelineController::stats_snapshot)
+            })
+            .flatten();
+        let target = self.recording_target();
+        let little_space = self.statistics.poll_drive(&target, recording.as_ref());
+        for message in lost.into_iter().chain(little_space) {
+            crate::diagnostics::error(&message);
+            self.last_error = Some(message.clone());
+            self.toast_queue
+                .push(message, crate::toast::ToastTone::Error);
+        }
+    }
+
+    fn show_statistics(&mut self, ctx: &egui::Context, stats: Option<&PipelineStatsSnapshot>) {
+        let mut renderer = vec![
+            (
+                "Requested renderer",
+                "Asked for with AUGUR_RENDERER.",
+                self.renderer_info.requested.label().to_owned(),
+            ),
+            (
+                "Window renderer",
+                "Draws the whole window.",
+                self.renderer_info.active_renderer.clone(),
+            ),
+            (
+                "Image renderer",
+                "Draws the preview image. Falls back to the CPU if the GPU path fails.",
+                self.preview_renderer.label().to_owned(),
+            ),
+            (
+                "Graphics interface",
+                "Metal, Vulkan, DirectX 12 or OpenGL.",
+                self.renderer_info.backend.clone(),
+            ),
+            (
+                "Graphics card",
+                "As the driver names it.",
+                self.renderer_info.adapter.clone(),
+            ),
+        ];
+        if let Some(notice) = &self.preview_renderer_notice {
+            renderer.push(("Notice", "", notice.clone()));
+        }
+        let changes = self.statistics.show(
+            ctx,
+            &crate::statistics::Sources {
+                mode: self.mode,
+                stats,
+                recording: self.active_recording_path.as_deref(),
+                last_recording: self.last_recording.as_ref(),
+                perf: self.preview_perf.snapshot(),
+                live_windows: (
+                    self.live_analysis_windows_seen,
+                    self.live_analysis_windows_dispatched,
+                ),
+                renderer,
+                gpu_timing_supported: self.preview_renderer.gpu_timing_supported(),
+            },
+        );
+        if changes.reset_timings {
+            self.preview_perf.reset();
+        }
+        if let Some(enabled) = changes.gpu_timing {
+            self.preview_renderer.set_gpu_timing_enabled(enabled);
+        }
+    }
+}
+
+/// The part of a path that fits into a short message.
+fn file_name(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
 }

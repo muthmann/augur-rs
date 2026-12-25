@@ -233,7 +233,7 @@ therefore enforce their own age limit.
 `HostContext::sensor_monitoring()` returns `Option<SensorMonitoringV1>` for the
 current frame. The host serializes the snapshot into the per-frame context bus
 under `CTX_SENSOR_MONITORING` (`"augur.sensor_monitoring"`), the same mechanism
-`GlobalSettings` uses — **no vtable or ABI change**, so existing plugins keep
+`StreamMetadata` uses — **no vtable or ABI change**, so existing plugins keep
 working without a rebuild.
 
 Design notes:
@@ -252,7 +252,7 @@ Design notes:
   current capability model cannot tell whether an enabled plugin actually
   consumes monitoring, so this is coarse demand gating rather than per-plugin
   subscription.
-- **Not deduplicated.** Unlike `GlobalSettings`, the latest snapshot is
+- **Not deduplicated.** Unlike `StreamMetadata`, the latest snapshot is
   serialized for every processed frame, even when the sensor has not been
   polled again. A logger needs a future sample ID/timestamp or must deduplicate
   using value and age behavior.
@@ -296,15 +296,15 @@ Design notes:
 
 - `augur-core/src/camera.rs` — `SensorMonitoring`, `BiasReadback`, `BiasCodes`,
   `EventCamera::read_monitoring`
-- `augur-core/src/pipeline.rs` — `SensorMonitoringSnapshot`,
+- `augur-core/src/pipeline/telemetry.rs` — `SensorMonitoringSnapshot`,
   `poll_sensor_monitoring`, `PipelineController::sensor_monitoring`,
   `sensor_monitoring_needed`
 - `augur-prophesee/src/sensors/imx636.rs` — register sequences and conversions
 - `augur-prophesee/src/sensors/mod.rs`, `augur-prophesee/src/evk4.rs` — hooks
 - `augur-gui/src/settings.rs` — per-slider readouts, Sensor Readout section
-- `augur-gui/src/viewer_widget.rs` — `sensor_footer_readings`, the freshness
+- `augur-gui/src/viewer_widget/chrome.rs` — `sensor_footer_readings`, the freshness
   filter behind the footer copy of the readings
-- `augur-gui/src/app.rs` — demand flag in `sync_pipeline_requirements`
+- `augur-gui/src/app/plugin_analysis.rs` — demand flag in `sync_pipeline_requirements`
 - `augur-cli/src/main.rs` — `augur status` readback block
 
 ## References

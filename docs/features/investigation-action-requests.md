@@ -1,109 +1,64 @@
-# Investigation Action Requests
+# Plugin Actions
 
 ## Summary
 
-Plugins can declare host-rendered action buttons scoped to a dataset, a
-selected row, or a selected cluster. The host renders a button per
-applicable action in the investigation inspector, resolves the current
-selection into a concrete scope payload, and — if the action declares a
-`param_schema` — captures parameters in a modal driven by that schema.
-Applying an action publishes a `HostActionRequest` on the persistent
-context bus; the plugin drains the queue on the next tick and runs the
-request.
+A plugin can offer buttons that act on the whole plugin, a dataset, a selected row, or a selected group
+of rows. The host draws the button, checks that the selection fits, asks for parameters if needed, and
+calls `Plugin::on_action` on the worker-owned instance. It never interprets the action.
 
-The same contract supports recomputing selected results, accepting edits, or
-discarding a temporary preview without host branches for individual plugins.
+ABI v7 replaced the earlier request queue on the context bus with this direct call, see
+[ADR 040](../adr/040-v3-generic-neuromorphic-architecture.md).
 
-## Plugin Contract
+## Declaring Actions
 
-Additive, ABI-compatible fields:
+`HostViewRegistry.actions` lists `HostActionDescriptor { id, title, scope, param_schema }`:
 
-- `HostViewRegistry.actions: Vec<HostActionDescriptor>` — serde-default,
-  skip-if-empty. Plugins list the actions they expose.
-- `HostActionDescriptor { id, title, scope, param_schema }`
-  - `scope: HostActionScope` is one of `Dataset { dataset_id }`,
-    `Row { dataset_id }`, or
-    `Cluster { dataset_id, group_column }`.
-  - `param_schema: Option<serde_json::Value>` — a serialized
-    `SettingsSchema`. Optional.
+| `HostActionScope` | The button is active when |
+|---|---|
+| `Plugin` | always |
+| `Dataset { dataset_id }` | the dataset is resolved |
+| `Row { dataset_id }` | exactly one row of the dataset is selected |
+| `Group { dataset_id, group_column }` | the selected rows share one value in `group_column` |
 
-The persistent context key `CTX_INVESTIGATION_ACTION_REQUESTS`
-(`augur.investigation.action_requests`) carries a
-`HostActionRequestQueue { requests: Vec<HostActionRequest> }`. Each request
-is `{ request_id, action_id, scope_payload, params }`:
+`param_schema` is an optional `SettingsSchema`. With it, the host opens a dialog first; without it, a
+click calls the plugin at once. A `SettingKind::Button` in the plugin's settings uses the same entry
+point with the `Plugin` scope.
 
-- `request_id` is assigned by the host, monotonic per session.
-- `scope_payload: HostActionScopePayload` mirrors the scope variant:
-  `Dataset { dataset_id }`, `Row { dataset_id, row_id }`,
-  `Cluster { dataset_id, group_column, group_value }`, or `None`.
-- `params: serde_json::Value` is the modal-captured payload, keyed by
-  `SettingItem.key`.
-- For `Cluster` actions, the host also snapshots the currently selected
-  scope rows into `params["__augur_cluster_rows"]` so plugins can replay
-  the action against a durable row snapshot instead of relying on the
-  next frame's transient buffers.
+Actions that refer to an unresolved dataset are left out with a warning.
 
-Plugins dedupe consumed requests by caching the highest `request_id` they
-have handled.
+## Handling Actions
 
-## Host Rendering
+```rust
+fn on_action(
+    &mut self,
+    request: &PluginActionRequest,
+    execution: &ExecutionContext,
+) -> Result<(), String>
+```
 
-- `ResolvedHostViewRegistry` now owns `actions: Vec<ResolvedHostAction>`
-  and filters them by resolved dataset. Actions whose scope targets an
-  unresolved dataset are dropped with a warning.
-- The investigation inspector renders one button per resolved action.
-  Scope-based enable logic requires:
-  - `Dataset` — the scope's dataset is resolved. Always available.
-  - `Row` — exactly one `StableRowKey` is selected on that dataset.
-  - `Cluster` — ≥ 1 rows are selected on the scope's dataset and they all
-    share the same `group_column` value.
-- If the descriptor carries a `param_schema`, the host opens a modal
-  rendered from the schema. Modal state is owned by the in-flight request,
-  not by the plugin.
-- Apply resolves the current selection to a `HostActionScopePayload`,
-  assigns a `request_id`, snapshots the selected cluster rows when
-  applicable, appends to the queue, and publishes to
-  `persistent_context_data`. Cancel drops the modal.
-- The serialized queue is re-published onto the bus only when it changed
-  (append or retirement); the worker's persistent map keeps it visible to
-  plugins between publishes.
+- `request.request_id` is assigned by the host.
+- `request.scope` is the resolved `ActionScopePayload`. `Row` carries the `row_id`; `Group` carries
+  `group_value` and the selected `row_ids`.
+- `request.params` holds the dialog values, keyed by `SettingItem.key`. The host does not validate them,
+  so tolerate missing values.
+- Actions with hardware effects must check `execution.hardware_effects_allowed()`.
+- An `Err` appears as a message in the GUI. The default implementation returns
+  `Err("action not supported")`.
 
-## Delivery And Retirement
-
-Requests are delivered at-least-once to the executor active at apply time,
-then retired so the queue stays bounded:
-
-- Live: each job carries the highest published `request_id` as a watermark;
-  when the worker's result echoes that watermark back, the host retires every
-  request up to it.
-- Paused scrub: the synchronous executor consumed the published queue during
-  its pass, so the host retires the queue right after `run_analysis`.
-- `reset_analysis` (source change, plugin reload) drops pending requests —
-  requests never replay onto rebuilt plugin instances or a different source.
-
-Plugins still dedupe by `request_id` for the at-least-once window between
-delivery and retirement.
-
-## Byte-Identical Pipeline On Discard
-
-Discard and cancel must not perturb the main pipeline output. Plugins that
-consume a request and then drop it (discard) should not touch the data
-they publish to non-preview context keys. Plugin authors should verify this
-contract by comparing their published results before and after a discarded
-action.
+Each click is delivered once. Closing the dialog sends nothing. After an action, the worker drops its
+cached host-view datasets, so new results show up without a new frame.
 
 ## Files
 
-- `augur-plugin-api/src/context.rs` — `HostActionDescriptor`,
-  `HostActionScope`, `HostActionRequest`, `HostActionRequestQueue`,
-  `CTX_INVESTIGATION_ACTION_REQUESTS`.
-- `augur-gui/src/host_views.rs` — `ResolvedHostAction`,
-  `ResolvedHostViewRegistry.actions`.
-- `augur-gui/src/app.rs` — action button rendering, modal, queue
-  publishing.
+| File | Role |
+|---|---|
+| `augur-plugin-api/src/context/actions.rs` | descriptors, scopes, `PluginActionRequest` |
+| `augur-gui/src/host_views/registry.rs` | resolves actions against the available datasets |
+| `augur-gui/src/app/investigation_panel.rs` | action buttons |
+| `augur-gui/src/app/host_view_dock.rs` | scope resolution and parameter dialog |
+| `augur-runtime/src/worker.rs` | calls the plugin and reports the outcome |
 
-## References
+## Related
 
-- ADR 018: Host Action Bus For Plugin-Declared Actions
-- ADR 016: Host-Owned Generic Investigation Workspace
-- ADR 017: Declarative TableV1 Provenance And Display Metadata
+- [ADR 018: Host Action Bus](../adr/018-host-action-bus.md), the original design
+- [Plugin Authoring Guide](./plugin-authoring-guide.md#unified-marker-overlays-and-actions)

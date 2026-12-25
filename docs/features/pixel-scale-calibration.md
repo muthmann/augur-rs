@@ -4,9 +4,10 @@
 
 Every physical length AugurRS prints — the scale bar, the ruler readout, the
 line-profile length note — is `pixel_count × nm_per_pixel`. The default
-`nm_per_pixel` is the bare IMX636 sensor pitch (4860 nm), which is the
-sample-plane scale only when the sensor looks directly at the sample. Behind a
-microscope, a lens or any relay it is wrong by the magnification.
+`nm_per_pixel` is the pixel pitch the camera reports (4860 nm for the EVK4),
+which is the sample-plane scale only when the sensor looks directly at the
+sample. Behind a microscope, a lens or any relay it is wrong by the
+magnification.
 
 AugurRS therefore tracks *whether anyone has confirmed the scale for this
 setup* alongside the number itself, and marks every derived micrometre reading
@@ -14,8 +15,8 @@ until they have. See ADR 033 for the reasoning.
 
 ## Behaviour
 
-- `Settings ▸ Pixel scale (nm/px)…` reads
-  **`Pixel scale (nm/px) — uncalibrated…`** until the calibration is confirmed.
+- `Settings ▸ Pixel scale (nm/px)` reads
+  **`Pixel scale (nm/px), uncalibrated`** until the calibration is confirmed.
 - The submenu carries the value plus a **`Calibrated for this setup`**
   checkbox. Ticking it is a statement, not a computation: the program has no way
   to discover the magnification.
@@ -31,7 +32,7 @@ until they have. See ADR 033 for the reasoning.
 1. Determine the effective sample-plane pixel size: `sensor pitch ÷ total
    optical magnification`. For an IMX636 behind a 20× objective with a 1× tube
    lens that is `4860 / 20 = 243` nm/px.
-2. Enter it under `Settings ▸ Pixel scale (nm/px)…`.
+2. Enter it under `Settings ▸ Pixel scale (nm/px)`.
 3. Tick `Calibrated for this setup`.
 
 For direct detection (no optics), the default is already correct — tick the box
@@ -59,18 +60,18 @@ never recorded the claim cannot make it.
 | `calibration_suffix`, `UNCALIBRATED_TOOLTIP` | `augur-gui/src/viewer_tools/scale_bar.rs` |
 | `RulerMeasurement::label()` | `augur-gui/src/viewer_tools/ruler.rs` |
 | Scale-bar suffix | `viewer_widget::paint_scale_bar` |
-| Line-profile length note | `viewer_tools::line_profile::render_line_profile_viewport` |
+| Line-profile length note | `viewer_tools::line_profile::render_line_profile` |
 | `pixel_scale_calibrated` config field | `augur-core/src/config.rs` |
-| `CameraApp::pixel_scale()` | `augur-gui/src/app.rs` |
+| `CameraApp::pixel_scale()` | `augur-gui/src/app/mod.rs` |
 
 `PixelScale` is a single value carrying both the number and its provenance, so
 no call site can format micrometres while forgetting the caveat.
 
 ## Scope
 
-- Only the host's own measurement readouts are marked. `nm_per_pixel` is still
-  handed to plugins and to the ImageJ bridge as a plain `f64`; a plugin that
-  reports lengths is responsible for its own provenance.
+- Only the host's own measurement readouts are marked. Plugins receive
+  `pixel_pitch_nm` together with `pixel_scale_calibrated` in `StreamMetadata`
+  and are responsible for marking the lengths they report.
 - The flag does not change any number. It changes only what the UI claims about
   the number.
 

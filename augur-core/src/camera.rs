@@ -809,6 +809,17 @@ impl CameraDriverRegistry {
                 "no physical camera drivers registered".into(),
             ));
         }
+        // A driver can also fail with a camera that is there. Only that reason
+        // helps then.
+        let (cameras, failed) = self.enumerate_with_errors();
+        let is_physical = |id: &str| self.driver(id).is_some_and(|driver| !driver.is_virtual());
+        if !cameras.iter().any(|camera| is_physical(&camera.driver_id))
+            && !failed.iter().any(|(id, _)| is_physical(id))
+        {
+            return Err(CameraError::NoCamera {
+                tried: errors.join("; "),
+            });
+        }
         Err(CameraError::Transport(format!(
             "no camera available across registered drivers ({})",
             errors.join("; ")

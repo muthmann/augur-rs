@@ -41,6 +41,7 @@ sha2.workspace = true
 tiff.workspace = true
 toml.workspace = true
 time.workspace = true
+pulldown-cmark.workspace = true
 
 [dev-dependencies]
 augur-core = { path = "../augur-core", features = ["test-support"] }
@@ -48,7 +49,7 @@ criterion = "0.5"
 pollster = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [[bench]]
 name = "preview_bench"

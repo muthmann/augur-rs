@@ -1,5 +1,8 @@
 # Application efficiency: literature review and proposed work
 
+> A record from October 2026. It describes the code before the nine proposals were implemented, and the capture buffers of
+> that time. See [performance](./performance.md) for the present state.
+
 Date: 2026-10-21. Code baseline: `142ccb3` (workspace version 2.2.0).
 
 Implementation tracking, tests and before/after measurements are in
@@ -14,8 +17,8 @@ more design work.
 
 This is a targeted engineering review of research papers, format specifications,
 and official library documentation. It covers throughput, response time, memory,
-and energy use. It is not an exhaustive systematic review. Recommendations are
-proposals; no runtime behavior changed and no improvement factor is established.
+and energy use. It is not an exhaustive systematic review. Recommendations were
+proposals; this review itself changed no runtime behavior.
 
 ## Existing work to retain
 
@@ -380,6 +383,5 @@ Use an empty plugin directory and a distinct output directory for each trial;
 capture stdout instead of rendering every progress line in a terminal.
 
 No camera capture test, GPU trace, energy measurement, cross-platform timing,
-or optimized implementation was performed. The first implementation should
-preserve exact outputs while demonstrating reduced RAW input traversal; the
-next small experiment should buffer BIN/NPY reads.
+or optimized implementation was performed. All nine proposals were
+implemented afterwards, see [performance results](./performance-results.md).

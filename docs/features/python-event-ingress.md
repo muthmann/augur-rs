@@ -11,7 +11,9 @@ decoded replay pipeline.
 
 Install the client from this repository with `python -m pip install ./python`.
 It requires NumPy and accepts arrays from any producer, without a camera,
-decoder package or plugin. The user-facing workflow is:
+decoder package or plugin. It also accepts structured
+arrays with `x`, `y`, `p`, and `t` fields, as produced by `faery`, `tonic`, and
+`expelliarmus`. The user-facing workflow is:
 
 ```python
 import numpy as np
@@ -32,7 +34,7 @@ raw-event view, viewer tools, replay transport, and runtime plugin path.
 
 ## GUI Workflow
 
-1. In Augur, choose `Tools -> Listen for Python Events...`.
+1. In Augur, choose `Tools ▸ Listen for Python Events…`.
 2. In Python, call `augur_events.publish_events(...)`.
 3. Augur receives and validates the finite dataset.
 4. When publication finishes, Augur opens the dataset as an in-memory decoded
@@ -41,6 +43,9 @@ raw-event view, viewer tools, replay transport, and runtime plugin path.
    the 2D preview, and inspect the 3D raw-event scene.
 6. Use `Close Replay` or camera `Stop` to clear the Python dataset before
    returning to camera preview, recording, or a file replay.
+
+`Tools ▸ Stop Listening for Python Events` ends the listener. The menu bar shows while it waits. The
+events exist only in memory: keep the arrays in Python if you need them later.
 
 The listener binds only to `127.0.0.1` and defaults to port `57295`.
 
@@ -111,7 +116,7 @@ producer implementation.
 | `python/augur_events/__init__.py` | Standalone NumPy publishing client |
 | `python/tests/test_ingress.py` | Chunking, wire records, session and validation regressions |
 | `augur-gui/src/python_ingress.rs` | Python ingress listener, protocol parser, packed batch decoder |
-| `augur-gui/src/app.rs` | Tools menu wiring, dataset acceptance, in-memory replay startup, status chip |
+| `augur-gui/src/app/{ui_shell,capture_replay}.rs` | Tools menu wiring, dataset acceptance, in-memory replay startup, status chip |
 | `docs/adr/021-python-event-ingress.md` | Architecture decision for the first-stage copy-based ingress |
 
 ## Verification

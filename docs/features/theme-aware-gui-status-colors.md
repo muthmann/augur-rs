@@ -2,7 +2,7 @@
 
 ## Summary
 
-`augur-gui` now renders status, warning, and error text with colors that remain legible in both light and dark themes. Warning and error labels use egui's theme-aware foreground colors, while success and info labels use darker custom shades that preserve contrast on light backgrounds without disappearing on dark ones. The GUI follows the appearance of the desktop by default. `View -> Theme` offers System, Light, and Dark, and all windows follow that choice.
+`augur-gui` renders status, warning, and error text with colors that remain legible in both light and dark themes. Warning and error labels use egui's theme-aware foreground colors, while success and info labels use darker custom shades that preserve contrast on light backgrounds without disappearing on dark ones. The GUI follows the appearance of the desktop by default. `View -> Theme` offers System, Light, and Dark, and all windows follow that choice.
 
 ## Behavior
 
@@ -10,7 +10,7 @@
 - missing plugin dependency notices and plugin load errors follow the active theme's warning/error colors
 - the Plugin Manager `Loaded`/`Error` status labels use a contrast-safe green/warning pairing
 - the replay `Finished` label uses the same mid-green success color
-- analysis warnings now derive warning/error colors from `egui::Visuals`
+- analysis warnings derive warning/error colors from `egui::Visuals`
 - analysis info notices use a darker blue for better readability in light mode
 - the unapplied-runtime-changes warning and the last-error label also follow the active theme
 - `View -> Theme` switches the root UI, popup viewer, host-view windows, and tool panels together; System also follows changes while the app runs

@@ -43,14 +43,16 @@ use crate::{
     host_views::{HostViewRenderState, ResolvedHostView, ResolvedHostViewRegistry},
     inspection_3d::{Investigation3dRenderer, Investigation3dScene},
     investigation::{Investigation2dPoint, InvestigationLayout, InvestigationState},
-    preview_perf::{PerfMetricSnapshot, PreviewPerfStats},
+    preview_perf::PreviewPerfStats,
     preview_renderer::{PreviewDisplayTexture, PreviewRenderer},
     python_ingress::PythonIngressServer,
     render_backend::ActiveRendererInfo,
+    statistics::{RecordingReport, Statistics},
     viewer_tools::PixelScale,
     viewer_widget::{AppMode, ViewerOutput, ViewerReplayState, ViewerState},
 };
 
+pub(crate) use camera_session::remember_local_time_zone;
 use camera_session::{
     default_camera_registry, format_timestamp_now, sensor_bias_readback_v1,
     CameraConfigurationSession, PendingCameraConfiguration, PluginRecordingFinalizeTask,
@@ -193,29 +195,6 @@ pub(super) fn request_root_repaint(ctx: &egui::Context) {
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
-pub(super) fn draw_preview_perf_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    tooltip: &str,
-    metric: PerfMetricSnapshot,
-) {
-    ui.label(label).on_hover_text(tooltip);
-    if metric.samples == 0 {
-        ui.weak("-");
-        ui.weak("-");
-        ui.weak("-");
-        ui.weak("-");
-        ui.weak("-");
-    } else {
-        ui.monospace(format!("{:.2}", metric.last_ms));
-        ui.monospace(format!("{:.2}", metric.avg_ms));
-        ui.monospace(format!("{:.2}", metric.max_ms));
-        ui.monospace(format!("{:.2}", metric.p95_ms));
-        ui.monospace(format!("{:.2}", metric.p99_ms));
-    }
-    ui.end_row();
-}
-
 pub(super) fn mib_to_bytes(mib: u64) -> usize {
     mib.saturating_mul(EVENT_STORE_MEBIBYTE as u64)
         .min(usize::MAX as u64) as usize
@@ -282,7 +261,7 @@ pub(super) struct PopupSharedData {
     pub(super) overlays: Vec<Overlay>,
     pub(super) camera_info: Option<DeviceInfo>,
     pub(super) virtual_sources: Vec<(String, String)>,
-    pub(super) last_recording: Option<PathBuf>,
+    pub(super) last_recording: Option<RecordingReport>,
     pub(super) pixel_scale: PixelScale,
     pub(super) config: CameraConfig,
     pub(super) mode: AppMode,
@@ -374,7 +353,6 @@ pub struct CameraApp {
     pub(super) investigation_scene_cache:
         Option<(InvestigationSceneCacheKey, Arc<Investigation3dScene>)>,
     pub(super) preview_perf: PreviewPerfStats,
-    pub(super) gpu_timing_enabled: bool,
     pub(super) renderer_info: ActiveRendererInfo,
     pub(super) preview_renderer_notice: Option<String>,
     pub(super) latest_frame: Option<PreviewFrame>,
@@ -466,13 +444,14 @@ pub struct CameraApp {
     pub(super) viewer: ViewerState,
     pub(super) theme_preference: UiThemePreference,
     pub(super) popup_open: bool,
+    pub(super) help_window: crate::help::HelpWindow,
     pub(super) lock_settings_while_recording: bool,
     pub(super) record_sensor_telemetry: bool,
     pub(super) profile_name: String,
     pub(super) settings_panel_open: bool,
     pub(super) analysis_panel_open: bool,
     /// The recording finished last, for replaying it with one click.
-    pub(super) last_recording: Option<PathBuf>,
+    pub(super) last_recording: Option<RecordingReport>,
     /// Whether the notices line below the analysis panel is expanded.
     pub(super) notices_open: bool,
     pub(super) plugins_window_open: bool,
@@ -546,6 +525,11 @@ pub struct CameraApp {
     pub(super) next_action_request_id: u64,
     pub(super) action_modal: Option<ActionModalState>,
     pub(super) apply_settings_confirm_open: bool,
+    /// The window was asked to close while a recording runs.
+    pub(super) close_confirm_open: bool,
+    /// The window closes as soon as the drive has confirmed the recording.
+    pub(super) close_when_stored: bool,
+    pub(super) statistics: Statistics,
     pub(super) toast_queue: crate::toast::ToastQueue,
     pub(super) updates: crate::updates::Updates,
     pub(super) plugin_updates: crate::updates::PluginUpdates,
@@ -685,7 +669,6 @@ impl CameraApp {
             investigation_renderer,
             investigation_scene_cache: None,
             preview_perf: PreviewPerfStats::default(),
-            gpu_timing_enabled: false,
             renderer_info,
             preview_renderer_notice,
             latest_frame: None,
@@ -751,6 +734,7 @@ impl CameraApp {
             viewer: ViewerState::default(),
             theme_preference,
             popup_open: false,
+            help_window: crate::help::HelpWindow::default(),
             lock_settings_while_recording: true,
             record_sensor_telemetry,
             profile_name: String::new(),
@@ -806,6 +790,9 @@ impl CameraApp {
             next_action_request_id: 1,
             action_modal: None,
             apply_settings_confirm_open: false,
+            close_confirm_open: false,
+            close_when_stored: false,
+            statistics: Statistics::default(),
             toast_queue: crate::toast::ToastQueue::default(),
             updates: crate::updates::Updates::new(),
             plugin_updates: crate::updates::PluginUpdates::new(),
@@ -1105,7 +1092,7 @@ pub(super) fn shortcut_hint(ui: &mut egui::Ui, key: &str, label: &str) {
             ui.label(
                 egui::RichText::new(key)
                     .monospace()
-                    .size(10.0)
+                    .size(11.0)
                     .color(palette.fg_1),
             );
         });
@@ -1128,10 +1115,6 @@ pub(super) fn notice_row(ui: &mut egui::Ui, glyph: &str, color: egui::Color32, m
             ui.colored_label(color, message);
         },
     );
-}
-
-pub(super) fn status_success_color() -> egui::Color32 {
-    crate::theme::Palette::light().status_success
 }
 
 pub(super) fn sanitize_file_stem(title: &str) -> String {

@@ -4,6 +4,9 @@
 
 Accepted
 
+Updated by [ADR 038](./038-bounded-analysis-and-replay-performance.md): count previews no longer read the
+histogram back synchronously.
+
 ## Context
 
 The existing preview path in `augur-gui` was still dominated by CPU-side frame synthesis and full

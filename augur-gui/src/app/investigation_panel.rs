@@ -6,6 +6,7 @@ use augur_plugin_api::{
 };
 
 use crate::{
+    help::{self, Topic},
     host_views::{HostViewProviderKey, ResolvedHostAction},
     inspection_3d::{
         Investigation3dFocusVolume, Investigation3dLayer, Investigation3dPoint,
@@ -16,6 +17,7 @@ use crate::{
         retain_rows_in_frame_span, row_key_for_row, AnalysisRoi, Investigation2dPoint,
         InvestigationLayerStyle, InvestigationLayout, InvestigationState,
     },
+    shortcuts::Shortcut,
     viewer_widget::{AppMode, ViewerOutput},
 };
 
@@ -404,6 +406,7 @@ impl CameraApp {
                 for (index, annotation) in annotations.iter().enumerate() {
                     let selected = selected_id == Some(annotation.id);
                     let p = crate::theme::palette_for_visuals(ui.visuals());
+                    let background = ui.painter().add(egui::Shape::Noop);
                     let row_response = ui
                         .push_id(("annotation_row", annotation.id), |ui| {
                             let row_rect = ui
@@ -483,8 +486,14 @@ impl CameraApp {
                         })
                         .inner;
                     if selected {
-                        ui.painter()
-                            .rect_filled(row_response.rect, 0.0, p.accent_weak);
+                        ui.painter().set(
+                            background,
+                            egui::Shape::rect_filled(
+                                row_response.rect,
+                                crate::theme::radius::R_1,
+                                p.accent_weak,
+                            ),
+                        );
                     }
                     if row_response.clicked() {
                         clicked_annotation = Some(annotation.id);
@@ -520,9 +529,9 @@ impl CameraApp {
                     .map(|run| format!(" \u{2014} {}, {}", run.range_label, run.window_label))
                     .unwrap_or_default();
                 (
-                    name,
+                    name.clone(),
                     crate::theme::Tone::Success,
-                    format!("Exact results from a deterministic analysis run{detail}."),
+                    format!("Complete results of the analysis \u{201C}{name}\u{201D}{detail}."),
                 )
             }
             // The worker also runs for the built-in hot-pixel detection.
@@ -542,7 +551,7 @@ impl CameraApp {
                     .size(11.0)
                     .color(crate::theme::palette_for_visuals(ui.visuals()).fg_2),
             );
-            crate::theme::chip(ui, &chip_text, tone);
+            crate::theme::chip(ui, &shorten(&chip_text, 24), tone);
         })
         .response
         .on_hover_text(hover);
@@ -606,12 +615,15 @@ impl CameraApp {
                 .count()
         });
         let layer_count_chip = format!("{visible_total}/{}", layer_ids.len());
-        crate::theme::collapse(
+        crate::theme::collapse_with(
             ui,
             "ws_layers",
             "Layers",
             true,
-            Some(&layer_count_chip),
+            |ui| {
+                help::button(ui, Topic::LAYERS);
+                crate::theme::collapse_count(ui, &layer_count_chip);
+            },
             |ui| {
                 if layer_ids.is_empty() {
                     ui.small("Layers appear with the first events.");
@@ -643,9 +655,7 @@ impl CameraApp {
             text: text.to_owned(),
         };
         let mut notices = Vec::new();
-        if let Some(text) = &self.last_error {
-            notices.push(error(ph::WARNING_OCTAGON, text));
-        }
+        // The last error of the camera or a file is in the footer of the viewer.
         // A plugin that failed to load is a broken capability, not a Plugin
         // Manager detail, so an ABI mismatch must not stay one window away.
         for text in &self.plugin_load_failures() {
@@ -744,6 +754,7 @@ impl CameraApp {
                         .show(ui, |ui| {
                             for notice in &notices {
                                 notice_row(ui, notice.glyph, notice.color, &notice.text);
+                                help::remedy_link(ui, &notice.text);
                             }
                         });
                 }
@@ -964,8 +975,14 @@ impl CameraApp {
         data.settings_locked = settings_locked;
         data.pipeline_stats = pipeline_stats;
         data.replay = self.viewer_replay_state();
-        data.analysis_warnings = self.analysis_output.warnings.clone();
-        data.analysis_notice = self.analysis_notice.clone();
+        // The analysis panel lists them when it is open.
+        if self.analysis_panel_open {
+            data.analysis_warnings.clear();
+            data.analysis_notice = None;
+        } else {
+            data.analysis_warnings = self.analysis_output.warnings.clone();
+            data.analysis_notice = self.analysis_notice.clone();
+        }
         data.config_dirty = self.config_dirty;
         data.acq_dirty = self.acq_dirty;
         data.replay_open_task_active = self.replay_open_task.is_some();
@@ -1005,8 +1022,8 @@ impl CameraApp {
         }
 
         if output.replay_last {
-            if let Some(path) = self.last_recording.clone() {
-                self.open_replay_path(path);
+            if let Some(report) = self.last_recording.clone() {
+                self.open_replay_path(report.path);
             }
         }
         if let Some(driver_id) = output.start_source {
@@ -1022,7 +1039,7 @@ impl CameraApp {
             self.start_recording();
         }
         if output.replay_toggle_pause {
-            self.set_replay_paused(!self.replay_paused);
+            self.toggle_replay();
         }
         if output.replay_restart {
             self.restart_replay();
@@ -1507,21 +1524,14 @@ impl CameraApp {
         ctx: &egui::Context,
         scene: &Investigation3dScene,
     ) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
+        let layout_1 = Shortcut::Layout2d.pressed(ctx);
+        let layout_2 = Shortcut::LayoutSplit.pressed(ctx);
+        let layout_3 = Shortcut::Layout3d.pressed(ctx);
+        let toggle_link = Shortcut::LinkRoi.pressed(ctx);
+        let focus_selection = Shortcut::FocusSelection.pressed(ctx);
+        if self.with_active_viewer_mut(|viewer| viewer.handle_edit_shortcuts(ctx)) {
+            ctx.request_repaint();
         }
-
-        let (layout_1, layout_2, layout_3, toggle_link, clear_selection, focus_selection) = ctx
-            .input_mut(|input| {
-                (
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Num1),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Num2),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Num3),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::L),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::F),
-                )
-            });
 
         if layout_1 {
             self.set_active_investigation_layout(ctx, InvestigationLayout::Preview2dOnly);
@@ -1543,13 +1553,6 @@ impl CameraApp {
             self.sync_active_analysis_roi();
             ctx.request_repaint();
         }
-        if clear_selection {
-            self.with_active_viewer_mut(|viewer| {
-                viewer.investigation.clear_selection();
-                viewer.investigation.hovered_row = None;
-            });
-            ctx.request_repaint();
-        }
         if focus_selection {
             let selected =
                 self.with_active_viewer(|viewer| viewer.investigation.primary_selection().cloned());
@@ -1563,5 +1566,13 @@ impl CameraApp {
                 }
             }
         }
+    }
+}
+
+/// `text` with an ellipsis when it is longer than `max` characters.
+fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}\u{2026}", text[..end].trim_end()),
+        None => text.to_owned(),
     }
 }

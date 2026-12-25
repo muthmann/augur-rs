@@ -1,11 +1,13 @@
 use std::{
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -14,9 +16,12 @@ use crossbeam_channel::{
 };
 
 use super::{
+    recorder::{already_exists_hint, count_chunk, SettingsLog},
+    refused_settings,
     stats::{record_source_loss, PipelineStatsInner, SourceLossPoll},
+    tally::StreamTally,
     telemetry::{record_applied_configuration, SensorMonitoringState},
-    CameraSettingsUpdate, BUF_SIZE,
+    CameraSettingsUpdate, PipelineWarning, BUF_SIZE,
 };
 use crate::{
     camera::{PacketStreamCamera, PacketStreamReader},
@@ -42,8 +47,8 @@ pub(super) const STOP_DRAIN_POOL_WAIT: Duration = Duration::from_millis(200);
 /// it must terminate on its own.
 pub(super) const STOP_DRAIN_DEADLINE: Duration = Duration::from_millis(500);
 /// Packet cap for the same reason. Comfortably above any reader's in-flight
-/// plus buffered transfer count (EVK4: 8 queued + 8 spare).
-pub(super) const STOP_DRAIN_MAX_PACKETS: u64 = 64;
+/// plus buffered transfer count (EVK4: 64 queued + 64 spare).
+pub(super) const STOP_DRAIN_MAX_PACKETS: u64 = 256;
 
 pub(super) type UsbBuffer = Box<[u8; BUF_SIZE]>;
 
@@ -82,7 +87,7 @@ pub(super) fn receive_preview_chunk(
 /// reconfiguration never pauses stream reads.
 pub(super) trait StreamWorker: Send {
     fn start(&mut self) -> std::result::Result<(), String>;
-    fn poll_control(&mut self, error_tx: &Sender<String>);
+    fn poll_control(&mut self, warning_tx: &Sender<PipelineWarning>);
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize>;
     /// Keeps the transport serviced while the loop has no buffer to read into.
     /// See [`PacketStreamReader::service`].
@@ -105,6 +110,8 @@ pub(super) struct InlineCameraWorker<C: PacketStreamCamera> {
     pub(super) tracked_settings_rx: Receiver<CameraSettingsUpdate>,
     pub(super) monitoring_state: Arc<Mutex<Option<SensorMonitoringState>>>,
     pub(super) configuration_generation_counter: Arc<AtomicU64>,
+    pub(super) settings_log: SettingsLog,
+    pub(super) stats: Arc<Mutex<PipelineStatsInner>>,
 }
 
 impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
@@ -118,14 +125,15 @@ impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
             .map_err(|e| format!("camera start_streaming failed: {e}"))
     }
 
-    fn poll_control(&mut self, error_tx: &Sender<String>) {
+    fn poll_control(&mut self, warning_tx: &Sender<PipelineWarning>) {
         while let Ok(update) = self.tracked_settings_rx.try_recv() {
             match self.camera.configure(&update.config) {
                 Ok(()) => {
-                    record_applied_configuration(self.monitoring_state.as_ref(), update.generation)
+                    record_applied_configuration(self.monitoring_state.as_ref(), update.generation);
+                    self.settings_log.record(&self.stats, &update.config);
                 }
                 Err(e) => {
-                    let _ = error_tx.try_send(format!("usb: runtime reconfigure failed: {e}"));
+                    let _ = warning_tx.try_send(refused_settings(&e));
                 }
             }
         }
@@ -137,9 +145,10 @@ impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
                         .fetch_add(1, Ordering::Relaxed)
                         .wrapping_add(1);
                     record_applied_configuration(self.monitoring_state.as_ref(), generation);
+                    self.settings_log.record(&self.stats, &config);
                 }
                 Err(e) => {
-                    let _ = error_tx.try_send(format!("usb: runtime reconfigure failed: {e}"));
+                    let _ = warning_tx.try_send(refused_settings(&e));
                 }
             }
         }
@@ -177,7 +186,7 @@ impl StreamWorker for SplitStreamWorker {
         Ok(())
     }
 
-    fn poll_control(&mut self, _error_tx: &Sender<String>) {}
+    fn poll_control(&mut self, _warning_tx: &Sender<PipelineWarning>) {}
 
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.reader.read_packet(buf)
@@ -202,6 +211,42 @@ pub(super) enum RawBufferWait {
     Disconnected,
 }
 
+/// Free raw buffers. Starts small and grows up to its limit when the writer
+/// falls behind, so a slow drive costs memory before it costs events.
+pub(super) struct RawBufferPool {
+    free: Receiver<UsbBuffer>,
+    allocated: usize,
+    limit: usize,
+}
+
+impl RawBufferPool {
+    pub(super) fn new(free: Receiver<UsbBuffer>, allocated: usize, limit: usize) -> Self {
+        Self {
+            free,
+            allocated,
+            limit,
+        }
+    }
+
+    fn try_take(&mut self) -> std::result::Result<UsbBuffer, TryRecvError> {
+        match self.free.try_recv() {
+            Err(TryRecvError::Empty) if self.allocated < self.limit => {
+                self.allocated += 1;
+                Ok(Box::new([0_u8; BUF_SIZE]))
+            }
+            taken => taken,
+        }
+    }
+
+    fn take_timeout(&mut self, wait: Duration) -> std::result::Result<UsbBuffer, RecvTimeoutError> {
+        match self.try_take() {
+            Ok(buffer) => Ok(buffer),
+            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+            Err(TryRecvError::Empty) => self.free.recv_timeout(wait),
+        }
+    }
+}
+
 /// Takes a free raw buffer, keeping the transport serviced while none is
 /// available.
 ///
@@ -215,9 +260,9 @@ pub(super) fn acquire_raw_buffer(
     worker: &mut dyn StreamWorker,
     stop: &AtomicBool,
     stats: &Mutex<PipelineStatsInner>,
-    pool_rx: &Receiver<UsbBuffer>,
+    pool: &mut RawBufferPool,
 ) -> RawBufferWait {
-    match pool_rx.try_recv() {
+    match pool.try_take() {
         Ok(buf) => return RawBufferWait::Buffer(buf),
         Err(TryRecvError::Disconnected) => return RawBufferWait::Disconnected,
         Err(TryRecvError::Empty) => {}
@@ -228,7 +273,7 @@ pub(super) fn acquire_raw_buffer(
         // Zero budget: reap and re-arm whatever the transport already
         // completed without blocking, then park on the pool for a slice.
         worker.service(Duration::ZERO);
-        match pool_rx.recv_timeout(POOL_WAIT_SERVICE_SLICE) {
+        match pool.take_timeout(POOL_WAIT_SERVICE_SLICE) {
             Ok(buf) => break RawBufferWait::Buffer(buf),
             Err(RecvTimeoutError::Disconnected) => break RawBufferWait::Disconnected,
             Err(RecvTimeoutError::Timeout) => {}
@@ -252,14 +297,14 @@ pub(super) fn acquire_raw_buffer(
 pub(super) fn drain_reader_after_stop(
     worker: &mut dyn StreamWorker,
     stats: &Mutex<PipelineStatsInner>,
-    pool_rx: &Receiver<UsbBuffer>,
+    pool: &mut RawBufferPool,
     pool_return_tx: &Sender<UsbBuffer>,
     disk_tx: &Sender<DiskChunk>,
 ) {
     let deadline = Instant::now() + STOP_DRAIN_DEADLINE;
     let mut drained = 0_u64;
     while drained < STOP_DRAIN_MAX_PACKETS && Instant::now() < deadline {
-        let Ok(mut buf) = pool_rx.recv_timeout(STOP_DRAIN_POOL_WAIT) else {
+        let Ok(mut buf) = pool.take_timeout(STOP_DRAIN_POOL_WAIT) else {
             return;
         };
         let taken = worker.take_buffered_packet(&mut buf[..]);
@@ -290,22 +335,24 @@ pub(super) fn run_stream_loop(
     worker: &mut dyn StreamWorker,
     stop: &AtomicBool,
     stats: &Mutex<PipelineStatsInner>,
+    warning_tx: &Sender<PipelineWarning>,
     error_tx: &Sender<String>,
-    pool_rx: &Receiver<UsbBuffer>,
+    pool: &mut RawBufferPool,
     pool_return_tx: &Sender<UsbBuffer>,
     preview_pool_rx: &Receiver<UsbBuffer>,
     preview_pool_return_tx: &Sender<UsbBuffer>,
     preview_tx: &Sender<PreviewChunk>,
     disk_tx: Option<&Sender<DiskChunk>>,
+    mut tally: Option<Box<dyn StreamTally>>,
 ) {
     let mut loss_poll = SourceLossPoll::new();
     while !stop.load(Ordering::Relaxed) {
-        worker.poll_control(error_tx);
+        worker.poll_control(warning_tx);
         if loss_poll.is_due() {
             record_source_loss(stats, worker.dropped_packets());
         }
 
-        let mut buf = match acquire_raw_buffer(worker, stop, stats, pool_rx) {
+        let mut buf = match acquire_raw_buffer(worker, stop, stats, pool) {
             RawBufferWait::Buffer(buf) => buf,
             RawBufferWait::Timeout => continue,
             RawBufferWait::Disconnected => break,
@@ -338,6 +385,7 @@ pub(super) fn run_stream_loop(
             let now = Instant::now();
             s.record_packet(now, len as u64, 0);
         }
+        count_chunk(&mut tally, &buf[..len], stats);
 
         if !preview_tx.is_full() {
             match preview_pool_rx.try_recv() {
@@ -419,7 +467,7 @@ pub(super) fn run_stream_loop(
     }
 
     if let Some(disk_tx) = disk_tx {
-        drain_reader_after_stop(worker, stats, pool_rx, pool_return_tx, disk_tx);
+        drain_reader_after_stop(worker, stats, pool, pool_return_tx, disk_tx);
     }
 }
 
@@ -452,7 +500,8 @@ pub(super) fn prepare_output_writer(
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(output_path)?;
+        .open(output_path)
+        .map_err(|err| already_exists_hint(output_path, err.into()))?;
     let mut writer = BufWriter::with_capacity(disk_writer_buffer_bytes.max(1), file);
     if write_evt3_header {
         write_evt3_header_lines(&mut writer, width, height, metadata)?;
@@ -472,6 +521,42 @@ pub(super) fn report_pipeline_error(
     worker: &str,
     message: String,
 ) {
+    // In this order: whoever sees the stop finds the reason.
     let _ = error_tx.try_send(format!("{worker}: {message}"));
     stop.store(true, Ordering::Relaxed);
+}
+
+/// Runs a worker of the pipeline. If it crashes, `report` gets the reason:
+/// otherwise the host would go on showing a recording that no longer grows.
+pub(super) fn spawn_worker(
+    work: impl FnOnce() + Send + 'static,
+    report: impl FnOnce(String) + Send + 'static,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        // The worker is gone afterwards, so nobody sees what it left half done.
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(work)) {
+            let reason = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown reason");
+            report(format!(
+                "stopped because of a bug in the program ({reason})"
+            ));
+            resume_unwind(panic);
+        }
+    })
+}
+
+/// [`spawn_worker`] for workers without which the stream cannot go on.
+pub(super) fn spawn_vital_worker(
+    name: &'static str,
+    error_tx: &Sender<String>,
+    stop: &Arc<AtomicBool>,
+    work: impl FnOnce() + Send + 'static,
+) -> thread::JoinHandle<()> {
+    let (error_tx, stop) = (error_tx.clone(), Arc::clone(stop));
+    spawn_worker(work, move |reason| {
+        report_pipeline_error(&error_tx, &stop, name, reason);
+    })
 }

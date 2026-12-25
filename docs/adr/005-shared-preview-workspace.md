@@ -4,6 +4,9 @@
 
 Accepted
 
+The 2D/3D layout and the 3D view were later defined by
+[ADR 016](./016-generic-investigation-workspace.md). The shared workspace state remains in force.
+
 ## Context
 
 `augur-gui` started with a single passive preview image plus toolbar-level side-panel toggles. The current UI now needs multiple coordinated preview surfaces and interaction modes:

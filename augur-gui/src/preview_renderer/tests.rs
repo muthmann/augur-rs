@@ -89,7 +89,12 @@ fn a_small_dispatch_is_still_flat() {
 ///
 /// Coverage is not lost: `create_shader_module` runs naga's validation,
 /// which is what these tests are checking and is backend-independent.
-fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+fn test_device() -> Option<(
+    std::sync::MutexGuard<'static, ()>,
+    wgpu::Device,
+    wgpu::Queue,
+)> {
+    let turn = super::uniforms::gpu_turn();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -97,7 +102,9 @@ fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .ok()?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    Some((turn, device, queue))
 }
 
 /// The linearization, executed rather than argued about. A wrong
@@ -109,7 +116,7 @@ fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 /// the bench reaches with five million.
 #[test]
 fn the_count_shader_reads_every_event_across_a_two_dimensional_grid() {
-    let Some((device, queue)) = test_device() else {
+    let Some((_turn, device, queue)) = test_device() else {
         eprintln!("no wgpu device available — skipping");
         return;
     };
@@ -265,7 +272,7 @@ fn the_count_shader_reads_every_event_across_a_two_dimensional_grid() {
 /// device — skipped, not failed, where no adapter exists.
 #[test]
 fn every_shader_still_compiles_on_a_real_device() {
-    let Some((device, _queue)) = test_device() else {
+    let Some((_turn, device, _queue)) = test_device() else {
         eprintln!("no wgpu device available — skipping shader validation");
         return;
     };
@@ -671,7 +678,8 @@ fn gpu_count_and_plane_paths_match_with_saturated_polarities_and_filtered_pixels
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+    let mut renderer =
+        super::WgpuPreviewRenderer::new(state.clone(), egui::Context::default()).unwrap();
     // Both polarities exceed u16 independently; signed magnitude must be zero.
     let mut frame = count_fixture(8, 4, 240_000, true);
     // A masked pixel is absent from both the retained events and CPU planes.
@@ -735,7 +743,8 @@ fn gpu_time_histograms_are_async_bounded_and_drop_reset_and_decay_completions() 
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+    let mut renderer =
+        super::WgpuPreviewRenderer::new(state.clone(), egui::Context::default()).unwrap();
     let frame = count_fixture(8, 4, 100, false);
     assert!(renderer
         .compute_histogram(&frame, PreviewMode::TimeSurface, 30_000, Full)
@@ -829,7 +838,8 @@ fn switching_count_uploads_preserves_the_gpu_time_surface() {
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+    let mut renderer =
+        super::WgpuPreviewRenderer::new(state.clone(), egui::Context::default()).unwrap();
     let frame = count_fixture(8, 4, 100, false);
     let mut perf = crate::preview_perf::PreviewPerfStats::default();
     renderer
@@ -874,7 +884,8 @@ fn optional_gpu_timestamps_complete_without_a_gui_wait() {
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+    let mut renderer =
+        super::WgpuPreviewRenderer::new(state.clone(), egui::Context::default()).unwrap();
     let supported = renderer.gpu_timer.lock().unwrap().is_some();
     renderer.gpu_timing_enabled = true;
     let frame = count_fixture(8, 4, 20, false);
@@ -911,7 +922,8 @@ fn count_upload_performance_comparison() {
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+    let mut renderer =
+        super::WgpuPreviewRenderer::new(state.clone(), egui::Context::default()).unwrap();
     let mode = PreviewMode::Intensity(Colormap::Grays);
     let mut perf = crate::preview_perf::PreviewPerfStats::default();
     for (label, count, concentrated) in [
@@ -973,7 +985,8 @@ fn histogram_readback_performance_comparison() {
         eprintln!("no GPU adapter; skipped");
         return;
     };
-    let mut renderer = super::WgpuPreviewRenderer::new(state, egui::Context::default()).unwrap();
+    let mut renderer =
+        super::WgpuPreviewRenderer::new(state.clone(), egui::Context::default()).unwrap();
     let module = renderer
         .device()
         .create_shader_module(wgpu::ShaderModuleDescriptor {
