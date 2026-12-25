@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "augur-cli"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "augur-core",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "augur-core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "augur-event-types",
  "crossbeam-channel",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "augur-event-types"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "bytemuck",
  "serde",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "augur-gui"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "augur-core",
  "augur-event-types",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "augur-plugin-api"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "augur-event-types",
  "serde",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "augur-prophesee"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "augur-core",
  "libc",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "augur-runtime"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "augur-core",
  "augur-event-types",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "augur-update"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "semver",
  "serde",
