@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.2.0](https://github.com/muthmann/augur-rs/compare/v3.1.0...v3.2.0) (2026-12-25)
+
+
+### Features
+
+* ✨ safer recordings, built-in help, and fixes for Windows and Linux ([937251c](https://github.com/muthmann/augur-rs/commit/937251cb828545b32329e30f87455396921404de))
+* ✨ safer recordings, built-in help, and fixes for Windows and Linux ([8ec2729](https://github.com/muthmann/augur-rs/commit/8ec272980d285f1ea04670a380a6a4928d7ad7ba))
+
 ## [3.1.0](https://github.com/muthmann/augur-rs/compare/v3.0.0...v3.1.0) (2026-12-25)
 
 
