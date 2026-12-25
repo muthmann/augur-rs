@@ -57,6 +57,7 @@ token_env = "AUGUR_PLUGIN_GITHUB_TOKEN"
 | `version` | yes | Semantic version used for compatibility information and update comparison. |
 | `min_augur_version` | no | Oldest compatible Augur release. The runtime rejects a newer requirement before opening the library. |
 | `description` | no | One-line summary shown by the host. |
+| `help` | no | How to use the plugin, as Markdown. The host shows it behind the `?` on the plugin's card. |
 | `domain` | no | Category tag; the manager displays `-` when omitted. |
 | `library` | no | Library file or base name. If omitted or unresolved, the loader auto-discovers exactly one library with the current platform extension. |
 | `host_commands` | no | Closed allowlist of host-operation verbs: `start_recording`, `stop_recording`, `apply_camera_configuration`, `restore_camera_configuration`, and `add_to_pixel_mask`. The default is empty. GUI consent and execution checks still apply. |
@@ -77,7 +78,7 @@ At startup or rescan, `PluginManager::scan_and_load`:
 5. validates `PluginVTable::vtable_size`, `PluginVTable::abi_version`, and the optional `PluginControlVTable`; and
 6. creates one runtime-owned instance and caches its declarative metadata.
 
-Each `DynPlugin` owns its instance and dynamic library. In the GUI, the `LiveAnalysisWorker` owns the `PluginManager`; the GUI sends lifecycle, enablement, settings, and action commands and receives descriptors and result snapshots. There is no separate `UiMirror`, `PluginRuntimeRole`, or `LivePluginStateSnapshot`. Offline analysis creates separate instances for its own deterministic run.
+Each `DynPlugin` owns its instance and dynamic library. In the GUI, the `LiveAnalysisWorker` owns the `PluginManager`; the GUI sends lifecycle, enablement, settings, and action commands and receives descriptors and result snapshots. The GUI has no plugin instance of its own. Offline analysis creates separate instances for its own deterministic run.
 
 `ManagedPlugin` owns the `enabled` flag. Newly discovered plugins start disabled; a successful rescan preserves enablement by plugin directory. Disabling sends `PluginDiscontinuity::Disabled` without destroying the instance. Unload disables and drops it. Reload replaces the instance and preserves the previous enabled state only when the new library loads successfully.
 

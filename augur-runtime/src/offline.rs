@@ -407,9 +407,18 @@ fn run_offline_analysis_with_plugin_manager(
 
     let host_snapshots =
         collect_live_host_snapshots(&plugin_manager, &mut HostSnapshotCache::default());
+    let record = run_record(
+        &options,
+        &plugin_manager,
+        (t_start_us, last_event_ts_us.saturating_add(1)),
+        acq_time_us,
+        processed_windows,
+        &warnings,
+    )?;
     export_outputs(
         &mut plugin_manager,
         &options.output_dir,
+        &record,
         options.stop.as_ref(),
     )
     .map(|exported_files| OfflineAnalysisSummary {
@@ -419,6 +428,81 @@ fn run_offline_analysis_with_plugin_manager(
         warnings,
         raw_read_stats: input.raw_read_stats(),
     })
+}
+
+/// Name of the file in every output folder that says how the results came about.
+pub const RUN_RECORD_FILE: &str = "analysis.toml";
+
+/// The configuration of a finished run, with everything that was a default
+/// spelled out: `augur analyze <input> --config analysis.toml` repeats it. The
+/// `[run]` table is for people and ignored when the file is read again.
+fn run_record(
+    options: &OfflineAnalysisOptions,
+    plugin_manager: &PluginManager,
+    (start_us, end_us): (u64, u64),
+    acq_time_us: u64,
+    processed_windows: u64,
+    warnings: &[AnalysisWarning],
+) -> Result<String, String> {
+    let integer = |value: u64| {
+        i64::try_from(value)
+            .map(toml::Value::Integer)
+            .map_err(|_| format!("{value} is too large for {RUN_RECORD_FILE}"))
+    };
+    let mut plugins = toml::Table::new();
+    let mut versions = toml::Table::new();
+    for record in plugin_manager.records() {
+        let id = record.plugin().and_then(|plugin| plugin.id());
+        let settings = id
+            .and_then(|id| options.config.plugins.get(id))
+            .or_else(|| options.config.plugins.get(record.name()))
+            .filter(|_| record.enabled())
+            .map(OfflinePluginConfig::setting_values)
+            .unwrap_or_default();
+        let mut entry = toml::Table::new();
+        entry.insert("enabled".into(), record.enabled().into());
+        if !settings.is_empty() {
+            entry.insert(
+                "settings".into(),
+                toml::Value::Table(settings.into_iter().collect()),
+            );
+        }
+        plugins.insert(record.name().to_owned(), entry.into());
+        if record.enabled() {
+            versions.insert(record.name().to_owned(), record.version().into());
+        }
+    }
+
+    let input =
+        fs::canonicalize(&options.input_path).unwrap_or_else(|_| options.input_path.clone());
+    let mut run = toml::Table::new();
+    run.insert("input".into(), input.display().to_string().into());
+    if let Some(name) = &options.session_id {
+        run.insert("name".into(), name.clone().into());
+    }
+    run.insert("augur_version".into(), env!("CARGO_PKG_VERSION").into());
+    run.insert("windows".into(), integer(processed_windows)?);
+    run.insert("plugin_versions".into(), versions.into());
+    if !warnings.is_empty() {
+        let warnings = warnings
+            .iter()
+            .map(|warning| format!("{}: {}", warning.source, warning.message).into())
+            .collect();
+        run.insert("warnings".into(), toml::Value::Array(warnings));
+    }
+
+    let mut document = toml::Table::new();
+    document.insert("t_start_us".into(), integer(start_us)?);
+    document.insert("t_end_us".into(), integer(end_us)?);
+    document.insert("acq_time_us".into(), integer(acq_time_us)?);
+    document.insert("run".into(), run.into());
+    document.insert("plugins".into(), plugins.into());
+    let text = toml::to_string_pretty(&document)
+        .map_err(|err| format!("describing the analysis failed: {err}"))?;
+    Ok(format!(
+        "# How the results in this folder were computed. Repeat the analysis with:\n\
+         #   augur analyze <recording> --config {RUN_RECORD_FILE} --out <new folder>\n\n{text}"
+    ))
 }
 
 fn apply_offline_plugin_config(
@@ -505,6 +589,7 @@ fn publish_stream_metadata(
 fn export_outputs(
     plugin_manager: &mut PluginManager,
     output_dir: &Path,
+    record: &str,
     stop: Option<&Arc<AtomicBool>>,
 ) -> Result<Vec<PathBuf>, String> {
     if output_dir.exists() {
@@ -526,7 +611,9 @@ fn export_outputs(
     fs::create_dir_all(&tmp_dir)
         .map_err(|err| format!("creating {} failed: {err}", tmp_dir.display()))?;
 
-    let export_result = export_outputs_to_tmp(plugin_manager, &tmp_dir, stop);
+    let export_result = fs::write(tmp_dir.join(RUN_RECORD_FILE), record)
+        .map_err(|err| format!("writing {RUN_RECORD_FILE} failed: {err}"))
+        .and_then(|()| export_outputs_to_tmp(plugin_manager, &tmp_dir, stop));
     match export_result {
         Ok(exported_files) => {
             fs::rename(&tmp_dir, output_dir).map_err(|err| {
@@ -877,6 +964,14 @@ mod tests {
         assert_eq!(summary.processed_windows, 3);
         assert_eq!(summary.raw_read_stats.unwrap().decoded_bytes, payload_len);
         assert!(summary.exported_files.is_empty());
+
+        // The folder says how to repeat the run, also without other results.
+        let record = OfflineAnalysisConfig::from_toml_file(&root.join("out/analysis.toml"));
+        let record = record.unwrap();
+        assert_eq!(
+            (record.t_start_us, record.t_end_us, record.acq_time_us),
+            (Some(12), Some(20), Some(3))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1177,6 +1272,7 @@ mod tests {
             let paths = export_outputs(
                 &mut manager,
                 &root.join(if optimized { "forward" } else { "reference" }),
+                "",
                 None,
             )
             .unwrap();

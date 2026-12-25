@@ -11,12 +11,12 @@ use std::{
 use anyhow::{Context, Result};
 use augur_core::{
     camera::{
-        BiasParameterSpec, BiasReadback, CameraDriverRegistry, CameraParameterValue, CameraStream,
-        OpenedCamera,
+        BiasParameterSpec, BiasReadback, CameraCapabilities, CameraDriverRegistry,
+        CameraParameterValue, CameraStream, OpenedCamera,
     },
     config::{CameraConfig, RoiConfig},
     metadata::{RecordingAnnotations, RecordingMetadata},
-    pipeline::PipelineOptions,
+    pipeline::{free_space, seconds_until_full, sync_to_drive, PipelineOptions},
 };
 use augur_runtime::{
     default_plugins_dir, run_offline_analysis, OfflineAnalysisConfig, OfflineAnalysisOptions,
@@ -39,44 +39,69 @@ struct Cli {
 enum Command {
     /// List registered camera drivers and detected devices.
     Devices {
+        /// Load camera plugins from this folder instead of ~/.augur/plugins
         #[arg(long)]
         plugins_dir: Option<PathBuf>,
     },
+    /// Open a camera and print its identity, settings, and sensor readback.
+    ///
+    /// Does not write any settings to the camera.
     Status {
+        /// Settings file to show; without it, the defaults of the camera
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Load camera plugins from this folder instead of ~/.augur/plugins
         #[arg(long)]
         plugins_dir: Option<PathBuf>,
+        /// Camera driver, as listed by `augur devices`
         #[arg(long)]
         driver: Option<String>,
+        /// Device ID, as listed by `augur devices`
         #[arg(long)]
         device: Option<String>,
     },
+    /// Record a camera to a file, with its settings in a .toml file next to it.
+    ///
+    /// Runs until Ctrl+C, the end of the source, or --duration-s.
     Record {
+        /// Recording to write: .raw, or .es / .dat for decoded event sources
         output: PathBuf,
+        /// Settings file to apply; without it, the defaults of the camera
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Load camera plugins from this folder instead of ~/.augur/plugins
         #[arg(long)]
         plugins_dir: Option<PathBuf>,
+        /// Camera driver, as listed by `augur devices`
         #[arg(long)]
         driver: Option<String>,
+        /// Device ID, as listed by `augur devices`
         #[arg(long)]
         device: Option<String>,
+        /// Stop after this many seconds
         #[arg(long)]
         duration_s: Option<u64>,
+        /// Lab or notebook reference stored with the recording
         #[arg(long)]
         experiment_id: Option<String>,
+        /// Person stored with the recording as its operator
         #[arg(long)]
         operator: Option<String>,
+        /// Notes stored with the recording
         #[arg(long)]
         notes: Option<String>,
     },
+    /// Run the enabled plugins over a whole recording and export their results.
     Analyze {
+        /// Recording to analyze
         input: PathBuf,
+        /// Analysis settings: time range, frame length, plugins
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Folder for the results; must not exist yet
         #[arg(long)]
         out: PathBuf,
+        /// Load plugins from this folder instead of ~/.augur/plugins
         #[arg(long)]
         plugins_dir: Option<PathBuf>,
         /// Analyze from this timestamp [us] (overrides the config file)
@@ -86,12 +111,14 @@ enum Command {
         #[arg(long)]
         t_end_us: Option<u64>,
     },
+    /// Show or edit a camera settings file.
     Config {
         #[command(subcommand)]
         cmd: ConfigCommand,
     },
     /// Inspect and update installed analysis plugins.
     Plugins {
+        /// Work with this folder instead of ~/.augur/plugins
         #[arg(long)]
         plugins_dir: Option<PathBuf>,
         #[command(subcommand)]
@@ -111,27 +138,44 @@ enum Command {
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommand {
+    /// Print a settings file, or the defaults of the built-in camera.
     Show {
+        /// Settings file to print
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Set a bias, as an offset from the factory value of the sensor.
     SetBias {
+        /// Bias to set: diff_on, diff_off, fo, hpf, or refr for the EVK4
         key: String,
+        /// Offset from the factory value, such as 20 or -20
+        #[arg(allow_negative_numbers = true)]
         value: i32,
+        /// Settings file to change [default: augur.toml in this folder]
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Set the region of the sensor that is read out.
     SetRoi {
+        /// Left edge in pixels
         x: u16,
+        /// Top edge in pixels
         y: u16,
+        /// Width in pixels
         width: u16,
+        /// Height in pixels
         height: u16,
+        /// Settings file to change [default: augur.toml in this folder]
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Add a pixel to the list of masked (ignored) pixels.
     SetMask {
+        /// Column of the pixel
         x: u16,
+        /// Row of the pixel
         y: u16,
+        /// Settings file to change [default: augur.toml in this folder]
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -151,6 +195,7 @@ enum PluginsCommand {
     /// Download and install plugins by the name `available` shows.
     #[cfg(feature = "self-update")]
     Install {
+        /// Names as shown by `augur plugins available`
         #[arg(required_unless_present = "from")]
         names: Vec<String>,
         /// Install from this GitHub repository (link or owner/name). Names can
@@ -794,11 +839,12 @@ fn status(
     driver: Option<String>,
     device: Option<String>,
 ) -> Result<()> {
-    let file_config = read_given_config(config_path.as_deref())?;
+    require_config_file(config_path.as_deref())?;
     let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
     let mut camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
     let info = camera.device_info().clone();
     let caps = camera.capabilities().clone();
+    let file_config = read_given_config(config_path.as_deref(), &caps)?;
 
     println!(
         "[{} / {}] (driver: {})",
@@ -903,10 +949,10 @@ fn record(
     duration_s: Option<u64>,
     annotations: RecordingAnnotations,
 ) -> Result<()> {
-    let file_config = read_given_config(config_path.as_deref())?;
+    require_config_file(config_path.as_deref())?;
     let (registry, _manager) = camera_registry_with_plugins(plugins_dir)?;
     let camera = open_camera(&registry, driver.as_deref(), device.as_deref())?;
-    let cfg = match file_config {
+    let cfg = match read_given_config(config_path.as_deref(), camera.capabilities())? {
         Some(config) => config,
         None => CameraConfig::for_capabilities(camera.capabilities()),
     };
@@ -962,11 +1008,15 @@ fn record(
     }
 
     let start = Instant::now();
-    let mut fatal_error = None;
+    let mut failure = None;
+    let mut drive_warned = false;
     while running.load(Ordering::Relaxed) && !controller.is_stopped() {
         thread::sleep(Duration::from_secs(1));
+        while let Some(warning) = controller.try_recv_warning() {
+            eprintln!("WARNING: {warning}");
+        }
         if let Some(err) = controller.try_recv_error() {
-            fatal_error = Some(err);
+            failure = Some(err);
             break;
         }
         if controller.is_stopped() {
@@ -975,14 +1025,20 @@ fn record(
 
         let stats = controller.stats_snapshot();
         println!(
-            "  {:.1} Mev/s | {:.1} MB/s | {} elapsed | {:.2} GB written | writer p95/p99 {:.3}/{:.3} ms",
+            "  {:.1} Mev/s | {:.1} MB/s | {} elapsed | {} written | writer p95/p99 {:.3}/{:.3} ms",
             stats.mev_per_s,
             stats.mb_per_s,
             fmt_elapsed(stats.elapsed_s),
-            stats.bytes_total as f64 / (1024.0 * 1024.0 * 1024.0),
+            fmt_bytes(stats.bytes_total),
             stats.disk_write_p95_us as f64 / 1_000.0,
             stats.disk_write_p99_us as f64 / 1_000.0,
         );
+        if !drive_warned {
+            if let Some(warning) = drive_space_warning(&output, stats.mb_per_s) {
+                eprintln!("WARNING: {warning}");
+                drive_warned = true;
+            }
+        }
 
         if let Some(max_s) = duration_s {
             if start.elapsed().as_secs() >= max_s {
@@ -992,31 +1048,62 @@ fn record(
     }
 
     let shutdown_started = Instant::now();
-    let final_stats = controller
-        .shutdown_with_stats()
-        .context("pipeline shutdown failed")?;
+    let (stats, stopped) = controller.shutdown_with_report();
+    // After a failed write some of the counted events are not in the file.
+    let (bytes, counted) = if stats.recording_closed {
+        (stats.bytes_total, "events")
+    } else {
+        let in_file = std::fs::metadata(&output).map_or(0, |file| file.len());
+        (in_file, "events received, not all of them are in the file")
+    };
     println!(
-        "Final: {} bytes | disk queue high-water {} | pool starvation {} (max {:.3} ms) | writer p95/p99 {:.3}/{:.3} ms | stop drain {} packets | shutdown {:.3} ms",
-        final_stats.bytes_total,
-        final_stats.disk_queue_high_water,
-        final_stats.raw_pool_starvation_events,
-        final_stats.raw_pool_starvation_max_us as f64 / 1_000.0,
-        final_stats.disk_write_p95_us as f64 / 1_000.0,
-        final_stats.disk_write_p99_us as f64 / 1_000.0,
-        final_stats.stop_drain_packets,
+        "Final: {} {counted} | {bytes} bytes | disk queue high-water {} | pool starvation {} (max {:.3} ms) | writer p95/p99 {:.3}/{:.3} ms | stop drain {} packets | shutdown {:.3} ms",
+        stats.events_total,
+        stats.disk_queue_high_water,
+        stats.raw_pool_starvation_events,
+        stats.raw_pool_starvation_max_us as f64 / 1_000.0,
+        stats.disk_write_p95_us as f64 / 1_000.0,
+        stats.disk_write_p99_us as f64 / 1_000.0,
+        stats.stop_drain_packets,
         shutdown_started.elapsed().as_secs_f64() * 1_000.0,
     );
-    if let Some(err) = fatal_error {
-        anyhow::bail!("pipeline failed: {err}");
-    }
-    for warning in final_stats.recording_warnings() {
+    for warning in stats.recording_warnings() {
         eprintln!("WARNING: {warning}");
     }
-    if !final_stats.recording_may_have_gaps() {
-        println!("No host buffer starvation observed.");
+    // Until here the last seconds may exist only in the memory of the computer.
+    let on_drive = sync_to_drive(&output)
+        .with_context(|| format!("the drive did not confirm {}", output.display()));
+    if let Some(err) = failure {
+        anyhow::bail!("pipeline failed: {err}");
+    }
+    stopped.context("pipeline shutdown failed")?;
+    on_drive?;
+    if !stats.recording_may_have_gaps() {
+        println!("No gaps detected.");
     }
     println!("Stopped.");
     Ok(())
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes < 1_000_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    } else {
+        format!("{:.2} GB", bytes as f64 / 1e9)
+    }
+}
+
+/// Says so when the drive fills up within ten minutes at the current rate.
+fn drive_space_warning(output: &Path, mb_per_s: f64) -> Option<String> {
+    let free = free_space(output)?;
+    let seconds = seconds_until_full(free, mb_per_s)?;
+    (seconds < 600.0).then(|| {
+        format!(
+            "{} are free on the drive, enough for about {} at the current rate.",
+            fmt_bytes(free),
+            fmt_elapsed(seconds)
+        )
+    })
 }
 
 fn analyze(
@@ -1077,7 +1164,7 @@ fn analyze(
         eprintln!("WARNING [{}] {}", warning.source, warning.message);
     }
     println!(
-        "Done. Processed {} window(s), exported {} file(s).",
+        "Done. Windows: {}. Result files: {}.",
         summary.processed_windows,
         summary.exported_files.len()
     );
@@ -1154,21 +1241,45 @@ fn load_config(path: Option<&Path>) -> Result<CameraConfig> {
     }
 }
 
-/// The settings of a `--config` argument. A path that does not exist is an
-/// error: recording with other settings than the ones asked for is worse than
-/// not recording.
-fn read_given_config(path: Option<&Path>) -> Result<Option<CameraConfig>> {
-    path.map(|path| {
-        CameraConfig::load_from_path(path)
-            .with_context(|| format!("failed reading config {}", path.display()))
-    })
-    .transpose()
+/// A `--config` path that does not exist is an error: recording with other
+/// settings than the ones asked for is worse than not recording. Checked before
+/// the camera is opened.
+fn require_config_file(path: Option<&Path>) -> Result<()> {
+    match path {
+        Some(path) if !path.is_file() => {
+            anyhow::bail!("config file {} does not exist", path.display())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The settings of a `--config` argument, completed for the opened camera.
+fn read_given_config(
+    path: Option<&Path>,
+    camera: &CameraCapabilities,
+) -> Result<Option<CameraConfig>> {
+    path.map(|path| read_config(path, camera)).transpose()
+}
+
+fn read_config(path: &Path, camera: &CameraCapabilities) -> Result<CameraConfig> {
+    let (config, completed) = CameraConfig::load_for_camera(path, camera)
+        .with_context(|| format!("failed reading config {}", path.display()))?;
+    if !completed.is_empty() {
+        eprintln!(
+            "{} has no {}; using the values of the camera ({}x{}).",
+            path.display(),
+            completed.join(", "),
+            config.global.sensor_width,
+            config.global.sensor_height
+        );
+    }
+    Ok(config)
 }
 
 /// The settings in `path`, or those a new file starts with.
 fn load_or_create_config(path: &Path) -> Result<CameraConfig> {
     if path.exists() {
-        CameraConfig::load_from_path(path).context("failed reading config TOML")
+        read_config(path, &default_camera_registry().default_capabilities())
     } else {
         Ok(new_config())
     }
@@ -1234,9 +1345,39 @@ mod tests {
     }
 
     #[test]
+    fn a_bias_can_be_negative() {
+        let cli = Cli::try_parse_from(["augur", "config", "set-bias", "diff_on", "-20"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Command::Config {
+                cmd: ConfigCommand::SetBias { value: -20, .. }
+            }
+        ));
+    }
+
+    #[test]
     fn a_mistyped_config_path_is_an_error() {
-        assert!(read_given_config(None).unwrap().is_none());
-        assert!(read_given_config(Some(Path::new("/nonexistent/augur.toml"))).is_err());
+        assert!(require_config_file(None).is_ok());
+        assert!(require_config_file(Some(Path::new("/nonexistent/augur.toml"))).is_err());
+    }
+
+    #[test]
+    fn every_command_and_argument_has_a_help_text() {
+        fn check(command: &clap::Command, path: &str) {
+            for argument in command.get_arguments() {
+                assert!(
+                    argument.get_help().is_some(),
+                    "{path} {} has no help text",
+                    argument.get_id()
+                );
+            }
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                assert!(sub.get_about().is_some(), "{path} has no help text");
+                check(sub, &path);
+            }
+        }
+        check(&<Cli as clap::CommandFactory>::command(), "augur");
     }
 
     #[test]

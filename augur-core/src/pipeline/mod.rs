@@ -1,5 +1,4 @@
 use std::{
-    io::Write,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,31 +18,42 @@ use crate::{
     config::{CameraConfig, GlobalSettingsConfig},
     formats::DecodedEventWriter,
     metadata::{RecordingMetadata, RecordingSidecar},
+    priority::{raise_this_busy_thread, raise_this_thread},
     CameraError, Result,
 };
 
 mod decoder;
 mod event_source;
+mod keep_awake;
+mod recorder;
+#[cfg(test)]
+mod recording_safety_tests;
 mod stats;
 mod stream_loop;
+mod tally;
 mod telemetry;
 #[cfg(test)]
 mod tests;
 
 pub use decoder::{
     accumulate_compact_analysis_frame, accumulate_compact_frame, EventBatchReader,
-    Evt3CorePreviewDecoder, PreviewDecoder, PreviewFrame, PREVIEW_HISTOGRAM_BINS,
+    Evt3CorePreviewDecoder, PreviewDecoder, PreviewFrame, PreviewJump, PREVIEW_HISTOGRAM_BINS,
 };
 pub use event_source::{CursorDrainError, LiveEventFrameBatch, LiveEventSource};
+pub(crate) use recorder::WrittenBatch;
+pub use recorder::{free_space, seconds_until_full, sync_to_drive};
 pub use stats::{PipelineStatsSnapshot, SensorTelemetrySnapshot};
+pub use tally::{StreamTally, TallyDelta};
 pub use telemetry::{sensor_telemetry_path, SensorMonitoringSnapshot, SensorTelemetryOptions};
 
-use decoder::PreviewAccumulator;
+use decoder::{PreviewAccumulator, PreviewGate};
+use keep_awake::KeepAwake;
+use recorder::{already_exists_hint, run_raw_writer, DecodedRecorder, DriveSync, SettingsLog};
 use stats::{pipeline_stats_snapshot, record_source_loss, PipelineStatsInner, SourceLossPoll};
 use stream_loop::{
     prepare_output_writer, receive_preview_chunk, recording_config_path, report_pipeline_error,
-    run_stream_loop, DiskChunk, InlineCameraWorker, PreviewChunk, SplitStreamWorker, StreamWorker,
-    UsbBuffer,
+    run_stream_loop, spawn_vital_worker, spawn_worker, DiskChunk, InlineCameraWorker, PreviewChunk,
+    RawBufferPool, SplitStreamWorker, StreamWorker, UsbBuffer,
 };
 use telemetry::{
     poll_sensor_monitoring, poll_sensor_monitoring_with, poll_sensor_telemetry,
@@ -56,9 +66,12 @@ pub const BUF_SIZE: usize = 65_536;
 // The pool + disk queue bound the bytes that can sit between the USB reader
 // and the disk writer. This budget is what rides out disk-write hiccups: once
 // the pool is empty the USB thread stops reading and the camera FIFO
-// overflows, which shows up as a hard gap in the recording. 256 x 64 KiB
-// = 16 MiB, roughly 80 ms of headroom at EVK4 peak ingress (~200 MB/s).
-pub const RAW_BUFFER_POOL_CAPACITY: usize = 256;
+// overflows, which shows up as a hard gap in the recording. 2048 x 64 KiB
+// = 128 MiB, roughly 600 ms of headroom at EVK4 peak ingress (~200 MB/s).
+// Consumer drives do pause that long. Only the first buffers are allocated up
+// front, the others when a drive falls behind.
+pub const RAW_BUFFER_POOL_CAPACITY: usize = 2_048;
+const INITIAL_RAW_BUFFERS: usize = 256;
 pub const DISK_QUEUE_CAPACITY: usize = RAW_BUFFER_POOL_CAPACITY;
 pub const PREVIEW_PACKET_POOL_CAPACITY: usize = 4;
 pub const PREVIEW_PACKET_QUEUE_CAPACITY: usize = 4;
@@ -101,6 +114,11 @@ pub struct PipelineOptions {
     pub disk_writer_buffer_bytes: usize,
     pub event_ring_capacity_events: usize,
     pub plugin_event_history: bool,
+    /// Set when a replay does not start at the beginning.
+    pub preview_jump: Option<PreviewJump>,
+    /// Whether images carry their events from the first one on. Can be changed
+    /// later with [`PipelineController::raw_events_needed`].
+    pub raw_events: bool,
     pub sensor_telemetry: Option<SensorTelemetryOptions>,
     pub metadata: Option<RecordingMetadata>,
 }
@@ -115,6 +133,8 @@ impl PipelineOptions {
             disk_writer_buffer_bytes: DEFAULT_DISK_WRITER_BUFFER_BYTES,
             event_ring_capacity_events: DEFAULT_EVENT_RING_CAPACITY_EVENTS,
             plugin_event_history: false,
+            preview_jump: None,
+            raw_events: false,
             sensor_telemetry: None,
             metadata: None,
         }
@@ -139,6 +159,8 @@ impl PipelineOptions {
             disk_writer_buffer_bytes: DEFAULT_DISK_WRITER_BUFFER_BYTES,
             event_ring_capacity_events: DEFAULT_EVENT_RING_CAPACITY_EVENTS,
             plugin_event_history: false,
+            preview_jump: None,
+            raw_events: false,
             sensor_telemetry: None,
             metadata: None,
         }
@@ -167,14 +189,50 @@ pub struct PipelineController {
     pub event_source: LiveEventSource,
     pub plugin_event_cursor: Option<CursorId>,
     error_rx: Receiver<String>,
+    warning_rx: Receiver<PipelineWarning>,
     stop: Arc<AtomicBool>,
     preview_shutdown_tx: Sender<()>,
+    preview_gate: PreviewGate,
     stats: Arc<Mutex<PipelineStatsInner>>,
     sensor_monitoring: Arc<Mutex<Option<SensorMonitoringState>>>,
     sensor_telemetry: Arc<Mutex<SensorTelemetrySnapshot>>,
     recording_sidecar: Option<RecordingSidecarState>,
+    settings_log: SettingsLog,
+    _keep_awake: Option<KeepAwake>,
+    _drive_sync: Option<DriveSync>,
     threads: Vec<thread::JoinHandle<()>>,
     sensor_telemetry_thread: Option<thread::JoinHandle<()>>,
+}
+
+/// A problem that does not end the stream. A recording continues after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineWarning {
+    /// The camera did not take new settings and keeps the previous ones.
+    SettingsRefused(String),
+    /// The picture ended early. The file does not depend on it.
+    PreviewStopped(String),
+    /// The drive took the data, and reported later that it could not store it.
+    DriveFailed(String),
+}
+
+impl std::fmt::Display for PipelineWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SettingsRefused(reason) => write!(
+                f,
+                "The camera refused the new settings and keeps the previous ones: {reason}"
+            ),
+            Self::PreviewStopped(reason) => write!(
+                f,
+                "The preview stopped. The recording continues without it: {reason}"
+            ),
+            Self::DriveFailed(reason) => write!(
+                f,
+                "The drive could not store a part of the recording. Record to another drive: \
+                 {reason}"
+            ),
+        }
+    }
 }
 
 struct RecordingSidecarState {
@@ -226,14 +284,48 @@ impl PipelineController {
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.preview_shutdown_tx.try_send(());
+        // Nobody waits for an image any more.
+        self.preview_gate.run();
     }
 
     pub fn try_recv_error(&self) -> Option<String> {
         self.error_rx.try_recv().ok()
     }
 
+    /// Problems that do not end the stream, such as a setting that the camera
+    /// refused. A recording continues after them.
+    pub fn try_recv_warning(&self) -> Option<PipelineWarning> {
+        self.warning_rx.try_recv().ok()
+    }
+
+    /// The source has ended or a stop was requested. Images may still be on
+    /// their way; see [`Self::is_finished`].
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Nothing more will come: every worker has ended and the last image was
+    /// taken.
+    pub fn is_finished(&self) -> bool {
+        self.is_stopped()
+            && self.threads.iter().all(thread::JoinHandle::is_finished)
+            && self.frame_rx.is_empty()
+    }
+
+    /// Continue to the image that a jump asks for.
+    pub fn jump_preview(&self, jump: PreviewJump) {
+        self.preview_gate.jump(jump);
+    }
+
+    /// Send no further image until [`Self::resume_preview`]. Nothing is lost:
+    /// a replay waits in between. Not for live cameras.
+    pub fn hold_preview(&self) {
+        self.preview_gate.wait();
+    }
+
+    /// Continue after [`Self::hold_preview`] or after a jump that waits.
+    pub fn resume_preview(&self) {
+        self.preview_gate.run();
     }
 
     pub fn shutdown(self) -> Result<()> {
@@ -242,7 +334,18 @@ impl PipelineController {
 
     /// Stop and join all workers, then return counters including the final
     /// transfer drain and writer flush. Errors retain the shutdown contract.
-    pub fn shutdown_with_stats(mut self) -> Result<PipelineStatsSnapshot> {
+    pub fn shutdown_with_stats(self) -> Result<PipelineStatsSnapshot> {
+        let (stats, result) = self.shutdown_with_report();
+        result.map(|()| stats)
+    }
+
+    /// Like [`Self::shutdown_with_stats`], but the counters are there after a
+    /// failure too: they say how much of the recording was saved.
+    pub fn shutdown_with_report(mut self) -> (PipelineStatsSnapshot, Result<()>) {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> (PipelineStatsSnapshot, Result<()>) {
         self.request_stop();
         let mut had_panic = false;
         while let Some(handle) = self.threads.pop() {
@@ -255,14 +358,9 @@ impl PipelineController {
                 had_panic = true;
             }
         }
-        if had_panic {
-            return Err(CameraError::Other(
-                "one or more pipeline threads panicked".into(),
-            ));
-        }
         // Workers can report failures while they stop, after the host's last
         // error poll. Preserve those failures before dropping the receiver.
-        let worker_errors = self.error_rx.try_iter().collect::<Vec<_>>();
+        let mut worker_errors = self.error_rx.try_iter().collect::<Vec<_>>();
         let stats_snapshot = self.stats_snapshot();
         let sensor_telemetry_snapshot = self.sensor_telemetry();
         if let Some(recording_sidecar) = &mut self.recording_sidecar {
@@ -275,6 +373,13 @@ impl PipelineController {
                 stats_snapshot.raw_pool_starvation_max_us,
                 stats_snapshot.raw_pool_starvation_us,
             );
+            recording_sidecar.metadata.finished = Some(stats_snapshot.recording_closed);
+            recording_sidecar.metadata.settings_changes = self.settings_log.take();
+            let counted = |count: u64| (count > 0).then_some(count);
+            recording_sidecar.metadata.events_outside_sensor =
+                counted(stats_snapshot.events_outside_sensor);
+            recording_sidecar.metadata.events_moved_in_time =
+                counted(stats_snapshot.events_moved_in_time);
             recording_sidecar.metadata.driver_packets_dropped =
                 stats_snapshot.source_packets_dropped;
             recording_sidecar.metadata.triggers_not_recorded =
@@ -300,16 +405,43 @@ impl PipelineController {
                         .insert("sensor_monitoring_write_error".into(), error);
                 }
             }
-            RecordingSidecar::new(
+            let saved = RecordingSidecar::new(
                 recording_sidecar.config.clone(),
                 recording_sidecar.metadata.clone(),
             )
-            .save_to_path(&recording_sidecar.path)?;
+            .save_to_path(&recording_sidecar.path);
+            if let Err(err) = saved {
+                worker_errors.push(format!(
+                    "the final counts could not be added to {}: {err}",
+                    recording_sidecar.path.display()
+                ));
+            }
         }
-        if !worker_errors.is_empty() {
-            return Err(CameraError::Other(worker_errors.join("; ")));
+        // A worker that the stream needs has reported its crash itself.
+        if had_panic && worker_errors.is_empty() {
+            worker_errors.push(if stats_snapshot.recording_closed {
+                "a part of the program that shows the events failed. The recording is complete"
+                    .into()
+            } else {
+                "a part of the program that shows the events failed".into()
+            });
         }
-        Ok(stats_snapshot)
+        let result = if worker_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(CameraError::Other(worker_errors.join("; ")))
+        };
+        (stats_snapshot, result)
+    }
+}
+
+impl Drop for PipelineController {
+    /// A controller that goes away without a shutdown, for example while a
+    /// panic unwinds, still writes everything that is queued.
+    fn drop(&mut self) {
+        if !self.threads.is_empty() {
+            let _ = self.finish();
+        }
     }
 }
 
@@ -342,6 +474,8 @@ where
         disk_writer_buffer_bytes,
         event_ring_capacity_events,
         plugin_event_history,
+        preview_jump,
+        raw_events,
         sensor_telemetry,
         metadata,
         ..
@@ -350,6 +484,7 @@ where
         .and(output_path.as_deref())
         .and_then(sensor_telemetry_path);
     let mut recording_metadata = metadata.unwrap_or_default();
+    recording_metadata.finished = Some(false);
     if let (Some(options), Some(path)) = (sensor_telemetry, sensor_telemetry_path.as_ref()) {
         recording_metadata.extra.insert(
             "sensor_monitoring_file".into(),
@@ -372,7 +507,7 @@ where
         );
     }
 
-    let mut decoded_writer = match output_path.as_deref() {
+    let decoded_writer = match output_path.as_deref() {
         Some(path) => match DecodedEventWriter::create(
             path,
             sensor_width,
@@ -380,7 +515,7 @@ where
             disk_writer_buffer_bytes,
         ) {
             Ok(writer) => Some(writer),
-            Err(err) => return Err(err),
+            Err(err) => return Err(already_exists_hint(path, err)),
         },
         None => None,
     };
@@ -410,7 +545,7 @@ where
                 if let Some(path) = sensor_telemetry_path.as_deref() {
                     let _ = std::fs::remove_file(path);
                 }
-                return Err(err);
+                return Err(already_exists_hint(&config_path, err));
             }
             recording_sidecar = Some(RecordingSidecarState {
                 path: config_path,
@@ -425,6 +560,12 @@ where
     let (settings_tx, settings_rx) = bounded::<CameraConfig>(8);
     let (tracked_settings_tx, tracked_settings_rx) = bounded::<CameraSettingsUpdate>(8);
     let (error_tx, error_rx) = bounded::<String>(32);
+    let (warning_tx, warning_rx) = bounded::<PipelineWarning>(32);
+    let settings_log = SettingsLog::new(output_path.is_some());
+    let keep_awake = output_path.is_some().then(KeepAwake::start);
+    let drive_sync = output_path
+        .as_deref()
+        .and_then(|path| DriveSync::start(path, warning_tx.clone()));
     let (sensor_telemetry_tx, sensor_telemetry_rx) = sensor_telemetry_writer
         .as_ref()
         .map(|_| bounded::<SensorTelemetrySample>(SENSOR_TELEMETRY_QUEUE_CAPACITY))
@@ -437,7 +578,7 @@ where
             .max(1)
             .saturating_mul(1_000),
     ));
-    let raw_events_needed = Arc::new(AtomicBool::new(false));
+    let raw_events_needed = Arc::new(AtomicBool::new(raw_events));
     let sensor_monitoring_needed = Arc::new(AtomicBool::new(false));
     let next_configuration_generation = Arc::new(AtomicU64::new(0));
     let sensor_monitoring = Arc::new(Mutex::new(None::<SensorMonitoringState>));
@@ -473,12 +614,27 @@ where
     let raw_events_worker = Arc::clone(&raw_events_needed);
     let error_worker = error_tx.clone();
     let event_source_worker = event_source.clone();
+    let preview_gate = PreviewGate::new(preview_jump);
+    let gate_worker = preview_gate.clone();
     let monitoring_needed = Arc::clone(&sensor_monitoring_needed);
     let monitoring_state = Arc::clone(&sensor_monitoring);
     let telemetry_state = Arc::clone(&sensor_telemetry_state);
     let configuration_generation_counter = Arc::clone(&next_configuration_generation);
+    let worker_settings_log = settings_log.clone();
+    let mut recorder = decoded_writer.map(|writer| {
+        DecodedRecorder::spawn(
+            writer,
+            Arc::clone(&stats),
+            error_tx.clone(),
+            Arc::clone(&stop),
+        )
+    });
 
-    let worker_thread = thread::spawn(move || {
+    let worker_thread = spawn_vital_worker("stream", &error_tx, &stop, move || {
+        if recorder.is_some() {
+            // Reads the camera, but also prepares the preview.
+            raise_this_busy_thread();
+        }
         let mut telemetry_schedule =
             sensor_telemetry.map(|options| SensorTelemetrySchedule::new(options, Instant::now()));
         if let Err(err) = reader.configure(&initial_config) {
@@ -489,8 +645,8 @@ where
                 format!("initial batch stream configure failed: {err}"),
             );
             drop(reader);
-            if let Some(writer) = decoded_writer.take() {
-                finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
+            if let Some(recorder) = recorder.take() {
+                recorder.finish();
             }
             stop_worker.store(true, Ordering::Relaxed);
             return;
@@ -504,8 +660,8 @@ where
                 format!("batch stream start failed: {err}"),
             );
             drop(reader);
-            if let Some(writer) = decoded_writer.take() {
-                finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
+            if let Some(recorder) = recorder.take() {
+                recorder.finish();
             }
             stop_worker.store(true, Ordering::Relaxed);
             return;
@@ -520,6 +676,7 @@ where
             None,
             acq_worker,
             raw_events_worker,
+            gate_worker,
         );
         let mut batch = EventBatch::default();
         let mut cd_events = Vec::<CdEvent>::with_capacity(4_096);
@@ -537,14 +694,14 @@ where
                         Ok(()) => {
                             configuration_generation = generation;
                             record_applied_configuration(monitoring_state.as_ref(), generation);
+                            worker_settings_log.record(&stats_worker, config);
                             if let Some(schedule) = telemetry_schedule.as_mut() {
                                 schedule.force_bias_readback();
                             }
                             last_monitoring_poll = None;
                         }
                         Err(err) => {
-                            let _ = error_worker
-                                .try_send(format!("stream: runtime reconfigure failed: {err}"));
+                            let _ = warning_tx.try_send(refused_settings(&err));
                         }
                     };
                 for update in tracked_settings_rx.try_iter() {
@@ -562,28 +719,12 @@ where
                 Ok(true) => {
                     cd_events.clear();
                     cd_events.extend(batch.events.iter().copied().map(CdEvent::from));
-                    if let Some(writer) = decoded_writer.as_mut() {
-                        let write_started = Instant::now();
-                        let write_result = writer.write_batch(&cd_events);
-                        if let Ok(mut stats) = stats_worker.lock() {
-                            stats.record_disk_write_time(write_started.elapsed());
-                            stats.record_triggers_not_recorded(batch.triggers.len());
+                    if let Some(recorder) = recorder.as_mut() {
+                        if !recorder.write(&cd_events, &stats_worker) {
+                            break;
                         }
-                        match write_result {
-                            Ok(bytes) => {
-                                if let Ok(mut stats) = stats_worker.lock() {
-                                    stats.record_written_bytes(Instant::now(), bytes as u64);
-                                }
-                            }
-                            Err(err) => {
-                                report_pipeline_error(
-                                    &error_worker,
-                                    &stop_worker,
-                                    "disk",
-                                    format!("failed writing decoded events: {err}"),
-                                );
-                                break;
-                            }
+                        if let Ok(mut stats) = stats_worker.lock() {
+                            stats.record_triggers_not_recorded(batch.triggers.len());
                         }
                     }
                     accumulator.push_cd_and_triggers(&cd_events, &batch.triggers);
@@ -636,8 +777,8 @@ where
         }
         record_source_loss(stats_worker.as_ref(), reader.dropped_packets());
         drop(reader);
-        if let Some(writer) = decoded_writer.take() {
-            finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
+        if let Some(recorder) = recorder.take() {
+            recorder.finish();
         }
         // Natural EOF is a completed recording, not merely an idle worker.
         // Publish completion only after the final frame, reader, and writer
@@ -656,36 +797,24 @@ where
         event_source,
         plugin_event_cursor,
         error_rx,
+        warning_rx,
         stop,
         preview_shutdown_tx,
+        preview_gate,
         stats,
         sensor_monitoring,
         sensor_telemetry: sensor_telemetry_state,
         recording_sidecar,
+        settings_log,
+        _keep_awake: keep_awake,
+        _drive_sync: drive_sync,
         threads: vec![worker_thread],
         sensor_telemetry_thread,
     })
 }
 
-fn finish_decoded_writer(
-    writer: DecodedEventWriter,
-    stats: &Mutex<PipelineStatsInner>,
-    error_tx: &Sender<String>,
-    stop: &AtomicBool,
-) {
-    let flush_started = Instant::now();
-    let result = writer.flush_and_finish();
-    if let Ok(mut stats) = stats.lock() {
-        stats.record_disk_write_time(flush_started.elapsed());
-    }
-    if let Err(err) = result {
-        report_pipeline_error(
-            error_tx,
-            stop,
-            "disk",
-            format!("failed flushing decoded output file: {err}"),
-        );
-    }
+fn refused_settings(err: &CameraError) -> PipelineWarning {
+    PipelineWarning::SettingsRefused(err.to_string())
 }
 
 pub fn spawn_pipeline<C, D>(
@@ -708,6 +837,8 @@ where
         disk_writer_buffer_bytes,
         event_ring_capacity_events,
         plugin_event_history,
+        preview_jump,
+        raw_events,
         sensor_telemetry,
         metadata,
     } = options;
@@ -729,6 +860,7 @@ where
         .and(output_path.as_deref())
         .and_then(sensor_telemetry_path);
     let mut recording_metadata = metadata.unwrap_or_default();
+    recording_metadata.finished = Some(false);
     if let (Some(options), Some(path)) = (sensor_telemetry, sensor_telemetry_path.as_ref()) {
         recording_metadata.extra.insert(
             "sensor_monitoring_file".into(),
@@ -781,7 +913,7 @@ where
         if let Some(config_path) = recording_config_path(output_path) {
             if let Err(err) =
                 RecordingSidecar::new(initial_config.clone(), recording_metadata.clone())
-                    .save_to_path(&config_path)
+                    .save_new_to_path(&config_path)
             {
                 drop(disk_writer);
                 drop(sensor_telemetry_writer);
@@ -789,7 +921,7 @@ where
                 if let Some(path) = sensor_telemetry_path.as_deref() {
                     let _ = std::fs::remove_file(path);
                 }
-                return Err(err);
+                return Err(already_exists_hint(&config_path, err));
             }
             recording_sidecar = Some(RecordingSidecarState {
                 path: config_path,
@@ -800,7 +932,7 @@ where
     }
 
     let (pool_tx, pool_rx) = bounded::<UsbBuffer>(RAW_BUFFER_POOL_CAPACITY);
-    for _ in 0..RAW_BUFFER_POOL_CAPACITY {
+    for _ in 0..INITIAL_RAW_BUFFERS {
         pool_tx
             .send(Box::new([0_u8; BUF_SIZE]))
             .map_err(|e| CameraError::Channel(format!("buffer pool init failed: {e}")))?;
@@ -824,6 +956,12 @@ where
     let (settings_tx, settings_rx) = bounded::<CameraConfig>(8);
     let (tracked_settings_tx, tracked_settings_rx) = bounded::<CameraSettingsUpdate>(8);
     let (error_tx, error_rx) = bounded::<String>(32);
+    let (warning_tx, warning_rx) = bounded::<PipelineWarning>(32);
+    let settings_log = SettingsLog::new(output_path.is_some());
+    let keep_awake = output_path.is_some().then(KeepAwake::start);
+    let drive_sync = output_path
+        .as_deref()
+        .and_then(|path| DriveSync::start(path, warning_tx.clone()));
     let (sensor_telemetry_tx, sensor_telemetry_rx) = sensor_telemetry_writer
         .as_ref()
         .map(|_| bounded::<SensorTelemetrySample>(SENSOR_TELEMETRY_QUEUE_CAPACITY))
@@ -836,7 +974,7 @@ where
             .max(1)
             .saturating_mul(1_000),
     ));
-    let raw_events_needed = Arc::new(AtomicBool::new(false));
+    let raw_events_needed = Arc::new(AtomicBool::new(raw_events));
     let sensor_monitoring_needed = Arc::new(AtomicBool::new(false));
     let next_configuration_generation = Arc::new(AtomicU64::new(0));
     let sensor_monitoring = Arc::new(Mutex::new(None::<SensorMonitoringState>));
@@ -871,6 +1009,21 @@ where
     let raw_events_preview = Arc::clone(&raw_events_needed);
     let error_usb = error_tx.clone();
     let error_preview = error_tx.clone();
+    let warning_usb = warning_tx.clone();
+    let warning_preview = warning_tx.clone();
+    let warning_crash = warning_tx.clone();
+    // A recording is counted where it is written. Without one the reader has
+    // time for it.
+    let tally = decoder.stream_tally();
+    if let Ok(mut stats) = stats.lock() {
+        stats.tallied = tally.is_some();
+        stats.disk_queue_capacity = if recording { DISK_QUEUE_CAPACITY } else { 0 };
+    }
+    let (disk_tally, stream_tally) = if recording {
+        (tally, None)
+    } else {
+        (None, tally)
+    };
 
     let usb_pool_tx = pool_tx.clone();
     let preview_pool_tx_usb = preview_pool_tx.clone();
@@ -914,6 +1067,8 @@ where
             // recording.
             let stop_control = Arc::clone(&stop);
             let error_control = error_tx.clone();
+            let warning_control = warning_tx;
+            let control_settings_log = settings_log.clone();
             let monitoring_needed = Arc::clone(&sensor_monitoring_needed);
             let monitoring_state = Arc::clone(&sensor_monitoring);
             let configuration_generation_counter = Arc::clone(&next_configuration_generation);
@@ -922,7 +1077,7 @@ where
             let telemetry_sample_tx = sensor_telemetry_tx;
             let mut telemetry_schedule = sensor_telemetry
                 .map(|options| SensorTelemetrySchedule::new(options, Instant::now()));
-            let control_thread = thread::spawn(move || {
+            let control_thread = spawn_vital_worker("control", &error_tx, &stop, move || {
                 if let Err(e) = camera.configure(&initial_config) {
                     report_pipeline_error(
                         &error_control,
@@ -957,6 +1112,7 @@ where
                                         monitoring_state.as_ref(),
                                         update.generation,
                                     );
+                                    control_settings_log.record(&telemetry_stats, &update.config);
                                     // New bias codes are live now; include them
                                     // in the next telemetry poll.
                                     if let Some(schedule) = telemetry_schedule.as_mut() {
@@ -964,9 +1120,7 @@ where
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = error_control.try_send(format!(
-                                        "control: runtime reconfigure failed: {e}"
-                                    ));
+                                    let _ = warning_control.try_send(refused_settings(&e));
                                 }
                             }
                         }
@@ -984,14 +1138,13 @@ where
                                         monitoring_state.as_ref(),
                                         configuration_generation,
                                     );
+                                    control_settings_log.record(&telemetry_stats, &config);
                                     if let Some(schedule) = telemetry_schedule.as_mut() {
                                         schedule.force_bias_readback();
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = error_control.try_send(format!(
-                                        "control: runtime reconfigure failed: {e}"
-                                    ));
+                                    let _ = warning_control.try_send(refused_settings(&e));
                                 }
                             }
                         }
@@ -1048,10 +1201,15 @@ where
             tracked_settings_rx,
             monitoring_state: Arc::clone(&sensor_monitoring),
             configuration_generation_counter: Arc::clone(&next_configuration_generation),
+            settings_log: settings_log.clone(),
+            stats: Arc::clone(&stats),
         }),
     };
 
-    let usb_thread = thread::spawn(move || {
+    let usb_thread = spawn_vital_worker("usb", &error_tx, &stop, move || {
+        if recording {
+            raise_this_thread();
+        }
         if let Err(message) = worker.start() {
             report_pipeline_error(&error_usb, &stop_usb, "usb", message);
             return;
@@ -1061,13 +1219,15 @@ where
             worker.as_mut(),
             &stop_usb,
             &stats_usb,
+            &warning_usb,
             &error_usb,
-            &pool_rx,
+            &mut RawBufferPool::new(pool_rx, INITIAL_RAW_BUFFERS, RAW_BUFFER_POOL_CAPACITY),
             &usb_pool_tx,
             &preview_pool_rx,
             &preview_pool_tx_usb,
             &preview_tx,
             disk_tx.as_ref(),
+            stream_tally,
         );
 
         if let Err(message) = worker.finish() {
@@ -1077,48 +1237,27 @@ where
     });
     threads.push(usb_thread);
 
-    if let (Some(disk_rx), Some(mut writer)) = (disk_rx, disk_writer) {
+    if let (Some(disk_rx), Some(writer)) = (disk_rx, disk_writer) {
         let stop_disk = Arc::clone(&stop);
         let error_disk = error_tx.clone();
         let disk_pool_tx = pool_tx.clone();
         let stats_disk = Arc::clone(&stats);
 
-        let disk_thread = thread::spawn(move || {
+        let disk_thread = spawn_vital_worker("disk", &error_tx, &stop, move || {
+            raise_this_busy_thread();
             // Recording is lossless: drain until the USB thread drops its
             // sender. Exiting on the stop flag instead would race the USB
             // thread's final send (it may still be blocked in read_packet
             // when stop is set) and silently drop the tail of the recording.
-            while let Ok(chunk) = disk_rx.recv() {
-                let write_started = Instant::now();
-                let write_result = writer.write_all(&chunk.buf[..chunk.len]);
-                if let Ok(mut s) = stats_disk.lock() {
-                    s.record_disk_write_time(write_started.elapsed());
-                }
-                if let Err(e) = write_result {
-                    report_pipeline_error(
-                        &error_disk,
-                        &stop_disk,
-                        "disk",
-                        format!("failed writing raw data: {e}"),
-                    );
-                    break;
-                }
-                let _ = disk_pool_tx.send(chunk.buf);
-            }
-
-            let flush_started = Instant::now();
-            let flush_result = writer.flush();
-            if let Ok(mut s) = stats_disk.lock() {
-                s.record_disk_write_time(flush_started.elapsed());
-            }
-            if let Err(e) = flush_result {
-                report_pipeline_error(
-                    &error_disk,
-                    &stop_disk,
-                    "disk",
-                    format!("failed flushing output file: {e}"),
-                );
-            }
+            run_raw_writer(
+                writer,
+                &disk_rx,
+                &disk_pool_tx,
+                disk_tally,
+                &stats_disk,
+                &error_disk,
+                &stop_disk,
+            );
         });
 
         threads.push(disk_thread);
@@ -1126,7 +1265,9 @@ where
 
     let preview_pool_tx_preview = preview_pool_tx.clone();
     let event_source_preview = event_source.clone();
-    let preview_thread = thread::spawn(move || {
+    let preview_gate = PreviewGate::new(preview_jump);
+    let gate_preview = preview_gate.clone();
+    let show_events = move || {
         let mut events = Vec::<CdEvent>::with_capacity(4_096);
         let mut packet_triggers = Vec::<ExternalTriggerEvent>::with_capacity(64);
         let mut accumulator = PreviewAccumulator::new(
@@ -1138,6 +1279,7 @@ where
             recording_event_cursor,
             acq_preview,
             raw_events_preview,
+            gate_preview,
         );
         let mut shutdown_requested = false;
 
@@ -1153,12 +1295,13 @@ where
                 s.record_preview_decode_time(decode_elapsed);
             }
             if let Err(e) = decode_result {
-                report_pipeline_error(
-                    &error_preview,
-                    &stop_preview,
-                    "preview",
-                    format!("stream decode failed: {e}"),
-                );
+                let message = format!("stream decode failed: {e}");
+                if recording {
+                    // The file does not depend on the preview.
+                    let _ = warning_preview.try_send(PipelineWarning::PreviewStopped(message));
+                } else {
+                    report_pipeline_error(&error_preview, &stop_preview, "preview", message);
+                }
                 break;
             }
             packet_triggers.clear();
@@ -1167,18 +1310,25 @@ where
         }
 
         if let Err(err) = decoder.finish_stream() {
-            report_pipeline_error(
-                &error_preview,
-                &stop_preview,
-                "preview",
-                format!("preview stream finalize failed: {err}"),
-            );
+            let message = format!("preview stream finalize failed: {err}");
+            if recording {
+                let _ = warning_preview.try_send(PipelineWarning::PreviewStopped(message));
+            } else {
+                report_pipeline_error(&error_preview, &stop_preview, "preview", message);
+            }
         }
 
         packet_triggers.clear();
         decoder.take_triggers(&mut packet_triggers);
         accumulator.flush_eof(&packet_triggers);
-    });
+    };
+    let preview_thread = if recording {
+        spawn_worker(show_events, move |reason| {
+            let _ = warning_crash.try_send(PipelineWarning::PreviewStopped(reason));
+        })
+    } else {
+        spawn_vital_worker("preview", &error_tx, &stop, show_events)
+    };
 
     threads.push(preview_thread);
 
@@ -1193,12 +1343,17 @@ where
         event_source,
         plugin_event_cursor,
         error_rx,
+        warning_rx,
         stop,
         preview_shutdown_tx,
+        preview_gate,
         stats,
         sensor_monitoring,
         sensor_telemetry: sensor_telemetry_state,
         recording_sidecar,
+        settings_log,
+        _keep_awake: keep_awake,
+        _drive_sync: drive_sync,
         threads,
         sensor_telemetry_thread,
     })

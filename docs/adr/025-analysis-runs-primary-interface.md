@@ -4,6 +4,9 @@
 
 Accepted.
 
+Updated by [ADR 040](./040-v3-generic-neuromorphic-architecture.md): paused replay recomputes on the live worker. The `Current frame` source and its
+synchronous recompute no longer exist.
+
 ## Context
 
 ADR 022 split plugin execution into a live worker (approximate, best-effort)

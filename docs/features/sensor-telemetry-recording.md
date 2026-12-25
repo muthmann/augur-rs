@@ -112,7 +112,7 @@ Apply Settings appears below the panel while the camera runs.
 - `augur-core/src/pipeline/{mod,telemetry}.rs` — scheduler, CSV writer, failure
   counters, payload-offset brackets, companion-path helper
 - `augur-prophesee/src/sensors/imx636.rs` — physical field-selective reads
-- `augur-gui/src/app.rs` — opt-in state and Recording section
-- `augur-gui/src/viewer_widget.rs` — central idle call-to-action
+- `augur-gui/src/app/capture_replay.rs` — opt-in state and Recording section
+- `augur-gui/src/viewer_widget/chrome.rs` — central idle call-to-action
 - `docs/adr/031-sensor-telemetry-companion-recording.md` — architectural
   rationale and time-model decision

@@ -128,7 +128,7 @@ fn preview_viewport_uses_hardware_roi_when_crop_is_enabled() {
 }
 
 #[test]
-fn preview_viewport_auto_focuses_active_pixels_when_replay_roi_is_missing() {
+fn a_replay_shows_the_whole_sensor_wherever_the_events_are() {
     let mut frame = test_frame();
     frame.width = 200;
     frame.height = 120;
@@ -147,12 +147,9 @@ fn preview_viewport_auto_focuses_active_pixels_when_replay_roi_is_missing() {
     let viewport =
         build_preview_viewport_with_options(&frame, &config, &annotations, &mut workspace, true);
 
-    assert!(viewport.base_sensor_rect.min.x > 0.0);
-    assert!(viewport.base_sensor_rect.min.y > 0.0);
-    assert!(viewport.base_sensor_rect.max.x < frame.width as f32);
-    assert!(viewport.base_sensor_rect.max.y < frame.height as f32);
-    assert!(viewport.base_sensor_rect.width() > 60.0);
-    assert!(viewport.base_sensor_rect.height() > 40.0);
+    // A crop that follows the events would hide every movement.
+    assert_eq!(viewport.base_sensor_rect.min, egui::Pos2::ZERO);
+    assert_eq!(viewport.base_sensor_rect.size(), egui::vec2(200.0, 120.0));
 }
 
 #[test]
@@ -295,4 +292,28 @@ fn overlay_picker_prefers_explicit_source_row_over_layer_dataset_id() {
         candidate.item_key,
         Some(StableRowKey::new("example.analysis.rejected_rows", "row-3"))
     );
+}
+
+#[test]
+fn escape_leaves_the_tool_before_it_clears_the_selection() {
+    use super::{PreviewTool, ViewerState};
+    use crate::investigation::StableRowKey;
+
+    let mut viewer = ViewerState::default();
+    viewer.workspace.tool = PreviewTool::Ruler;
+    viewer
+        .investigation
+        .set_single_selection(StableRowKey::new("dataset", "1"));
+    let press = |viewer: &mut ViewerState| {
+        let ctx = egui::Context::default();
+        let input = crate::shortcuts::press(egui::Key::Escape, egui::Modifiers::NONE);
+        let _ = ctx.run_ui(input, |ui| {
+            viewer.handle_edit_shortcuts(ui.ctx());
+        });
+    };
+    press(&mut viewer);
+    assert_eq!(viewer.workspace.tool, PreviewTool::None);
+    assert!(viewer.investigation.primary_selection().is_some());
+    press(&mut viewer);
+    assert!(viewer.investigation.primary_selection().is_none());
 }

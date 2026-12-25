@@ -3,7 +3,8 @@
 - **Status:** Accepted. Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md):
   the ABI v5 version/layout claims and secondary-GUI-executor references are
   historical. The current plugin contract is ABI v7 with one worker-owned live
-  instance; replay and offline execution remain effects-free.
+  instance; replay and offline execution remain effects-free. Since
+  [ADR 042](./042-native-plugin-cameras.md), each camera declares its trigger channels.
 - **Date:** 2026-07-13
 
 ## Context

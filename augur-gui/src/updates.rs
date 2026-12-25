@@ -285,8 +285,7 @@ mod enabled {
             }
 
             let mut auto = self.prefs.check_on_startup;
-            if ui
-                .checkbox(&mut auto, "Check on startup")
+            if crate::theme::menu_checkbox(ui, true, &mut auto, "Check on startup")
                 .on_hover_text(
                     "Looks for a newer release and for new plugins at most once a day. Nothing is \
                      installed without asking.",
@@ -312,17 +311,15 @@ mod enabled {
             let mut action = UpdateAction::None;
             let mut open = self.window_open;
 
-            egui::Window::new("Software update")
+            crate::theme::window(ctx, "Software update")
                 .open(&mut open)
-                .collapsible(false)
                 .resizable(false)
                 .default_width(420.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     action = self.window_body(ui, busy);
                 });
 
-            self.window_open = open;
+            self.window_open = open && !crate::theme::closed_by_escape(ctx, "Software update");
             action
         }
 
@@ -1289,6 +1286,7 @@ mod plugin_updates_enabled {
                 name: "Demo".into(),
                 id: Some(source.plugin_id.clone()),
                 description: String::new(),
+                help: None,
                 domain: String::new(),
                 version: source.installed_version.clone(),
                 phase_label: "test",

@@ -17,7 +17,9 @@
 //!   Rust code left to run. They are detected *afterwards*, by a breadcrumb:
 //!   a file written at startup and deleted on a clean exit. Finding one at the
 //!   next start proves the previous session did not reach the end of `main`,
-//!   which is the only in-process evidence such a death can leave.
+//!   which is the only in-process evidence such a death can leave. The running
+//!   session keeps the file locked, and the operating system lifts the lock
+//!   however the program ends, so a second instance is not mistaken for a crash.
 //!
 //! The breadcrumb also carries a one-line note of what the program was doing
 //! ([`note`]). For an unattended protocol survey that is the difference between
@@ -26,9 +28,9 @@
 //! Everything lands in one append-only file so the sessions read in order.
 //! `AUGUR_LOG_DIR` overrides the location; [`log_path`] reports it.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Mutex, OnceLock};
 
@@ -44,15 +46,39 @@ static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 struct Session {
     breadcrumb: PathBuf,
+    /// Holds the lock. All writes go through it, because Windows refuses them
+    /// from any other handle. `None` if the file could not be created.
+    file: Option<File>,
     started_at: String,
     activity: String,
 }
 
 impl Session {
+    fn begin(breadcrumb: PathBuf, started_at: String, activity: String) -> Self {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&breadcrumb)
+            .ok();
+        if let Some(file) = &file {
+            // Some network drives have no locks. The breadcrumb works without.
+            let _ = file.try_lock();
+        }
+        let mut session = Self {
+            breadcrumb,
+            file,
+            started_at,
+            activity,
+        };
+        session.persist();
+        session
+    }
+
     /// Rewrites the breadcrumb. Its whole purpose is to survive a death that
     /// runs no further code, so it is written through to the file every time
     /// rather than buffered.
-    fn persist(&self) {
+    fn persist(&mut self) {
         let body = format!(
             "pid = {}\nstarted_at = {}\nversion = {}\nactivity = {}\n",
             process::id(),
@@ -60,8 +86,22 @@ impl Session {
             env!("CARGO_PKG_VERSION"),
             self.activity
         );
-        let _ = fs::write(&self.breadcrumb, body);
+        if let Some(file) = &mut self.file {
+            let _ = rewrite(file, &body);
+        }
     }
+}
+
+fn rewrite(file: &mut File, body: &str) -> io::Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(body.as_bytes())
+}
+
+/// Whether the session that wrote this breadcrumb is still running.
+fn is_running(breadcrumb: &Path) -> bool {
+    File::open(breadcrumb)
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
 /// Where the session log lives, once [`install`] has run.
@@ -88,12 +128,11 @@ pub fn install() -> Option<PathBuf> {
     report_unclean_sessions(&dir);
 
     let started_at = now();
-    let session = Session {
-        breadcrumb: dir.join(format!("session-{}.open", process::id())),
-        started_at: started_at.clone(),
-        activity: "starting up".into(),
-    };
-    session.persist();
+    let session = Session::begin(
+        dir.join(format!("session-{}.open", process::id())),
+        started_at,
+        "starting up".into(),
+    );
     append(&format!(
         "START  pid {} · augur {} · {} {}",
         process::id(),
@@ -145,9 +184,10 @@ pub fn mark_clean_exit() {
     let Some(session) = SESSION.get() else {
         return;
     };
-    let Ok(session) = session.lock() else {
+    let Ok(mut session) = session.lock() else {
         return;
     };
+    session.file = None;
     let _ = fs::remove_file(&session.breadcrumb);
     append("EXIT   clean");
 }
@@ -202,7 +242,8 @@ fn panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
 ///
 /// A breadcrumb that is still here at startup belongs to a process that never
 /// reached `mark_clean_exit`. That is a hard crash, a kill, or a power loss —
-/// the three deaths that leave nothing else behind.
+/// the three deaths that leave nothing else behind. Those of other instances that
+/// are still running stay untouched.
 fn report_unclean_sessions(dir: &PathBuf) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -216,6 +257,7 @@ fn report_unclean_sessions(dir: &PathBuf) {
                 && path
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().starts_with("session-"))
+                && !is_running(path)
         })
         .collect();
     stale.sort();
@@ -299,14 +341,18 @@ mod tests {
     fn a_breadcrumb_round_trips_through_the_unclean_session_report() {
         let dir = std::env::temp_dir().join(format!("augur-diag-{}", process::id()));
         let _ = fs::create_dir_all(&dir);
-        let session = Session {
-            breadcrumb: dir.join("session-4242.open"),
-            started_at: "2026-08-05T21:00:00Z".into(),
-            activity: "recording row 23".into(),
-        };
+        let breadcrumb = dir.join("session-4242.open");
+        let mut session = Session::begin(
+            breadcrumb.clone(),
+            "2026-08-05T21:00:00Z".into(),
+            "a much longer activity, which must not leave a rest behind".into(),
+        );
+        session.activity = "recording row 23".into();
         session.persist();
+        drop(session);
 
-        let body = fs::read_to_string(&session.breadcrumb).expect("breadcrumb");
+        let body = fs::read_to_string(&breadcrumb).expect("breadcrumb");
+        assert!(!body.contains("rest behind"), "{body}");
         assert!(body.contains("started_at = 2026-08-05T21:00:00Z"), "{body}");
         assert!(body.contains("activity = recording row 23"), "{body}");
         // The pid is the *owning process's*, not the file name's: the file name
@@ -330,12 +376,18 @@ mod tests {
         LOG_PATH.set(log.clone()).expect("only setter of LOG_PATH");
 
         // A session that started, got as far as row 23, and was never seen again.
-        Session {
-            breadcrumb: dir.join("session-4242.open"),
-            started_at: "2026-08-05T21:00:00Z".into(),
-            activity: "recording automated-run_p23 (protocol row 23/40)".into(),
-        }
-        .persist();
+        // Dropping it releases the lock, as the operating system does.
+        let running = Session::begin(
+            dir.join("session-4242.open"),
+            "2026-08-05T21:00:00Z".into(),
+            "recording automated-run_p23 (protocol row 23/40)".into(),
+        );
+        // A second instance that starts meanwhile must not call it a crash.
+        report_unclean_sessions(&dir);
+        assert!(!log.exists());
+        assert!(dir.join("session-4242.open").exists());
+
+        drop(running);
         report_unclean_sessions(&dir);
 
         let text = fs::read_to_string(&log).expect("session log");

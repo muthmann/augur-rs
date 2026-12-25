@@ -139,20 +139,23 @@ impl ReplaySourceHandle {
     ) -> Result<(PipelineController, ReplayControls)> {
         let fraction = decode_fraction.clamp(0.0, 1.0);
         let info = self.info();
-        let data_len = info.data_len();
-        let target_rel = ((data_len as f64 * fraction as f64) as u64).min(data_len);
+        let target_us = info
+            .first_timestamp_us
+            .saturating_add((info.total_duration_us as f64 * f64::from(fraction)) as u64);
         let config = replay_pipeline_config(info, acq_time_ms);
 
         match self {
             Self::Decoded { events, info } => {
-                let target_byte = target_rel - (target_rel % PACKED_EVENT_RECORD_BYTES as u64);
+                let start_byte =
+                    events.first_index_at(target_us)? as u64 * PACKED_EVENT_RECORD_BYTES as u64;
                 let (camera, controls) =
-                    DecodedEventFileCamera::open_at(events.clone(), info, target_byte)?;
+                    DecodedEventFileCamera::open_at(events.clone(), info, start_byte)?;
                 let controller = spawn_batch_pipeline(camera, config, options)?;
                 Ok((controller, controls))
             }
             Self::RawEvt3 { path, info } => {
-                let target_data_bytes = align_relative_evt3_word_offset(target_rel);
+                let target_data_bytes =
+                    align_relative_evt3_word_offset(info.data_bytes_before(target_us));
                 let target_byte = info.data_offset + target_data_bytes;
                 let timestamp_hint_us =
                     info.estimated_timestamp_us_for_data_bytes(target_data_bytes);
@@ -895,7 +898,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::pipeline::CdEvent;
+    use crate::pipeline::{CdEvent, PreviewJump};
 
     fn temp_path(ext: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -921,6 +924,127 @@ mod tests {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
         fs::write(path, bytes).expect("write raw");
+    }
+
+    /// Few events in the first half of the time, many in the second.
+    fn uneven_replay() -> ReplaySourceHandle {
+        let events: Vec<CdEvent> = (0..500_u64)
+            .map(|index| index * 1_000)
+            .chain((0..50_000).map(|index| 500_000 + index * 10))
+            .map(|timestamp| CdEvent {
+                x: 1,
+                y: 1,
+                timestamp,
+                polarity: true,
+            })
+            .collect();
+        let info = ReplayFileInfo {
+            file_size: (events.len() * PACKED_EVENT_RECORD_BYTES) as u64,
+            data_offset: 0,
+            width: 4,
+            height: 4,
+            metadata: Default::default(),
+            total_duration_us: 999_990,
+            first_timestamp_us: 0,
+            nominal_bytes_per_sec: None,
+            time_index: Default::default(),
+        };
+        ReplaySourceHandle::Decoded {
+            events: events.into(),
+            info,
+        }
+    }
+
+    fn jump(fraction: f32, target_us: u64) -> Vec<(u64, u64)> {
+        let mut options = PipelineOptions::preview_only(4, 4);
+        options.preview_jump = Some(PreviewJump {
+            target_us,
+            then_wait: false,
+        });
+        let (controller, controls) = uneven_replay()
+            .reopen_at_fraction(fraction, 10, options)
+            .expect("reopen");
+        controls
+            .speed_bits
+            .store(f32::INFINITY.to_bits(), Ordering::Relaxed);
+        controls.speed_epoch.fetch_add(1, Ordering::Relaxed);
+        // The slowest possible consumer: it looks only after the whole file
+        // could have been read.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut windows = Vec::new();
+        let started = std::time::Instant::now();
+        while !controller.is_finished() && started.elapsed().as_secs() < 10 {
+            while let Ok(frame) = controller.frame_rx.try_recv() {
+                windows.push((frame.window_start_us, frame.window_end_us));
+            }
+        }
+        assert!(controller.is_finished());
+        controller.shutdown().expect("shutdown");
+        windows
+    }
+
+    #[test]
+    fn a_jump_delivers_the_wanted_image_to_a_slow_consumer() {
+        let windows = jump(0.0, 700_000);
+        assert!(
+            windows
+                .iter()
+                .any(|(start, end)| *start <= 700_000 && *end >= 700_000),
+            "{windows:?}"
+        );
+    }
+
+    #[test]
+    fn after_a_jump_the_next_image_follows_without_a_gap() {
+        let mut options = PipelineOptions::preview_only(4, 4);
+        options.preview_jump = Some(PreviewJump {
+            target_us: 700_000,
+            then_wait: true,
+        });
+        let (controller, controls) = uneven_replay()
+            .reopen_at_fraction(0.69, 10, options)
+            .expect("reopen");
+        controls
+            .speed_bits
+            .store(f32::INFINITY.to_bits(), Ordering::Relaxed);
+        controls.speed_epoch.fetch_add(1, Ordering::Relaxed);
+        let next_after = |time_us: u64| loop {
+            let frame = controller
+                .frame_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an image");
+            if frame.window_end_us >= time_us {
+                break (frame.window_start_us, frame.window_end_us);
+            }
+        };
+        let (_, shown_us) = next_after(700_000);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(controller.frame_rx.is_empty(), "it must wait here");
+        assert!(!controller.is_finished());
+        for step in 0..3 {
+            let before_us = shown_us + step * 10_010;
+            controller.jump_preview(PreviewJump {
+                target_us: before_us + 1,
+                then_wait: true,
+            });
+            let (start_us, _) = next_after(before_us + 1);
+            assert_eq!(start_us, before_us + 10, "a gap at step {step}");
+        }
+        controller.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn a_jump_to_the_end_shows_the_last_events() {
+        let windows = jump(0.9995, 999_990);
+        assert_eq!(windows.last().expect("an image").1, 999_990);
+    }
+
+    #[test]
+    fn a_jump_starts_at_the_time_and_not_at_the_share_of_events() {
+        // Half of the time is only one percent of the events.
+        let windows = jump(0.5, 500_000);
+        let start = windows[0].0;
+        assert!((499_900..=500_100).contains(&start), "{windows:?}");
     }
 
     #[test]
@@ -1087,7 +1211,7 @@ mod tests {
 
         let (reopened, reopened_controls) = session
             .source
-            .reopen_at_fraction(0.5, 10, PipelineOptions::preview_only(32, 24))
+            .reopen_at_fraction(0.3, 10, PipelineOptions::preview_only(32, 24))
             .expect("reopen at fraction");
         reopened_controls
             .speed_bits
@@ -1096,7 +1220,7 @@ mod tests {
             .frame_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("reopened batch pipeline emits preview frame");
-        assert!(reopened_frame.window_start_us >= 100);
+        assert_eq!(reopened_frame.window_start_us, 20_000);
         reopened.shutdown().expect("shutdown reopened");
 
         // Verify from_decoded_events constructor works for synthetic sources too.

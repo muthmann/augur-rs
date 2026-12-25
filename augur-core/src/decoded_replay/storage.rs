@@ -168,6 +168,11 @@ impl DecodedEventData {
         }
     }
 
+    /// The position of the first event at or after `timestamp_us`.
+    pub(crate) fn first_index_at(&self, timestamp_us: u64) -> Result<usize> {
+        self.partition_timestamp(timestamp_us, false, &AtomicBool::new(false))
+    }
+
     pub fn event_at(&self, index: usize) -> Result<Option<CdEvent>> {
         if index >= self.len() {
             return Ok(None);

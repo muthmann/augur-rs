@@ -15,8 +15,8 @@ use crate::{
 use super::{
     overlays::{
         paint_analysis_overlays, paint_annotation_shape, paint_annotations,
-        paint_investigation_points, paint_outlined_text, paint_scale_bar,
-        paint_sensor_line_with_shadow, paint_sensor_rect,
+        paint_investigation_points, paint_label, paint_scale_bar, paint_sensor_line_with_shadow,
+        paint_sensor_rect,
     },
     AnnotationDragState, PreviewCropTarget, PreviewTool, PreviewWorkspaceState, ViewerOutput,
     ViewerState, PREVIEW_CANVAS_MIN_HEIGHT, PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN,
@@ -93,7 +93,8 @@ pub(super) fn draw_preview_canvas(
     let area = egui::vec2(canvas_w, canvas_h.max(canvas_size.y));
     let (_, area_rect) = ui.allocate_space(area);
     let canvas_rect = egui::Align2::CENTER_CENTER.align_size_within_rect(canvas_size, area_rect);
-    line_profile_tool.anchor = canvas_rect.left_bottom() + egui::vec2(0.0, 8.0);
+    // The free space below the image, when there is some.
+    line_profile_tool.anchor = area_rect.left_bottom() + egui::vec2(8.0, -8.0);
     let response = ui.interact(
         canvas_rect,
         ui.id().with("preview_canvas"),
@@ -122,22 +123,6 @@ pub(super) fn draw_preview_canvas(
     let hovered_row = hovered_overlay_row
         .clone()
         .or_else(|| hovered_investigation.map(|point| point.item_key.clone()));
-
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-        match workspace.tool {
-            PreviewTool::SelectRoi => {
-                workspace.selection_anchor = None;
-                workspace.pending_roi = None;
-            }
-            PreviewTool::LineProfile => line_profile_tool.clear(),
-            PreviewTool::Ruler => ruler_tool.clear(),
-            PreviewTool::AnnotateRect | PreviewTool::AnnotateEllipse => {
-                annotation_manager.cancel_drawing();
-            }
-            PreviewTool::None => {}
-        }
-        workspace.tool = PreviewTool::None;
-    }
 
     let mut result = PreviewCanvasResult::default();
     if workspace.tool == PreviewTool::SelectRoi && !settings_locked {
@@ -384,14 +369,7 @@ pub(super) fn draw_preview_canvas(
             image_rect,
             egui::pos2(measurement.midpoint.0, measurement.midpoint.1),
         );
-        paint_outlined_text(
-            &painter,
-            midpoint,
-            egui::Align2::CENTER_BOTTOM,
-            &measurement.label(),
-            egui::FontId::proportional(13.0),
-            egui::Color32::WHITE,
-        );
+        paint_label(&painter, image_rect, midpoint, &measurement.label());
     }
     paint_annotations(&painter, image_rect, viewport, annotation_manager);
     if let Some(shape) = annotation_manager.pending_shape() {
@@ -708,15 +686,6 @@ pub(super) fn build_preview_viewport_with_options(
                     || roi.height() < full_sensor_rect.height() * 0.95
             })
         })
-        .or_else(|| {
-            auto_focus_roi
-                .then(|| active_frame_sensor_rect(frame))
-                .flatten()
-                .filter(|rect| {
-                    rect.width() < full_sensor_rect.width() * 0.92
-                        || rect.height() < full_sensor_rect.height() * 0.92
-                })
-        })
         .unwrap_or(full_sensor_rect);
 
     let visible_size = egui::vec2(
@@ -786,58 +755,6 @@ pub(super) fn roi_sensor_rect(config: &CameraConfig, frame: &PreviewFrame) -> Op
     Some(egui::Rect::from_min_max(
         egui::pos2(min_x, min_y),
         egui::pos2(max_x, max_y),
-    ))
-}
-
-pub(super) fn active_frame_sensor_rect(frame: &PreviewFrame) -> Option<egui::Rect> {
-    const MIN_ACTIVE_PIXELS_FOR_AUTOFIT: usize = 64;
-    const ACTIVE_BOUNDS_PADDING_FRACTION: f32 = 0.08;
-    const ACTIVE_BOUNDS_MIN_PADDING: f32 = 12.0;
-
-    let width = usize::from(frame.width);
-    let height = usize::from(frame.height);
-    let pixel_count = width.checked_mul(height)?;
-    if width == 0 || height == 0 || frame.pixels.len() < pixel_count {
-        return None;
-    }
-
-    let mut min_x = width;
-    let mut min_y = height;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    let mut active = 0usize;
-
-    for (idx, &value) in frame.pixels.iter().take(pixel_count).enumerate() {
-        if value == 0 {
-            continue;
-        }
-        let x = idx % width;
-        let y = idx / width;
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
-        active += 1;
-    }
-
-    if active < MIN_ACTIVE_PIXELS_FOR_AUTOFIT {
-        return None;
-    }
-
-    let raw_width = (max_x.saturating_sub(min_x) + 1) as f32;
-    let raw_height = (max_y.saturating_sub(min_y) + 1) as f32;
-    let pad_x = (raw_width * ACTIVE_BOUNDS_PADDING_FRACTION).max(ACTIVE_BOUNDS_MIN_PADDING);
-    let pad_y = (raw_height * ACTIVE_BOUNDS_PADDING_FRACTION).max(ACTIVE_BOUNDS_MIN_PADDING);
-
-    Some(egui::Rect::from_min_max(
-        egui::pos2(
-            (min_x as f32 - pad_x).max(0.0),
-            (min_y as f32 - pad_y).max(0.0),
-        ),
-        egui::pos2(
-            ((max_x + 1) as f32 + pad_x).min(frame.width as f32),
-            ((max_y + 1) as f32 + pad_y).min(frame.height as f32),
-        ),
     ))
 }
 

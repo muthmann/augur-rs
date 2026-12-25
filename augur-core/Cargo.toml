@@ -14,9 +14,22 @@ test-support = []
 augur-event-types = { workspace = true, features = ["serde"] }
 crossbeam-channel.workspace = true
 evt3-core.workspace = true
+fs4.workspace = true
 gethostname.workspace = true
 hdf5 = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
 toml.workspace = true
+
+# Keep the computer awake during a recording, see pipeline/keep_awake.rs.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString", "NSObject"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Power", "Win32_System_Threading"] }

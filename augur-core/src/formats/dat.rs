@@ -125,6 +125,11 @@ impl<W: Write> DatEventWriter<W> {
         Ok((self.bytes_written - start_bytes) as usize)
     }
 
+    pub fn flush(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
     pub fn finish(mut self) -> Result<usize> {
         self.writer.flush()?;
         Ok(self.bytes_written() as usize)
@@ -271,13 +276,8 @@ pub(crate) fn parse_dat(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEv
         carry.drain(..usable);
     }
 
-    if !carry.is_empty() {
-        return Err(CameraError::Config(format!(
-            "dat replay file {} has {} trailing byte(s) after the last 8-byte record",
-            path.display(),
-            carry.len()
-        )));
-    }
+    // Bytes left in `carry` are the start of a record in a file that was cut
+    // off, for example by a full drive. Every record before them is good.
 
     let (width, height) =
         infer_geometry(&events, explicit_width, explicit_height, path, "dat replay")?;
@@ -577,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_record_size_or_truncated_tail() {
+    fn rejects_an_invalid_record_size() {
         let path = temp_dat("badsize");
         let mut bytes = b"% Version 2\n".to_vec();
         bytes.extend_from_slice(&[12, 16]);
@@ -585,14 +585,20 @@ mod tests {
         let err = parse_dat(&path, &AtomicBool::new(false)).unwrap_err();
         assert!(err.to_string().contains("record size"), "{err}");
         fs::remove_file(&path).unwrap();
+    }
 
-        let tail_path = temp_dat("tail");
-        let mut tail = b"% Version 2\n".to_vec();
-        tail.extend_from_slice(&[12, 8]);
-        tail.extend_from_slice(&[1, 2, 3]);
-        fs::write(&tail_path, tail).unwrap();
-        let err = parse_dat(&tail_path, &AtomicBool::new(false)).unwrap_err();
-        assert!(err.to_string().contains("trailing byte"), "{err}");
-        fs::remove_file(&tail_path).unwrap();
+    #[test]
+    fn a_file_that_was_cut_off_opens_up_to_the_last_whole_event() {
+        let path = temp_dat("tail");
+        let mut bytes = b"% Version 2\n% Width 64\n% Height 32\n".to_vec();
+        bytes.extend_from_slice(&[12, 8]);
+        bytes.extend_from_slice(&7_u32.to_le_bytes());
+        bytes.extend_from_slice(&(3_u32 | (4 << 14) | (1 << 28)).to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3]);
+        fs::write(&path, bytes).unwrap();
+        let (events, _, _) = parse_dat(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].x, events[0].y, events[0].timestamp), (3, 4, 7));
+        fs::remove_file(&path).unwrap();
     }
 }

@@ -52,63 +52,7 @@ analysis run is active. See [In-App Updates](./features/in-app-updates.md).
 The `.tar.gz` and portable `.zip` archives cannot self-update — install from the DMG, AppImage, or
 setup if you want that.
 
-## Release Workflow
-
-Releases are automated via [release-please](https://github.com/googleapis/release-please). No manual
-tagging is needed.
-
-1. Merge PRs to `main` using [conventional commits](https://www.conventionalcommits.org/):
-   - `feat: …` → minor bump
-   - `fix: …` → patch bump
-   - `feat!: …` or a `BREAKING CHANGE:` footer → major bump
-   - `chore:`, `docs:`, `test:` → no bump
-2. release-please opens or updates a **Release PR** accumulating `CHANGELOG.md` entries and the
-   `Cargo.toml` version bump.
-3. Merging the Release PR creates the tag and GitHub release, and — in the same workflow run —
-   calls the release build, which attaches all seven assets.
-
-### Plugins after a release
-
-The first-start window and **Add Plugins…** install plugins from `muthmann/augur-plugins`. That
-repository builds against an AugurRS release tag, so publish it right after an
-AugurRS release that changes the plugin ABI, and before announcing the release.
-Until then an installation from the window fails with a message. This also applies
-to a plugin that is new in the catalog: its first release must be public before
-the AugurRS release that lists it is announced.
-
-### Why the build is not triggered by the tag
-
-release-please pushes the tag using the default `GITHUB_TOKEN`, and GitHub deliberately does not
-start workflow runs from `GITHUB_TOKEN`-created events. A `on: push: tags` trigger therefore never
-fires — which is why `v1.0.0` was published with zero assets. `release-please.yml` calls
-`release.yml` directly instead, which needs no personal access token.
-
-### Testing packaging without cutting a tag
-
-- Any pull request touching `resources/`, `assets/`, `.github/`, or the manifests runs the
-  **Packaging** workflow, which builds every installer and publishes nothing. Download them from the
-  run's artifacts.
-- **Release** can also be started manually (`workflow_dispatch`) with a `tag` and a `publish`
-  toggle, to rebuild an existing release or dry-run from a branch.
-
-### Manual release (fallback)
-
-```bash
-cargo install cargo-release
-cargo release patch --dry-run
-cargo release patch --execute
-```
-
-A tag pushed this way carries a real user's credentials, so it does trigger workflows normally.
-
-## Toolchain
-
-`rust-toolchain.toml` pins the exact Rust version, and CI reads it rather than tracking `stable`.
-An unpinned toolchain meant a new clippy release could turn a green branch red without a code
-change. Bump it deliberately, in its own commit, with the lint fallout fixed.
-
-Use the rustup shim (`~/.cargo/bin/cargo`) locally — a Homebrew-installed `cargo` earlier on `PATH`
-ignores `rust-toolchain.toml`, so checks would run against a different compiler than CI.
+How a release is built is described in [Release Distribution](./features/release-distribution.md).
 
 ## Known Limitations
 

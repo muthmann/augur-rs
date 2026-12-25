@@ -394,15 +394,12 @@ mod enabled {
             } else {
                 "Add Plugins"
             };
-            let mut open = true;
+            let mut open = !crate::theme::closed_by_escape(ctx, title);
             let mut clicked = Clicked::default();
-            egui::Window::new(crate::theme::window_title(title))
-                .id(egui::Id::new("plugin_picker"))
+            crate::theme::window(ctx, title)
                 .open(&mut open)
-                .collapsible(false)
                 .resizable(false)
                 .default_width(440.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.set_width(440.0);
                     clicked = self.contents(ui, present, first_time);

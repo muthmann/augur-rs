@@ -2,8 +2,7 @@
 
 ## Summary
 
-`augur-gui` now follows the prototype viewer hierarchy for both the shared 2D preview and the host
-3D investigation pane:
+The 2D preview and the 3D pane share one structure:
 
 - the viewport itself
 - the replay transport directly below it when replay is active
@@ -21,7 +20,7 @@ and diagnostics are below the image.
   viewers use the same row order: header, toolbar, canvas, transport, footer.
 - In split mode, the header and 2D toolbar are shared across the central viewer column; only the
   actual 2D and 3D viewport band is split.
-- The 2D footer now shows a one-line summary with preview throughput (□ Mev/s · ↑ MB/s · ◯ elapsed),
+- The 2D footer shows a one-line summary with preview throughput (□ Mev/s · ↑ MB/s · ◯ elapsed),
   frame ON/OFF balance, hover readout, and ruler measurements. Expanded diagnostics keep pipeline stats, runtime-dirty state,
   analysis warnings, notices, replay-open progress, and errors.
 - The same footer line carries the live **sensor conditions** — scene illumination and die
@@ -31,24 +30,22 @@ and diagnostics are below the image.
   stale (`settings::MONITORING_STALE_AFTER_S`) or the last poll failed: a frozen light level
   sitting beside live throughput numbers would read as current when it is not. The full readout,
   including measured dead time, stays in Camera Settings → Sensor Readout.
-- The viewer head no longer prints a `1 2D  2 Split  3 3D` hint. The pill cluster in the menu bar
-  is the control itself and carries each shortcut in its hover text.
-- The 3D canvas now overlays compact `ISO` / `XY` / `XT` / `YT`, reset, fit, and focus controls
-  directly on the viewport instead of reserving a tall text toolbar above it.
+- The layout switch in the menu bar shows each shortcut in its hover text.
+- The 3D canvas overlays compact `ISO` / `XY` / `XT` / `YT`, reset, fit, and focus controls
+  directly on the viewport.
 - In split mode, point-size, raw-history, and max-point controls also live in that canvas overlay
   so the user does not scroll a separate right-pane strip just to tune 3D context.
 - The 3D overlay keeps one compact horizontal control row for:
   - point scale
   - raw-event history range
   - raw-event max-point budget
-- The 3D footer now summarizes visible layers, point count, retained history, and active focus
+- The 3D footer summarizes visible layers, point count, retained history, and active focus
   volume on one line; its hover text explains the orientation.
 - There is no separate display strip. Scale-bar settings are in the `View` menu.
 - The 3D-only layout uses the same transport, statistics, and diagnostics rows as the other two.
 - The height of the status rows is measured, so opened diagnostics shrink the image (up to 220 px,
   then they scroll) instead of being cut off.
-- The split divider spans only the viewport band between shared chrome rows. It no longer runs
-  through the header, toolbar, replay transport, and diagnostics footer.
+- The split divider spans only the viewport band between the shared rows.
 - The 2D canvas keeps a minimum vertical budget in tight split panes so the toolbar
   cannot consume the whole pane and leave only a blank sliver.
 - In replay/read-only viewer paths, the 2D canvas auto-fits the active hardware ROI. If replay
@@ -68,8 +65,8 @@ and diagnostics are below the image.
 
 | File | Role |
 |---|---|
-| `augur-gui/src/viewer_widget.rs` | shared 2D toolbar/footer composition and diagnostics |
-| `augur-gui/src/inspection_3d.rs` | 3D toolbar/footer composition and retained-history status |
+| `augur-gui/src/viewer_widget/` | shared 2D toolbar/footer composition and diagnostics |
+| `augur-gui/src/inspection_3d/overlay.rs` | 3D toolbar/footer composition and retained-history status |
 
 ## Verification
 

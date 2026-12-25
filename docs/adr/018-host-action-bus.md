@@ -4,6 +4,10 @@
 
 Accepted
 
+Superseded in part by [ADR 040](./040-v3-generic-neuromorphic-architecture.md): the host calls `Plugin::on_action` directly. The request queue on the
+context bus and its retirement rules are historical, and the `Cluster` scope is now `Group`. Host-rendered,
+declared actions remain in force. See [Plugin Actions](../features/investigation-action-requests.md).
+
 ## Context
 
 Stages 1–3 of the Investigation Trustworthiness Pass gave the host enough

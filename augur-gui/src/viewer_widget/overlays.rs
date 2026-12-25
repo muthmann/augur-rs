@@ -307,7 +307,32 @@ pub(super) fn paint_sensor_line_with_shadow(
     );
 }
 
-pub(super) fn paint_outlined_text(
+/// A text above `pos` that stays readable on any image and inside `bounds`.
+pub(super) fn paint_label(
+    painter: &egui::Painter,
+    bounds: egui::Rect,
+    pos: egui::Pos2,
+    text: &str,
+) {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(13.0),
+        egui::Color32::WHITE,
+    );
+    let size = galley.size() + egui::vec2(12.0, 6.0);
+    let plate = egui::Align2::CENTER_BOTTOM.anchor_size(pos - egui::vec2(0.0, 8.0), size);
+    let shift = (bounds.min - plate.min).max(egui::Vec2::ZERO)
+        - (plate.max - bounds.max).max(egui::Vec2::ZERO);
+    let plate = plate.translate(shift);
+    painter.rect_filled(plate, 4.0, egui::Color32::from_black_alpha(200));
+    painter.galley(
+        plate.min + egui::vec2(6.0, 3.0),
+        galley,
+        egui::Color32::WHITE,
+    );
+}
+
+fn paint_outlined_text(
     painter: &egui::Painter,
     pos: egui::Pos2,
     anchor: egui::Align2,

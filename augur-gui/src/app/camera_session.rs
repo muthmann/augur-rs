@@ -3,12 +3,12 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, OnceLock},
     time::{Duration, Instant},
 };
 
 use sha2::{Digest, Sha256};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 use augur_core::{
     camera::CameraDriverRegistry,
@@ -443,8 +443,19 @@ pub(super) fn configuration_readback_verdict(
     }
 }
 
+/// Offset of the computer's time zone. Found out at the start of the program:
+/// on Linux it can only be read safely while there is a single thread.
+static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+pub(crate) fn remember_local_time_zone() {
+    let _ = LOCAL_OFFSET.set(UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
+}
+
+/// Time for file names, as the clock on the wall shows it. Metadata inside the
+/// files uses UTC with an explicit offset.
 pub(super) fn format_timestamp_now() -> String {
-    let now = OffsetDateTime::now_utc();
+    let offset = LOCAL_OFFSET.get().copied().unwrap_or(UtcOffset::UTC);
+    let now = OffsetDateTime::now_utc().to_offset(offset);
     format!(
         "{:04}{:02}{:02}_{:02}{:02}{:02}",
         now.year(),
@@ -456,6 +467,24 @@ pub(super) fn format_timestamp_now() -> String {
     )
 }
 
+/// The name without a trailing `_YYYYMMDD_HHMMSS`, so that a new timestamp
+/// replaces the old one.
+fn without_timestamp(stem: &str) -> &str {
+    let digits = |text: &str, count: usize| {
+        text.len() == count && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut parts = stem.rsplitn(3, '_');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(time), Some(date), Some(name))
+            if digits(time, 6) && digits(date, 8) && !name.is_empty() =>
+        {
+            name
+        }
+        _ => stem,
+    }
+}
+
+/// `name.raw` becomes `name_YYYYMMDD_HHMMSS.raw`.
 pub(super) fn insert_timestamp_suffix(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
@@ -463,6 +492,7 @@ pub(super) fn insert_timestamp_suffix(path: &Path) -> PathBuf {
         .unwrap_or("output");
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("raw");
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = without_timestamp(stem);
     let ts = format_timestamp_now();
     parent.join(format!("{stem}_{ts}.{ext}"))
 }
@@ -1398,7 +1428,21 @@ impl CameraApp {
                     );
                 }
             },
-            ConfigurationReadbackVerdict::Refused { code, message } => match pending.kind {
+            ConfigurationReadbackVerdict::Refused { code, message } => {
+                self.refuse_pending_camera_configuration(pending, code, message);
+            }
+        }
+    }
+
+    /// Answers a plugin whose configuration did not make it to the sensor, and
+    /// brings back the previous one first.
+    pub(super) fn refuse_pending_camera_configuration(
+        &mut self,
+        pending: PendingCameraConfiguration,
+        code: &str,
+        message: String,
+    ) {
+        match pending.kind {
                 PendingCameraConfigurationKind::Apply(apply) => {
                     let rollback = apply.rollback;
                     match self.apply_plugin_camera_configuration_now(rollback.clone()) {
@@ -1418,7 +1462,7 @@ impl CameraApp {
                                 required_generation,
                                 submitted_at: Instant::now(),
                                 kind: PendingCameraConfigurationKind::RollbackAfterFailedApply {
-                                    rejection_code: code.into(),
+                                    rejection_code: code.to_owned(),
                                     rejection_message: message,
                                 },
                             });
@@ -1442,7 +1486,6 @@ impl CameraApp {
                     code,
                     message,
                 ),
-            },
         }
     }
 

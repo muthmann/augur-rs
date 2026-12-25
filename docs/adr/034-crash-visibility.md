@@ -79,8 +79,9 @@ to — a diagnostic nobody can find is not a diagnostic.
   handful per recording), all outside the capture path.
 - The log grows without bound. Sessions are one line each and panics are rare,
   so this is left until it is a problem worth a rotation policy.
-- A breadcrumb is per-pid, so two concurrent instances do not report each other
-  as crashed. A stale breadcrumb from a *running* instance would be misreported,
-  so breadcrumb handling must distinguish stale processes from live instances.
+- A running instance keeps its breadcrumb locked, so two concurrent instances do
+  not report each other as crashed. The operating system lifts the lock however
+  the program ends. On a network drive without locks, a second instance can still
+  report the first one.
 - **This records deaths; it does not prevent them.** The crash that prompted the
   ADR is still unexplained. What changes is that the next one will not be.

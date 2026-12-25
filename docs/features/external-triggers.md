@@ -1,19 +1,20 @@
 # External triggers & plugin execution context
 
-> Feature brief — plugin ABI v5 (ADR 026)
+> Feature brief — ADR 026, ADR 042
 
 ## What it does
 
-- **Sensor:** the EVK4 `TRIG_IN` input (channel 0) can be enabled in
-  Settings → External Triggers (or `CameraConfig.external_triggers` in
-  TOML). Each electrical edge inserts an EVT3 `EXT_TRIGGER` event into the
-  stream, timestamped on the same clock as pixel events. The toggle cannot
-  change while streaming.
+- **Sensor:** cameras that declare trigger channels show an **External
+  Triggers** section in the left settings panel (TOML: `[external_triggers]`).
+  On the EVK4 this is the `TRIG_IN` input, channel 0. Each electrical edge
+  inserts an EVT3 `EXT_TRIGGER` event into the stream, timestamped on the same
+  clock as pixel events. The EVK4 rejects a change while it streams, so set the
+  toggle before starting the preview.
 - **Delivery:** trigger edges are carried through live decode, RAW
   recording/replay, and offline analysis, and delivered to plugins as
   `frame.external_triggers()` (`&[FfiExternalTriggerEvent]`,
   `{timestamp_us, id, is_rising()}`) beside `frame.events()`.
-- **Live counter:** Settings → External Triggers shows a decode-level edge
+- **Live counter:** the same section shows a decode-level edge
   counter (`PipelineStatsSnapshot.triggers_total`) plus the age of the last
   edge. It counts *every* decoded edge (rising **and** falling) at decode
   time — before frame windowing, best-effort preview drops, and the
@@ -35,8 +36,9 @@
 |------|------------------|
 | Live preview / live worker | Best-effort (a dropped preview frame drops its triggers) |
 | RAW recording → replay | Exact — recompute final results from the `.raw` file |
+| Decoded recording (`.es`, `.dat`) | Not stored. GUI and CLI say so before the recording and count the missing edges afterwards (ADR 042) |
 | Offline analysis (RAW input) | Exact, windowed like CD events |
-| Decoded imports (CSV/HDF5/packed) | Not carried in v1 (empty slice) |
+| Decoded imports (all formats except `.raw`) | Not carried (empty slice) |
 
 - **Preview is annotations-only.** CD events alone open and close preview
   frame windows; trigger edges ride along on whichever CD-driven frame their
@@ -64,14 +66,14 @@
 - The decoder extends CD and trigger timestamps across observed sensor
   rollovers. Augur applies one fixed seek-epoch offset to both streams and
   clamps regressions independently; it never adds another rollover per trigger.
-- Only trigger channel 0 is supported; other channels are rejected at
-  config validation.
+- Each camera declares its trigger channels. Enabling a channel that the opened
+  camera does not declare is rejected; the EVK4 has channel 0 only.
 
 ## Key code
 
 - `augur-event-types`: `ExternalTriggerEvent`, `EventChunk.triggers`
 - `augur-core/src/evt3_timestamps.rs`: `Evt3TimestampMapper`
-- `augur-core/src/pipeline.rs`: decoder + frame windowing + EOF flush;
+- `augur-core/src/pipeline/{decoder,stats}.rs`: decoder + frame windowing + EOF flush;
   `bound_pending_triggers` cap; `PipelineStatsSnapshot.{triggers_total,
   last_trigger_age_s, triggers_dropped}` edge counters
 - `augur-gui/src/settings.rs`: live edge-counter and drop readout under the
@@ -79,5 +81,5 @@
 - `augur-core/src/replay.rs`: replay fetch, duration scan, time advance
 - `augur-prophesee/src/sensors/imx636.rs`: enable/disable register sequences
 - `augur-plugin-api`: `FfiPreviewFrame.external_triggers`,
-  `FfiPluginContext.execution`, `ExecutionContext`, ABI v5
+  `FfiPluginContext.execution`, `ExecutionContext`
 - `augur-runtime`: `LiveAnalysisJob.execution`, offline pass context

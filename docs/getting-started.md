@@ -82,7 +82,7 @@ cargo run -p augur-gui --bin AugurRS
 1. Use `File -> Open Recording…` to load a `.raw`, `.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, or `.h5` / `.hdf5` file.
 2. Press `2` or use the toolbar to switch to split 2D+3D view.
 3. Use the timeline to scrub through the recording.
-4. Enable plugins from `Analysis` to run live analysis on the replayed data.
+4. Switch plugins on in the **Analysis** panel on the right to analyze the replayed data. For exact results, use `Analysis -> New Analysis…`.
 5. Click markers in 2D, rows in tables, or points in 3D — selections are linked across all views.
 6. Press `L` to link the 2D ROI to the 3D view for spatial filtering.
 
@@ -92,7 +92,7 @@ HDF5 replay requires a build with the `hdf5` feature as described above. AEDAT 4
 
 AugurRS does not bundle a built-in camera simulator. Virtual cameras, simulators, and third-party hardware backends are loaded dynamically as ABI v7 **camera-source plugins** (`CameraSourcePlugin`).
 
-In the GUI, installed camera-source plugins appear automatically in the `Camera` menu under `Hardware drivers` or `Virtual / plugin sources`. Connected cameras are listed by model and serial number. Select one and choose `Camera -> Preview`. On the CLI, enumerate registered drivers and inspect a specific driver with:
+In the GUI, installed camera-source plugins appear automatically in the `Camera` menu under `Hardware drivers` or `Virtual / plugin sources`. Connected cameras are listed by model and serial number. Select one and choose `Camera -> Start Preview`. On the CLI, enumerate registered drivers and inspect a specific driver with:
 
 ```bash
 cargo run --bin augur -- devices
@@ -122,7 +122,7 @@ Windows ships no driver for the EVK4, so without one the camera appears in Devic
 **Other devices** (Code 28) and AugurRS reports:
 
 ```text
-transport error: no Treuzell-compatible EVK device found
+No camera found. Check the cable, and that no other program uses the camera.
 ```
 
 Install the [Prophesee Metavision SDK](https://www.prophesee.ai/metavision-intelligence/) for
@@ -131,8 +131,37 @@ Then replug the camera. It should now appear under **Universal Serial Bus device
 
 ### Linux Permissions
 
-A non-root user needs write access to the USB device, which is usually granted with a udev rule for
-the camera's USB vendor and product ID.
+A non-root user needs write access to the USB device. Create `/etc/udev/rules.d/88-evk4.rules` with
+the USB IDs of the EVK4:
+
+```text
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="00f4", MODE="0666"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="00f5", MODE="0666"
+```
+
+Then reload the rules and replug the camera:
+
+```bash
+sudo udevadm control --reload-rules
+```
+
+### Linux: Recording While the Computer Is Busy
+
+During a recording AugurRS wants to run before other programs, so that a busy computer cannot cause gaps. macOS and
+Windows allow this. Linux only allows it to users with a matching limit. To set it, create
+`/etc/security/limits.d/augur.conf` with your user name:
+
+```text
+your-name - nice -11
+```
+
+Log out and in again. `bash -c "ulimit -e"` should then print `31`. Without this, do not run other heavy work during a
+recording.
+
+### Linux: File Dialogs
+
+`Open Recording…` and the other file dialogs come from the desktop. If nothing opens, install `xdg-desktop-portal`
+with the package for your desktop, such as `xdg-desktop-portal-gtk`, or `zenity`.
 
 ## Confirm the Camera Is Reachable
 
@@ -192,6 +221,7 @@ Suggested first run:
 
 ## Next Steps
 
+- Use [Troubleshooting](./troubleshooting.md) when something does not work
 - Use [GUI usage](./gui.md) for the investigation workspace, cross-view analysis, and plugin workflows
 - Use [Investigation Workspace](./features/investigation-workspace.md) for details on linked 2D/3D views, selection, and layer styling
 - Use [Configuration reference](./configuration.md) to create a reusable TOML file

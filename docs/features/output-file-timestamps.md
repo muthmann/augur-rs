@@ -6,7 +6,7 @@ Prevents accidental overwrite of existing recordings and provides automatic time
 
 ### Default filename
 
-The default file name is `output_YYYYMMDD_HHMMSS.raw` using UTC time at application startup. The folder is the current directory, or `~/AugurRS` when the app was double-clicked and has no useful current directory. The path is always absolute, and the save dialog opens in that folder.
+The default file name is `output_YYYYMMDD_HHMMSS.raw` (`.es` for cameras that deliver decoded events) using the computer's local time at application startup. The folder is the current directory, or `~/AugurRS` when the app was double-clicked and has no useful current directory. The path is always absolute, and the save dialog opens in that folder.
 
 ### Overwrite protection
 
@@ -24,17 +24,17 @@ Because both mechanisms above rename the target, the path in the output field is
 the answer. Every place that names the destination reads the path the pipeline actually opened:
 
 - the top-bar status chip: `Recording · output_20260801_101500.raw`
-- the `Recording saved: <path>` message, and the empty preview, which also offers to replay the file
-- the sensor-telemetry companion filename preview
-- the idle message after the recording stops: `Camera idle. Last recording written to <path>.`
+- the line `Writing to <name>` in the **Recording** section, when the name differs from the one typed in
+- the message after the recording, the line below the image, and the empty preview, which also offers to
+  replay the file
+- the tooltip of **Record sensor monitoring** details, with the path of the CSV file
 
 ## Implementation
 
-All timestamp logic lives in `augur-gui/src/app.rs`:
+All timestamp logic lives in `augur-gui/src/app/camera_session.rs` and `capture_replay.rs`:
 
-- `format_timestamp_now()` — formats current UTC time as `YYYYMMDD_HHMMSS` using only `std::time::SystemTime` (no external dependency).
-- `civil_from_days()` — epoch-day to calendar-date conversion (Howard Hinnant algorithm).
-- `insert_timestamp_suffix()` — splices `_YYYYMMDD_HHMMSS` between the file stem and extension.
+- `format_timestamp_now()` — formats the current local time as `YYYYMMDD_HHMMSS`. The sidecar's `recording_date` stays in UTC.
+- `insert_timestamp_suffix()` — splices `_YYYYMMDD_HHMMSS` between the file stem and extension. A timestamp already at the end of the name is replaced.
 - `validated_output_path()` — applies the always-timestamp and exists-check logic before the path reaches the pipeline.
 - `CameraApp::active_recording_path` — the resolved path, set by `begin_recording` and taken by
   `stop_pipeline_with_failure`.

@@ -12,7 +12,9 @@ use crossbeam_channel::Sender;
 use evt3_core::{CdEvent as Evt3CdEvent, Evt3Decoder, TriggerEvent as Evt3TriggerEvent};
 
 use super::{
-    stats::PipelineStatsInner, CameraConfig, CdEvent, LiveEventSource, PREVIEW_FRAME_QUEUE_CAPACITY,
+    stats::PipelineStatsInner,
+    tally::{Evt3Tally, StreamTally},
+    CameraConfig, CdEvent, LiveEventSource, PREVIEW_FRAME_QUEUE_CAPACITY,
 };
 use crate::{
     camera::{SensorMonitoring, SensorMonitoringSelection},
@@ -41,6 +43,12 @@ pub trait PreviewDecoder: Send + 'static {
         Ok(())
     }
 
+    /// A counter for everything that passes through the stream, for formats that
+    /// have one. It runs apart from this decoder, which may miss packets.
+    fn stream_tally(&self) -> Option<Box<dyn StreamTally>> {
+        None
+    }
+
     fn estimate_event_count(bytes: &[u8]) -> u64
     where
         Self: Sized,
@@ -61,6 +69,10 @@ impl PreviewDecoder for Box<dyn PreviewDecoder> {
 
     fn finish_stream(&mut self) -> Result<()> {
         (**self).finish_stream()
+    }
+
+    fn stream_tally(&self) -> Option<Box<dyn StreamTally>> {
+        (**self).stream_tally()
     }
 }
 
@@ -199,6 +211,10 @@ impl PreviewDecoder for Evt3CorePreviewDecoder {
     fn finish_stream(&mut self) -> Result<()> {
         self.inner.finish_stream_lenient();
         Ok(())
+    }
+
+    fn stream_tally(&self) -> Option<Box<dyn StreamTally>> {
+        Some(Box::<Evt3Tally>::default())
     }
 
     fn estimate_event_count(bytes: &[u8]) -> u64 {
@@ -513,6 +529,90 @@ pub(super) fn split_frame_triggers(
     std::mem::replace(pending_triggers, remainder)
 }
 
+/// A jump in a replay: which image the consumer waits for, and what happens
+/// after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewJump {
+    /// The first image that ends at or after this time is delivered even if
+    /// the consumer is slow. The images before it are only in the way.
+    pub target_us: u64,
+    /// Wait after that image until [`super::PipelineController::resume_preview`]
+    /// or the next jump, so that the image after it is not lost.
+    pub then_wait: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewFlow {
+    Running,
+    Jumping(PreviewJump),
+    Waiting,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PreviewGate(Arc<Mutex<PreviewFlow>>);
+
+impl PreviewGate {
+    pub(super) fn new(jump: Option<PreviewJump>) -> Self {
+        Self(Arc::new(Mutex::new(
+            jump.map_or(PreviewFlow::Running, PreviewFlow::Jumping),
+        )))
+    }
+
+    fn flow(&self) -> std::sync::MutexGuard<'_, PreviewFlow> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn jump(&self, jump: PreviewJump) {
+        *self.flow() = PreviewFlow::Jumping(jump);
+    }
+
+    pub(super) fn wait(&self) {
+        *self.flow() = PreviewFlow::Waiting;
+    }
+
+    pub(super) fn run(&self) {
+        *self.flow() = PreviewFlow::Running;
+    }
+
+    fn is_jumping(&self) -> bool {
+        matches!(*self.flow(), PreviewFlow::Jumping(_))
+    }
+
+    /// Returns when an image that ends at `window_end_us` may be sent. For the
+    /// wanted image there is a free place in the queue then.
+    fn pass(&self, frame_tx: &Sender<PreviewFrame>, window_end_us: u64, is_last: bool) {
+        loop {
+            let flow = *self.flow();
+            let hold = match flow {
+                PreviewFlow::Running => false,
+                PreviewFlow::Waiting => true,
+                PreviewFlow::Jumping(jump) => {
+                    (is_last || window_end_us >= jump.target_us) && frame_tx.is_full()
+                }
+            };
+            if !hold {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn delivered(&self, window_end_us: u64) {
+        let mut flow = self.flow();
+        if let PreviewFlow::Jumping(jump) = *flow {
+            if window_end_us >= jump.target_us {
+                *flow = if jump.then_wait {
+                    PreviewFlow::Waiting
+                } else {
+                    PreviewFlow::Running
+                };
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_preview_frame(
     frame_tx: &Sender<PreviewFrame>,
@@ -530,6 +630,8 @@ pub(super) fn emit_preview_frame(
     height: u16,
     pixel_count: usize,
     window_end_us: u64,
+    gate: &PreviewGate,
+    is_last: bool,
 ) {
     let Some(window_start_us) = *frame_start_ts else {
         return;
@@ -566,6 +668,7 @@ pub(super) fn emit_preview_frame(
         }
     };
 
+    gate.pass(frame_tx, window_end_us, is_last);
     if frame_tx.is_full() {
         reset_preview_frame_accumulators(
             frame_buffers,
@@ -612,6 +715,7 @@ pub(super) fn emit_preview_frame(
     };
     match frame_tx.try_send(frame) {
         Ok(()) => {
+            gate.delivered(window_end_us);
             if let Ok(mut s) = stats_preview.lock() {
                 s.record_preview_frame_queue_depth(frame_tx.len());
                 s.record_preview_frame_send_time(frame_send_started.elapsed());
@@ -685,6 +789,7 @@ pub(super) struct PreviewAccumulator {
     pub(super) recording_event_cursor: Option<CursorId>,
     pub(super) acq_preview: Arc<AtomicU64>,
     pub(super) raw_events_preview: Arc<AtomicBool>,
+    pub(super) gate: PreviewGate,
 }
 
 impl PreviewAccumulator {
@@ -698,6 +803,7 @@ impl PreviewAccumulator {
         recording_event_cursor: Option<CursorId>,
         acq_preview: Arc<AtomicU64>,
         raw_events_preview: Arc<AtomicBool>,
+        gate: PreviewGate,
     ) -> Self {
         let pixel_count = width as usize * height as usize;
         Self {
@@ -717,6 +823,7 @@ impl PreviewAccumulator {
             recording_event_cursor,
             acq_preview,
             raw_events_preview,
+            gate,
         }
     }
 
@@ -728,8 +835,7 @@ impl PreviewAccumulator {
         self.pending_triggers.extend_from_slice(packet_triggers);
         if let Ok(mut s) = self.stats_preview.lock() {
             let now = Instant::now();
-            s.record_packet(now, 0, events.len() as u64);
-            s.record_triggers(now, packet_triggers.len());
+            s.record_previewed(now, events.len() as u64, packet_triggers.len());
             let first = events
                 .first()
                 .map(|event| event.timestamp)
@@ -743,7 +849,7 @@ impl PreviewAccumulator {
                 .chain(packet_triggers.last().map(|t| t.timestamp_us))
                 .max();
             if let (Some(first), Some(last)) = (first, last) {
-                s.record_event_timestamps(first, last);
+                s.record_previewed_timestamps(first, last);
             }
         }
         let dropped = bound_pending_triggers(&mut self.pending_triggers);
@@ -808,6 +914,8 @@ impl PreviewAccumulator {
                     self.height,
                     self.pixel_count,
                     ev.timestamp,
+                    &self.gate,
+                    false,
                 );
             }
         }
@@ -822,7 +930,10 @@ impl PreviewAccumulator {
         if self.frame_start_ts.is_none() {
             self.frame_start_ts = self.pending_triggers.first().map(|t| t.timestamp_us);
         }
-        if let (Some(t0), false) = (self.frame_start_ts, self.pending_triggers.is_empty()) {
+        // The rest of a file is shorter than one image. It is shown when it
+        // carries trigger edges, or when a jump asked for the end.
+        let wanted = !self.pending_triggers.is_empty() || self.gate.is_jumping();
+        if let (Some(t0), true) = (self.frame_start_ts, wanted) {
             let window_end_us = self
                 .pending_triggers
                 .last()
@@ -848,6 +959,8 @@ impl PreviewAccumulator {
                 self.height,
                 self.pixel_count,
                 window_end_us,
+                &self.gate,
+                true,
             );
         }
     }

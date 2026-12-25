@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 use augur_plugin_api::PluginInput;
@@ -32,6 +33,10 @@ pub struct PluginManifest {
     #[serde(default)]
     pub min_augur_version: Option<String>,
     pub description: Option<String>,
+    /// How to use the plugin, as Markdown. The host shows it behind a `?` on
+    /// the plugin's card.
+    #[serde(default)]
+    pub help: Option<String>,
     pub domain: Option<String>,
     pub library: Option<String>,
     /// Closed host-command verbs this plugin may emit. Declaration is only
@@ -253,30 +258,41 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Shows a folder in the file manager of the desktop.
 pub fn open_directory(path: &Path) -> Result<(), String> {
-    let status = if cfg!(target_os = "macos") {
-        Command::new("open").arg(path).status()
-    } else if cfg!(target_os = "windows") {
-        Command::new("explorer").arg(path).status()
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
     } else {
-        Command::new("xdg-open").arg(path).status()
+        "xdg-open"
+    };
+    let failed = |reason: String| format!("Could not open {}: {reason}", path.display());
+    let mut child = Command::new(program)
+        .arg(path)
+        .spawn()
+        .map_err(|err| failed(format!("{program}: {err}")))?;
+    // `explorer` reports a failure even when the folder opens.
+    if !cfg!(windows) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => return Err(failed(format!("{program} ended with {status}"))),
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(err) => return Err(failed(err.to_string())),
+            }
+        }
     }
-    .map_err(|err| format!("opening {} failed: {err}", path.display()))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "opening {} failed with status {status}",
-            path.display()
-        ))
-    }
+    // On some Linux desktops the command runs until the window closes.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 pub fn plugin_phase_label(input: PluginInput) -> &'static str {
     match input {
-        PluginInput::FrameOnly => "FrameOnly",
-        PluginInput::RawEvents => "RawEvents",
-        PluginInput::DerivedData => "DerivedData",
+        PluginInput::FrameOnly => "Images",
+        PluginInput::RawEvents => "Events",
+        PluginInput::DerivedData => "Results of other plugins",
     }
 }

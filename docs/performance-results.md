@@ -1,5 +1,10 @@
 # Performance review implementation and comparison
 
+> A record of the work from October 2026. Numbers and test counts are those of that day. Capture has changed since: 64
+> USB transfers, a 128 MiB buffer, exact event counts, and a raised reader priority. See
+> [performance](./performance.md) and [recording completeness](./features/recording-completeness.md) for the present
+> state.
+
 Date: 2026-10-21. Baseline: `142ccb3877151a172979c2cec6a5efee599831d0`.
 Host: macOS 26.6.2, Apple M1 Pro, arm64, Rust/Cargo 1.95.0, Metal.
 
@@ -303,7 +308,7 @@ The review distinguishes the nine proposals from later, evidence-gated options:
 - Arbitrary RAW seek indexing needs complete EVT3 checkpoints or verified
   resynchronization. This change implements the forward-reader task; the cold
   arbitrary-range reader remains. A byte offset alone is not a valid checkpoint.
-- Capture retains eight asynchronous transfers, the 256-buffer pool, stop-drain
+- This change kept eight asynchronous transfers, the 256-buffer pool, stop-drain
   behavior and USB servicing. Existing partial-transfer/drain tests remain.
   Queue sizing and physical ingress under competing disk I/O still need camera
   burst/stall traces; no new pool size is justified by these replay results.

@@ -1,3 +1,4 @@
+use crate::help::{self, Topic};
 use augur_core::{
     camera::{CameraCapabilities, CameraParameterKind, CameraParameterSpec, CameraParameterValue},
     config::{CameraConfig, RoiConfig},
@@ -20,16 +21,26 @@ const DEAD_TIME_TOOLTIP: &str = "Refractory period measured by the sensor's own 
 /// greyed out, so every section still opens and its values stay legible.
 fn section<R>(
     ui: &mut egui::Ui,
-    id_source: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
+    topic: Topic,
     default_open: bool,
-    right: Option<&str>,
+    count: Option<&str>,
     read_only: bool,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
-    crate::theme::collapse(ui, id_source, label, default_open, right, |ui| {
-        ui.add_enabled_ui(!read_only, body).inner
-    })
+    crate::theme::collapse_with(
+        ui,
+        topic,
+        label,
+        default_open,
+        |ui| {
+            help::button(ui, topic);
+            if let Some(count) = count {
+                crate::theme::collapse_count(ui, count);
+            }
+        },
+        |ui| ui.add_enabled_ui(!read_only, body).inner,
+    )
 }
 
 // A UI aggregator that threads scattered app state into one settings panel;
@@ -65,8 +76,8 @@ pub fn draw_settings(
         let bias_count = format!("{bias_total} / {bias_total}");
         section(
             ui,
-            "settings_biases",
             "Biases",
+            Topic::BIASES,
             false,
             Some(&bias_count),
             read_only,
@@ -120,8 +131,8 @@ pub fn draw_settings(
         drew_section = true;
         section(
             ui,
-            "settings_camera_parameters",
             "Camera Settings",
+            Topic::CAMERA_PARAMETERS,
             true,
             None,
             read_only,
@@ -145,8 +156,8 @@ pub fn draw_settings(
         // camera.
         section(
             ui,
-            "settings_sensor_readout",
             "Sensor Readout",
+            Topic::SENSOR_READOUT,
             true,
             None,
             read_only,
@@ -154,7 +165,7 @@ pub fn draw_settings(
                 Some(snapshot) => draw_sensor_readout(ui, snapshot),
                 None => {
                     ui.small(
-                        "Illumination, die temperature and dead time appear while the camera runs.",
+                        "Illumination, sensor temperature, and dead time appear while the camera runs.",
                     );
                 }
             },
@@ -166,7 +177,7 @@ pub fn draw_settings(
             ui.separator();
         }
         drew_section = true;
-        section(ui, "settings_roi", "ROI", false, None, read_only, |ui| {
+        section(ui, "ROI", Topic::ROI, false, None, read_only, |ui| {
             ui.weak("Hardware Region of Interest. Only pixels inside this rectangle are active. Inactive pixels consume no power and produce no events.");
             crate::theme::field_label(ui, "Rect", Some("px"));
             ui.horizontal_wrapped(|ui| {
@@ -237,8 +248,8 @@ pub fn draw_settings(
         };
         section(
             ui,
-            "settings_pixel_mask",
             mask_title,
+            Topic::PIXEL_MASK,
             false,
             Some(&mask_count),
             read_only,
@@ -276,10 +287,10 @@ pub fn draw_settings(
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = crate::theme::sp::SP_2;
-                    ui.label("mask file");
+                    ui.label("Mask file");
                     ui.add(
                         egui::TextEdit::singleline(mask_file)
-                            .desired_width(ui.available_width() - 80.0),
+                            .desired_width((ui.available_width() - 80.0).max(60.0)),
                     );
                     if ui.button("Browse\u{2026}").clicked() {
                         if let Some(path) = rfd::FileDialog::new().pick_file() {
@@ -287,7 +298,29 @@ pub fn draw_settings(
                         }
                     }
                 });
-                if ui.button("Use mask file").clicked() {
+                let same_file = cfg
+                    .pixel_mask
+                    .mask_file
+                    .as_deref()
+                    .map(|path| path.to_string_lossy())
+                    .unwrap_or_default()
+                    == mask_file.trim();
+                let removes_file = mask_file.trim().is_empty() && !same_file;
+                let use_file = ui
+                    .add_enabled(
+                        !same_file,
+                        egui::Button::new(if removes_file {
+                            "Stop using the mask file"
+                        } else {
+                            "Use mask file"
+                        }),
+                    )
+                    .on_disabled_hover_text(if mask_file.trim().is_empty() {
+                        "Choose a file first."
+                    } else {
+                        "This file is in use."
+                    });
+                if use_file.clicked() {
                     cfg.pixel_mask.mask_file = if mask_file.trim().is_empty() {
                         None
                     } else {
@@ -326,7 +359,13 @@ pub fn draw_settings(
                     ui.small("No masked pixels configured.");
                 }
 
-                if ui.button("Clear masked pixels").clicked() {
+                if ui
+                    .add_enabled(
+                        !cfg.pixel_mask.masked_pixels.is_empty(),
+                        egui::Button::new("Clear masked pixels"),
+                    )
+                    .clicked()
+                {
                     cfg.pixel_mask.masked_pixels.clear();
                     changed = true;
                 }
@@ -343,57 +382,68 @@ pub fn draw_settings(
         drew_section = true;
         section(
             ui,
-            "settings_external_triggers",
             "External Triggers",
+            Topic::TRIGGERS,
             false,
             None,
             read_only,
             |ui| {
-                match capabilities.trigger_channels.as_slice() {
-                    [] => {
-                        ui.weak("Hardware trigger configuration is not exposed by this source.");
-                    }
-                    [single] => {
-                        cfg.external_triggers.channel = single.channel;
-                        if !single.description.is_empty() {
-                            ui.weak(&single.description);
-                        }
-                        changed |= ui
-                            .checkbox(&mut cfg.external_triggers.enabled, &single.label)
-                            .on_hover_text(&single.description)
-                            .changed();
-                    }
-                    channels => {
-                        let selected = channels
-                            .iter()
-                            .find(|c| c.channel == cfg.external_triggers.channel)
-                            .unwrap_or(&channels[0]);
-                        egui::ComboBox::from_id_salt("trigger_channel_select")
-                            .selected_text(&selected.label)
-                            .show_ui(ui, |ui| {
-                                for ch in channels {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut cfg.external_triggers.channel,
-                                            ch.channel,
-                                            &ch.label,
-                                        )
-                                        .changed();
-                                }
-                            });
-                        let active = channels
-                            .iter()
-                            .find(|c| c.channel == cfg.external_triggers.channel)
-                            .unwrap_or(&channels[0]);
-                        changed |= ui
-                            .checkbox(
-                                &mut cfg.external_triggers.enabled,
-                                "Enable external trigger",
-                            )
-                            .on_hover_text(&active.description)
-                            .changed();
-                    }
+                // Offering a change the camera is going to refuse only leads to
+                // an error on Apply Settings.
+                let fixed =
+                    pipeline_stats.is_some() && !capabilities.triggers_changeable_while_streaming;
+                if fixed && !read_only && !capabilities.trigger_channels.is_empty() {
+                    ui.small("Stop the camera to change the trigger input.");
                 }
+                ui.add_enabled_ui(!fixed, |ui| {
+                    match capabilities.trigger_channels.as_slice() {
+                        [] => {
+                            ui.weak(
+                                "Hardware trigger configuration is not exposed by this source.",
+                            );
+                        }
+                        [single] => {
+                            cfg.external_triggers.channel = single.channel;
+                            if !single.description.is_empty() {
+                                ui.weak(&single.description);
+                            }
+                            changed |= ui
+                                .checkbox(&mut cfg.external_triggers.enabled, &single.label)
+                                .on_hover_text(&single.description)
+                                .changed();
+                        }
+                        channels => {
+                            let selected = channels
+                                .iter()
+                                .find(|c| c.channel == cfg.external_triggers.channel)
+                                .unwrap_or(&channels[0]);
+                            egui::ComboBox::from_id_salt("trigger_channel_select")
+                                .selected_text(&selected.label)
+                                .show_ui(ui, |ui| {
+                                    for ch in channels {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut cfg.external_triggers.channel,
+                                                ch.channel,
+                                                &ch.label,
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            let active = channels
+                                .iter()
+                                .find(|c| c.channel == cfg.external_triggers.channel)
+                                .unwrap_or(&channels[0]);
+                            changed |= ui
+                                .checkbox(
+                                    &mut cfg.external_triggers.enabled,
+                                    "Enable external trigger",
+                                )
+                                .on_hover_text(&active.description)
+                                .changed();
+                        }
+                    }
+                });
 
                 if !recording_stores_triggers && !capabilities.trigger_channels.is_empty() {
                     ui.small(
@@ -449,8 +499,8 @@ pub fn draw_settings(
         drew_section = true;
         section(
             ui,
-            "settings_filters",
             "Digital Filters",
+            Topic::FILTERS,
             false,
             None,
             read_only,
@@ -591,25 +641,25 @@ fn draw_sensor_readout(ui: &mut egui::Ui, snapshot: &SensorMonitoringSnapshot) {
     // on the right edge whatever their width, and stay aligned if a label or
     // a unit ever changes length.
     if let Some(dead_time_us) = values.pixel_dead_time_us {
-        readout_row(ui, "dead time", &format_measurement(dead_time_us, "µs"))
+        readout_row(ui, "Dead time", &format_measurement(dead_time_us, "µs"))
             .on_hover_text(DEAD_TIME_TOOLTIP);
         any_reading = true;
     }
     if let Some(lux) = values.illumination_lux {
-        readout_row(ui, "illumination", &format_measurement(lux, "lux"))
+        readout_row(ui, "Illumination", &format_measurement(lux, "lux"))
             .on_hover_text("Scene illumination integrated by the sensor's LIFO block. Worth recording next to a bias setting, since the usable bias range depends on the light level.");
         any_reading = true;
     }
     if let Some(temperature_c) = values.temperature_c {
-        readout_row(ui, "die temp", &format!("{temperature_c:.1} °C"))
+        readout_row(ui, "Sensor temperature", &format!("{temperature_c:.1} °C"))
             .on_hover_text("Sensor die temperature from the on-chip ADC. Analog bias behaviour drifts with temperature, so this belongs in the log of a bias sweep.");
         any_reading = true;
     }
     if !any_reading {
-        ui.small("No measurement available right now.");
+        ui.small("No readings. A camera provides them while it runs.");
     }
 
-    if snapshot.age_s > MONITORING_STALE_AFTER_S {
+    if any_reading && snapshot.age_s > MONITORING_STALE_AFTER_S {
         ui.small(
             egui::RichText::new(format!("last update {:.0} s ago", snapshot.age_s))
                 .color(ui.visuals().warn_fg_color),

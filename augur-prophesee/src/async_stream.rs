@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use augur_core::{camera::PacketStreamReader, CameraError, Result};
+use augur_core::{camera::PacketStreamReader, priority::raise_threads_named, CameraError, Result};
 use rusb::constants::{
     LIBUSB_ERROR_INTERRUPTED, LIBUSB_TRANSFER_CANCELLED, LIBUSB_TRANSFER_COMPLETED,
     LIBUSB_TRANSFER_NO_DEVICE, LIBUSB_TRANSFER_STALL, LIBUSB_TRANSFER_TIMED_OUT,
@@ -40,7 +40,13 @@ use rusb::ffi;
 
 use crate::transport::Transport;
 
-pub const QUEUED_TRANSFERS: usize = 8;
+/// 4 MiB in the hands of the kernel: about 20 ms at 200 MB/s in which this
+/// thread may be held up by other work before the camera has nowhere to send.
+/// Linux lets all USB devices together queue 16 MiB by default.
+pub const QUEUED_TRANSFERS: usize = 64;
+/// Thread of libusb that takes completed transfers from macOS. The reader only
+/// hears of them once it has run.
+const LIBUSB_MACOS_THREAD: &str = "org.libusb.device-hotplug";
 pub(crate) const TRANSFER_BUF_SIZE: usize = 65_536;
 const TRANSFER_TIMEOUT_MS: u32 = 100;
 const EVENT_POLL_STEP: Duration = Duration::from_millis(10);
@@ -160,8 +166,21 @@ impl AsyncBulkStreamReader {
                 })),
                 in_flight: false,
             });
-            reader.submit(index)?;
+            if let Err(err) = reader.submit(index) {
+                if index == 0 {
+                    return Err(err);
+                }
+                // The system allows no more. Fewer transfers still leave no
+                // pause between two reads.
+                if let Some(slot) = reader.slots.pop() {
+                    // Safety: the transfer was not submitted, so only we have it.
+                    unsafe { ffi::libusb_free_transfer(slot.transfer) };
+                }
+                reader.spare.truncate(index);
+                break;
+            }
         }
+        raise_threads_named(LIBUSB_MACOS_THREAD);
         Ok(reader)
     }
 
@@ -412,5 +431,20 @@ impl Drop for AsyncBulkStreamReader {
                 std::mem::forget(self.queue.take());
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use rusb::UsbContext;
+
+    use super::*;
+
+    /// Needs no camera. Fails if an update of libusb renames its thread.
+    #[test]
+    fn the_libusb_thread_is_found() {
+        let context = rusb::Context::new().expect("libusb starts");
+        let _ = context.devices();
+        assert_eq!(raise_threads_named(LIBUSB_MACOS_THREAD), 1);
     }
 }

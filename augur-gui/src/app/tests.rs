@@ -181,6 +181,7 @@ fn plugin_ui_descriptor(name: &str) -> augur_runtime::PluginUiDescriptor {
         name: name.into(),
         id: Some(format!("org.example.{name}")),
         description: String::new(),
+        help: None,
         domain: String::new(),
         version: "1.0.0".into(),
         phase_label: "test",
@@ -2341,6 +2342,7 @@ fn replay_pipeline_config_preserves_requested_acquisition_time() {
         total_duration_us: 0,
         first_timestamp_us: 0,
         nominal_bytes_per_sec: None,
+        time_index: Default::default(),
     };
 
     let config = replay_pipeline_config(&info, 125);
@@ -3061,4 +3063,110 @@ fn each_camera_model_keeps_its_own_settings_and_the_selected_device_is_opened() 
 
     drop(app);
     let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_new_timestamp_replaces_the_old_one() {
+    let stem = |name: &str| {
+        insert_timestamp_suffix(Path::new(name))
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let now = "_YYYYMMDD_HHMMSS".len();
+    for (name, base) in [
+        ("output_20261225_012611.raw", "output"),
+        ("coin.raw", "coin"),
+        ("run_12_345.raw", "run_12_345"),
+        ("_20261225_012611.raw", "_20261225_012611"),
+    ] {
+        let stem = stem(name);
+        assert_eq!(&stem[..stem.len() - now], base);
+    }
+}
+
+/// Runs one frame of the close guard and returns what it asks the window.
+fn guard_close_once(
+    app: &mut CameraApp,
+    ctx: &egui::Context,
+    requested: bool,
+) -> Vec<egui::ViewportCommand> {
+    let mut input = egui::RawInput::default();
+    if requested {
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+    }
+    let output = ctx.run_ui(input, |ui| app.guard_close(ui.ctx()));
+    output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|viewport| viewport.commands.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn closing_never_cuts_off_a_recording() {
+    let (mut app, _directory) = camera_app_for_test();
+    let ctx = egui::Context::default();
+    let cancels =
+        |commands: &[egui::ViewportCommand]| commands.contains(&egui::ViewportCommand::CancelClose);
+    let closes =
+        |commands: &[egui::ViewportCommand]| commands.contains(&egui::ViewportCommand::Close);
+
+    app.mode = AppMode::Recording;
+    assert!(cancels(&guard_close_once(&mut app, &ctx, true)));
+    assert!(app.close_confirm_open);
+
+    // The recording has ended, but the drive has not answered yet.
+    app.mode = AppMode::Idle;
+    let answer = app.statistics.wait_for_test_drive();
+    assert!(cancels(&guard_close_once(&mut app, &ctx, true)));
+    assert!(!closes(&guard_close_once(&mut app, &ctx, false)));
+    answer.send(Ok(())).unwrap();
+    app.statistics.poll_confirmation(&ctx, None);
+    assert!(closes(&guard_close_once(&mut app, &ctx, false)));
+
+    // Whoever asks twice does not want to wait.
+    let _answer = app.statistics.wait_for_test_drive();
+    assert!(cancels(&guard_close_once(&mut app, &ctx, true)));
+    assert!(!cancels(&guard_close_once(&mut app, &ctx, true)));
+}
+
+#[test]
+fn a_recording_that_was_cut_off_says_so_when_it_is_opened() {
+    let (app, directory) = camera_app_for_test();
+    fs::create_dir_all(&directory).unwrap();
+    let recording = directory.join("run.raw");
+    let info = ReplayFileInfo {
+        width: 1280,
+        height: 720,
+        file_size: 0,
+        data_offset: 0,
+        metadata: RecordingMetadata::default(),
+        total_duration_us: 0,
+        first_timestamp_us: 0,
+        nominal_bytes_per_sec: None,
+        time_index: Default::default(),
+    };
+    let notice = |finished: Option<bool>| {
+        augur_core::metadata::RecordingSidecar::new(
+            CameraConfig::default(),
+            RecordingMetadata {
+                finished,
+                ..RecordingMetadata::default()
+            },
+        )
+        .save_to_path(directory.join("run.toml"))
+        .unwrap();
+        app.load_replay_display_settings(&recording, &info).2
+    };
+    assert_eq!(notice(Some(true)), None);
+    assert_eq!(notice(None), None);
+    assert!(notice(Some(false)).unwrap().contains("not closed properly"));
+    fs::remove_dir_all(&directory).unwrap();
 }

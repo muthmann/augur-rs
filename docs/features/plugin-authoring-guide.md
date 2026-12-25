@@ -16,7 +16,7 @@ Copy [`templates/plugin-repo/`](../../templates/plugin-repo/README.md) into a ne
 - local build/install instructions; and
 - [`.github/workflows/release-plugins.yml`](../../templates/plugin-repo/.github/workflows/release-plugins.yml), which builds and checksums release assets.
 
-The template's git dependency on the Augur `v3.0.0` tag is a release-time requirement; use a current-checkout path dependency for local development until that tag exists. Rename its package, library name, manifest `id`, manifest/workflow asset prefixes together. Keep the versions in `Cargo.toml` and `plugin.toml` identical, then follow the template's stable-tag and release instructions. See [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) for the update and asset contracts.
+The template depends on `augur-plugin-api` through the Augur `v3.0.0` tag; use a path dependency instead when you develop against a local checkout. Rename its package, library name, manifest `id`, manifest/workflow asset prefixes together. Keep the versions in `Cargo.toml` and `plugin.toml` identical, then follow the template's stable-tag and release instructions. See [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md) for the update and asset contracts.
 
 A minimal installation contains:
 
@@ -42,7 +42,7 @@ At startup or rescan, the runtime:
 
 `PLUGIN_ABI_VERSION` is `7` and `PLUGIN_ENTRY_SYMBOL` is `augur_plugin_vtable`. Libraries built for ABI v6 or earlier must be rebuilt. Load failures are non-fatal and remain visible in the Plugin Manager and the analysis panel's status/warning output.
 
-Each loaded plugin has one runtime-owned instance in its `PluginManager`. In the GUI, the `LiveAnalysisWorker` owns that manager; the GUI receives `PluginUiDescriptor` values, settings/status metadata, analysis output, and host snapshots instead of constructing a second UI instance. `UiMirror`, `PluginRuntimeRole`, and `LivePluginStateSnapshot` are not part of ABI v7. Offline analysis creates its own manager and instances for the deterministic run.
+Each loaded plugin has one runtime-owned instance in its `PluginManager`. In the GUI, the `LiveAnalysisWorker` owns that manager; the GUI receives `PluginUiDescriptor` values, settings/status metadata, analysis output, and host snapshots instead of constructing a second UI instance. Offline analysis creates its own manager and instances for the deterministic run.
 
 Enablement is host-managed through `ManagedPlugin::enabled`. Disabling a plugin sends `PluginDiscontinuity::Disabled`; enabling it does not require a plugin-defined runtime role. Hardware side effects must still check `ExecutionContext::hardware_effects_allowed()`, which is true only for `ExecutionMode::LiveCapture` with effects explicitly permitted.
 

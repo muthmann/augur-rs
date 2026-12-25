@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
     path::Path,
 };
@@ -32,6 +32,10 @@ const NON_HEADER_KEYS: &[&str] = &[
     "reader_stall_total_us",
     "driver_packets_dropped",
     "triggers_not_recorded",
+    "events_outside_sensor",
+    "events_moved_in_time",
+    "finished",
+    "settings_changes",
     "experiment_id",
     "operator",
     "notes",
@@ -54,6 +58,18 @@ impl RecordingAnnotations {
         self.notes = normalize_optional(self.notes);
         self
     }
+}
+
+/// Camera settings that took effect during a recording.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsChange {
+    /// Host time since the start of the pipeline.
+    pub elapsed_us: u64,
+    /// Payload bytes that had arrived by then. The change shows up in the
+    /// events shortly after this position.
+    pub raw_data_offset: u64,
+    #[serde(flatten)]
+    pub config: CameraConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -106,8 +122,24 @@ pub struct RecordingMetadata {
     /// the file, because its format stores no triggers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triggers_not_recorded: Option<u64>,
+    /// Events that were left out of a decoded recording because their pixel
+    /// does not exist on the sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_outside_sensor: Option<u64>,
+    /// Events of a decoded recording that were stored with the time of the
+    /// event before them, because the camera reported an earlier time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_moved_in_time: Option<u64>,
+    /// `false` from the start of a recording until it was closed properly. A
+    /// file that still says so ended with a crash or a power cut: its last
+    /// seconds may be missing. `None` in recordings from older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<bool>,
     #[serde(default, skip_serializing_if = "annotations_are_empty")]
     pub annotations: RecordingAnnotations,
+    /// Settings that were applied while the recording was running, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings_changes: Vec<SettingsChange>,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, String>,
 }
@@ -267,10 +299,31 @@ impl RecordingSidecar {
         Self { config, metadata }
     }
 
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
+        let encoded = std::fs::read_to_string(path)?;
+        toml::from_str(&encoded)
+            .map_err(|e| CameraError::Config(format!("failed to parse TOML: {e}")))
+    }
+
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<()> {
         let encoded = toml::to_string_pretty(self)
             .map_err(|e| CameraError::Other(format!("failed to encode TOML: {e}")))?;
-        fs::write(path, encoded)?;
+        // Written next to the old file and then swapped in. A full drive or a
+        // crash leaves the old sidecar in place instead of an empty one.
+        let path = path.as_ref();
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = Path::new(&temporary);
+        let written = File::create(temporary)
+            .and_then(|mut file| {
+                file.write_all(encoded.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| swap_in(temporary, path));
+        if written.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        written?;
         Ok(())
     }
 
@@ -286,6 +339,19 @@ impl RecordingSidecar {
         }
         Ok(())
     }
+}
+
+/// Puts `new` in the place of `path`. On Windows a virus scanner or a backup
+/// program can hold a fresh file for a moment, which makes the swap fail.
+fn swap_in(new: &Path, path: &Path) -> std::io::Result<()> {
+    let retries = if cfg!(windows) { 20 } else { 0 };
+    for _ in 0..retries {
+        if fs::rename(new, path).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fs::rename(new, path)
 }
 
 fn annotations_are_empty(annotations: &RecordingAnnotations) -> bool {

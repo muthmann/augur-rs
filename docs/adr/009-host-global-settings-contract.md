@@ -4,6 +4,10 @@
 
 Accepted
 
+Updated by [ADR 040](./040-v3-generic-neuromorphic-architecture.md): plugins read `StreamMetadata` under `augur.stream_metadata`.
+`GlobalSettings` and `augur.global_settings` no longer exist, and the defaults no longer belong to the IMX636.
+Host ownership of the settings remains in force.
+
 ## Context
 
 Several host-owned runtime settings had become fragmented:

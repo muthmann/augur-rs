@@ -21,6 +21,18 @@ pub(crate) struct TiffStackExportParams {
 
 pub(crate) type ExportEventSource = ReplaySourceHandle;
 
+/// The exclusive end of a time range that a slider set in seconds, relative to
+/// the first event. The slider rounds to milliseconds, so an end within that
+/// distance of the last event means "to the end" and includes the last event.
+pub(crate) fn range_end_offset_us(end_seconds: f64, duration_us: u64) -> u64 {
+    let end_us = (end_seconds.max(0.0) * 1_000_000.0).round() as u64;
+    if end_us.saturating_add(500) >= duration_us {
+        duration_us.saturating_add(1)
+    } else {
+        end_us
+    }
+}
+
 pub(crate) fn estimate_tiff_stack_frames(start_us: u64, end_us: u64, acq_time_us: u64) -> usize {
     if end_us <= start_us || acq_time_us == 0 {
         return 0;
@@ -282,6 +294,7 @@ mod tests {
             total_duration_us: 100_000,
             first_timestamp_us: 0,
             nominal_bytes_per_sec: None,
+            time_index: Default::default(),
         };
         let frame_count = export_tiff_stack(
             ExportEventSource::from_decoded_events(events.into(), info),

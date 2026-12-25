@@ -35,6 +35,8 @@ pub struct PluginUiDescriptor {
     pub name: String,
     pub id: Option<String>,
     pub description: String,
+    /// Markdown from the manifest: how to use the plugin.
+    pub help: Option<String>,
     pub domain: String,
     pub version: String,
     pub phase_label: &'static str,
@@ -511,6 +513,12 @@ impl PluginManager {
                 let update = record.update_config().cloned();
                 let name = record.name().to_owned();
                 let description = record.description().to_owned();
+                let help = record
+                    .spec
+                    .manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.help.clone())
+                    .filter(|text| !text.trim().is_empty());
                 let domain = record.domain().to_owned();
                 let version = record.version().to_owned();
                 let phase_label = record.phase_label();
@@ -589,6 +597,7 @@ impl PluginManager {
                     name,
                     id,
                     description,
+                    help,
                     domain,
                     version,
                     phase_label,

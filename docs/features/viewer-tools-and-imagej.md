@@ -8,8 +8,8 @@ Streaming to ImageJ or Fiji is a plugin, the [ImageJ Bridge](https://github.com/
 
 ## Host-Owned Viewer Tools
 
-- Hovering the preview shows `x` and `y` plus a mode-aware pixel readout: most modes show `ON`, `OFF`, and `Total`, while `Time Surface` shows the rendered decay `Value` and `Total`.
-- Compact toolbar icons expose ROI, line-profile, ruler, annotation, zoom, crop, contrast, and popup actions. `Esc` clears the active drawing mode; `Delete` / `Backspace` removes the selected software annotation.
+- Hovering the preview shows `x` and `y` plus a mode-aware pixel readout: `ON`, `OFF`, and `total`, and in `Time Surface` mode also the rendered `decay` value.
+- Compact toolbar icons expose ROI, line-profile, ruler, annotation, zoom, crop, contrast, and popup actions. `Delete` / `Backspace` removes the selected software annotation.
 - `Contrast` provides automatic ranging with an adjustable clip share, manual min/max, gamma, draggable range markers, and a strip with the resulting colors. Its caption follows the active preview semantics. Empty pixels are named as a share instead of plotted, because they would flatten every other bar. The panel floats inside the viewer window.
 - Preview modes cover magenta/cyan polarity, signed net count, summed ON+OFF intensity, and host-side time-surface decay with a configurable `decay` field. The legacy enum name `PreviewMode::RedBlue` remains in code, but the actual ON/OFF colors are magenta and cyan.
 - Intensity modes share `Colormap::{Grays, Fire, RedHot, Green, CyanHot, MagentaHot, Ice, BlueWhiteRed}` with host-rendered density views. The special polarity and time-surface paths have their own mode-aware display semantics.
@@ -20,7 +20,7 @@ Streaming to ImageJ or Fiji is a plugin, the [ImageJ Bridge](https://github.com/
 - `Rect` and `Ellipse` create host-side annotations with live ROI statistics. Annotation rows support selection, matching color swatches, and stable underlying IDs; pointer mode can move an annotation directly on the preview.
 - `Crop to ROI` uses the selected software annotation when present, otherwise the hardware ROI. Ellipse crop uses the ellipse bounding box; toggling again restores the full frame.
 - `Scale bar` can be toggled and placed in a preview corner. Scale-bar, ruler, and line-profile length readouts append `(uncal.)` until the sample-plane pixel scale is confirmed; see [Pixel Scale Calibration](./pixel-scale-calibration.md).
-- Ruler/scale-bar text and line overlays use outline/shadow rendering to remain legible over bright and false-color backgrounds.
+- The ruler label has a dark plate and stays inside the image. The scale-bar text and the line overlays have an outline or shadow, so they stay legible on bright and false-color backgrounds.
 
 These inspection aids do not add camera-specific behavior to `augur-core`. Plugin analysis overlays use the runtime marker/output path, while interactive viewer-tool overlays are painted by the host workspace.
 
@@ -40,7 +40,7 @@ TIFF export, annotations, scale calibration, and colormaps are part of the host 
 - `augur-gui/src/preview_renderer/` contains the 2D WGPU renderer, passes, uniforms, and shaders.
 - `augur-gui/src/colormap.rs` owns the shared ImageJ-derived LUT ramps used by preview and host views.
 - `augur-gui/src/host_views/` renders plugin-declared datasets and views without plugin-specific transport hooks.
-- `augur-gui/src/app/mod.rs` owns application state. The former monolithic `app.rs` responsibilities are split across `app/ui_shell.rs` (menus and workspace UI), `app/capture_replay.rs` (preview/replay orchestration), `app/plugin_analysis.rs` (worker dispatch and plugin results), and the other focused `app/` modules.
+- `augur-gui/src/app/mod.rs` owns application state. The rest is split across `app/ui_shell.rs` (menus and workspace UI), `app/capture_replay.rs` (preview/replay orchestration), `app/plugin_analysis.rs` (worker dispatch and plugin results), and the other focused `app/` modules.
 
 ## Verification
 

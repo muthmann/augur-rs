@@ -5,7 +5,7 @@
 Plugin-owned `TableV1` datasets are rendered through a host-owned pipeline that preserves row
 identity across frames, formats cells consistently, surfaces pagination, and keeps 2D, 3D, and
 plugin tables aligned to the same replay timestamp on selection. When a derived row declares
-relations back to an event dataset, the host now follows those joins to re-emphasize the
+relations back to an event dataset, the host follows those joins to re-emphasize the
 contributing raw events in 3D instead of only highlighting a coincident centroid.
 
 Earlier passes left the investigation workspace visually noisy, timestamps unreadable, row
@@ -37,7 +37,7 @@ Plugins opt in additively. Missing metadata falls back to prior behavior.
 
 - **Timestamp formatting** — `TimestampMicros` renders `mm:ss.uuu` relative to the replay's
   `first_timestamp_us`; raw microseconds appear on hover. See
-  `augur-gui/src/host_views.rs::format_timestamp_micros`.
+  `augur-gui/src/host_views/table.rs::format_timestamp_micros`.
 - **Summary card** (`HostViewKind::CompactTable`) — replaces the old compact preview. Shows row
   count, action row (`Open full table`, `Export CSV`), the headline column as a heading, and a
   non-hidden column grid for the selected row. See `render_summary_card`.
@@ -69,10 +69,10 @@ accidental divergence; the host applies the same equality check to every provide
 
 | Path | Role |
 | --- | --- |
-| `augur-plugin-api/src/context.rs` | `TableRowProvenance`, `TableColumnDisplayMetadata`, `TableColumnWidthPriority`, `TableSchema::row_anchor_timestamp_us`, `row_span_us` |
-| `augur-gui/src/host_views.rs` | `format_cell_value`, `render_summary_card`, `render_linked_table_view`, `TableWindowViewportData` |
+| `augur-plugin-api/src/context/views.rs` | `TableRowProvenance`, `TableColumnDisplayMetadata`, `TableColumnWidthPriority`, `TableSchema::row_anchor_timestamp_us`, `row_span_us` |
+| `augur-gui/src/host_views/{table,windows}.rs` | `format_cell_value`, `render_summary_card`, `render_linked_table_view`, `TableWindowViewportData` |
 | `augur-gui/src/investigation.rs` | `TablePageSize`, `InvestigationTableViewState`, `row_key_for_row` |
-| `augur-gui/src/app.rs` | `maybe_auto_seek_to_row`, table-window branches wiring auto-seek and pagination |
+| `augur-gui/src/app/{capture_replay,host_view_dock}.rs` | `maybe_auto_seek_to_row`, table-window branches wiring auto-seek and pagination |
 
 ## Related
 

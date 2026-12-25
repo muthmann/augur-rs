@@ -8,12 +8,12 @@ The short version is:
 
 - Native packet capture uses a stream/USB reader and preview decoder, plus a disk writer while recording; supported cameras can also have independent control and sensor-telemetry workers. Decoded-batch sources instead use one batch worker that reads batches, applies live configuration and monitoring at batch boundaries, feeds the same preview accumulator, and optionally writes `.es`/`.dat` recordings; telemetry CSV output keeps its separate writer.
 - All egui input, workspace state, host-tool execution, scene assembly, and WGPU command submission run on the GUI thread.
-- ABI v7 plugins run on the persistent `augur-runtime` `LiveAnalysisWorker`, including paused-replay recomputation. The GUI does not keep a second `UiMirror` plugin instance.
+- ABI v7 plugins run on the persistent `augur-runtime` `LiveAnalysisWorker`, including paused-replay recomputation. The GUI does not keep a second plugin instance.
 - Deterministic analysis runs use separate worker threads and separate `PluginManager` instances with `ExecutionMode::OfflineAnalysis` and effects disabled.
 - Replay opening, TIFF export, analysis runs, Python ingress, recording finalization, and update checks/downloads use focused background threads where blocking work would otherwise stall repaint.
 - WGPU does not create a host-owned render thread. CPU command encoding is synchronous on the GUI thread; GPU execution proceeds through the driver.
 
-The former built-in ImageJ TCP worker is gone. ImageJ/Fiji streaming is the external ImageJ Bridge plugin, so any transport threads it creates are owned and documented by that plugin, not by `augur-gui`.
+Plugins such as the ImageJ Bridge may create transport threads of their own. The plugin owns and documents them.
 
 ## Thread Inventory
 
@@ -147,8 +147,6 @@ GPU execution is asynchronous relative to CPU submission, but CPU staging is not
 - `python_ingress.rs` owns its listener thread and forwards requests to the GUI.
 - `updates.rs` performs plugin release checks and verified downloads in the background. Actual GUI installation still follows the idle/unload/replace/reload sequence documented in [Manifest-Driven Plugin Auto-Update](./plugin-auto-update.md).
 
-There is no built-in `external_tools/imagej.rs` worker in this inventory. That former path and `augur-gui/imagej-plugin/` were removed with the built-in bridge.
-
 ## ABI v7 Plugin Execution Model
 
 The worker owns `PluginManager`, `PluginEventHistory`, persistent context, host snapshot cache, and control-plane state. Each loaded `DynPlugin` has one instance. The GUI receives `PluginUiDescriptor`, `LiveAnalysisResult`, and `LiveControlResult` data instead of instantiating a UI mirror.
@@ -223,4 +221,4 @@ cargo test -p augur-runtime
 cargo test -p augur-gui
 ```
 
-For changes to this model, also trace every new thread's shutdown/join path, every queue's full behavior, and every plugin callback's lifetime. Validate ImageJ behavior in the plugin repository rather than adding it back to this host inventory.
+For changes to this model, also trace every new thread's shutdown/join path, every queue's full behavior, and every plugin callback's lifetime.

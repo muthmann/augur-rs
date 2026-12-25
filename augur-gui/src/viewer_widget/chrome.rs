@@ -3,7 +3,10 @@ use egui_phosphor::regular as phosphor;
 
 use crate::{
     colormap::Colormap,
+    help,
     preview::{reset_preview_render_cache, PreviewMode},
+    shortcuts::Shortcut,
+    statistics::{self, Health},
 };
 
 use super::{
@@ -104,32 +107,13 @@ pub(super) fn draw_status_footer(
     state: &mut ViewerState,
     input: &ViewerInput<'_>,
 ) {
-    let emphasize_details = input.config_dirty
-        || input.acq_dirty
-        || input
-            .analysis_warnings
-            .iter()
-            .any(|warning| warning.severity != AnalysisSeverity::Info)
-        || input.replay_open_task_active
-        || input.last_error.is_some();
-
     ui.push_id((input.viewer_id, "status_footer"), |ui| {
         let content = egui::ScrollArea::vertical()
             .max_height(super::STATUS_FOOTER_MAX_HEIGHT)
             .auto_shrink([true, true])
             .show(ui, |ui| {
                 crate::theme::constrain_section_width(ui);
-                // Single `·`-separated diagnostics line under the transport,
-                // matching the design's
-                // `24.8 Mev/s · 9.1 MB/s · 00:01:23 elapsed · ON 54.3% OFF 45.7% · 1,192,227 ev/frame · Diagnostics ▾`.
-                // Hover readout / ruler measurement chip live on the same row
-                // when the user is interacting with the canvas.
-                draw_unified_diagnostics_row(
-                    ui,
-                    input.pipeline_stats,
-                    preview_polarity_split(input.frame).as_ref(),
-                    input.sensor_monitoring,
-                );
+                draw_status_line(ui, input);
                 if state.workspace.tool == PreviewTool::Ruler {
                     if let Some(measurement) = state.ruler_tool.measurement(input.pixel_scale) {
                         let reading = ui.small(measurement.label());
@@ -138,121 +122,19 @@ pub(super) fn draw_status_footer(
                         }
                     }
                 }
-
-                egui::CollapsingHeader::new("Diagnostics")
-                    .id_salt((input.viewer_id, "pipeline_details"))
-                    .default_open(emphasize_details)
-                    .show(ui, |ui| {
-                        crate::theme::constrain_section_width(ui);
-                        let mut rendered_anything = false;
-
-                        if let Some(stats) = input.pipeline_stats {
-                            rendered_anything = true;
-                            ui.small(format!(
-                                "Preview drops: {} packets / {} frames  |  Preview queues HW: {} / {}  |  Disk queue HW: {}  |  Disk wait/write: {:.1} / {:.1} ms",
-                                stats.preview_packet_drops,
-                                stats.preview_frame_drops,
-                                stats.preview_packet_queue_high_water,
-                                stats.preview_frame_queue_high_water,
-                                stats.disk_queue_high_water,
-                                stats.disk_send_wait_us as f64 / 1_000.0,
-                                stats.disk_write_us as f64 / 1_000.0,
-                            ));
-                            ui.small(format!(
-                                "Writer call p95/p99: {:.3} / {:.3} ms ({} recent calls)",
-                                stats.disk_write_p95_us as f64 / 1_000.0,
-                                stats.disk_write_p99_us as f64 / 1_000.0,
-                                stats.disk_write_timing_samples,
-                            )).on_hover_text("Buffered write and flush call durations. These are host-side timings, not physical device I/O latency.");
-                            ui.small(format!(
-                                "Preview thread avg [ms]: decode {:.3}  |  accumulate {:.3}  |  frame send {:.3}",
-                                stats.preview_decode_avg_ms(),
-                                stats.preview_accumulate_avg_ms(),
-                                stats.preview_frame_send_avg_ms(),
-                            ));
-                            // Recording integrity: preview drops are expected
-                            // and harmless, but a sustained recording stall can
-                            // overflow the camera FIFO.
-                            for warning in stats.recording_warnings() {
-                                ui.colored_label(ui.visuals().error_fg_color, warning);
-                            }
-                            if !stats.recording_may_have_gaps() {
-                                ui.small("Recording path: no host buffer starvation observed.");
-                            }
-                        }
-
-                        if let Some(frame_summary) = preview_frame_status_summary(input.frame) {
-                            rendered_anything = true;
-                            ui.small(frame_summary);
-                        }
-
-                        if input.mode != AppMode::Idle && input.mode != AppMode::Replaying {
-                            rendered_anything = true;
-                            if input.config_dirty || input.acq_dirty {
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    "There are unapplied runtime changes.",
-                                );
-                            } else {
-                                ui.label("Runtime settings on the camera are up to date.");
-                            }
-                        }
-
-                        if !input.analysis_warnings.is_empty() {
-                            rendered_anything = true;
-                            ui.separator();
-                            for warning in input.analysis_warnings {
-                                ui.colored_label(
-                                    analysis_warning_color(warning.severity, ui.visuals()),
-                                    format!("{}: {}", warning.source, warning.message),
-                                );
-                            }
-                        }
-
-                        if let Some(notice) = input.analysis_notice {
-                            rendered_anything = true;
-                            ui.label(notice);
-                        }
-
-                        if input.replay_open_task_active {
-                            rendered_anything = true;
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(input.replay_notice.unwrap_or("Opening replay..."));
-                            });
-                        }
-
-                        if let Some(err) = input.last_error {
-                            rendered_anything = true;
-                            ui.separator();
-                            ui.colored_label(ui.visuals().error_fg_color, err);
-                        }
-
-                        // Named here because the startup message announcing it
-                        // goes to a stderr that a double-clicked build does not
-                        // have. A crash log nobody can find is not a crash log.
-                        if let Some(log) = crate::diagnostics::log_path() {
-                            rendered_anything = true;
-                            ui.separator();
-                            let log = log.display().to_string();
-                            ui.horizontal(|ui| {
-                                ui.small("Session log:");
-                                if ui.small_button("Copy path").clicked() {
-                                    ui.ctx().copy_text(log.clone());
-                                }
-                            });
-                            ui.small(log);
-                        }
-
-                        if !rendered_anything {
-                            ui.small("No additional diagnostics.");
-                        }
+                let shown_above = std::mem::take(&mut state.canvas_shows_error);
+                if let Some(err) = input.last_error.filter(|_| !shown_above) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(ui.visuals().error_fg_color, err);
+                        help::remedy_link(ui, err);
                     });
+                }
+                draw_messages(ui, input);
             });
-        let needed = content
-            .content_size
-            .y
-            .clamp(super::STATUS_FOOTER_MIN_HEIGHT, super::STATUS_FOOTER_MAX_HEIGHT);
+        let needed = content.content_size.y.clamp(
+            super::STATUS_FOOTER_MIN_HEIGHT,
+            super::STATUS_FOOTER_MAX_HEIGHT,
+        );
         if (needed - state.status_footer_height).abs() > 0.5 {
             state.status_footer_height = needed;
             ui.ctx().request_repaint();
@@ -260,123 +142,160 @@ pub(super) fn draw_status_footer(
     });
 }
 
-/// Single-row, `·`-separated diagnostics line that runs beneath the
-/// transport scrubber. Matches the design's
-/// `24.8 Mev/s · 9.1 MB/s · 00:01:23 elapsed · ON 54.3% OFF 45.7% · 1,192,227 ev/frame · Diagnostics ▾`.
-/// The trailing `Diagnostics ▾` chevron is provided by the
-/// `CollapsingHeader` rendered just below this row.
-pub(super) fn draw_unified_diagnostics_row(
-    ui: &mut egui::Ui,
-    stats: Option<&augur_core::pipeline::PipelineStatsSnapshot>,
-    polarity: Option<&PolaritySplit>,
-    sensor: Option<&augur_core::pipeline::SensorMonitoringSnapshot>,
-) {
-    let palette = crate::theme::palette_for_visuals(ui.visuals());
-    let bullet = || {
-        egui::RichText::new("\u{00B7}")
-            .size(11.0)
-            .color(palette.fg_4)
-    };
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let mut wrote_left = false;
-        if let Some(stats) = stats {
-            let elapsed = stats.elapsed_s as u64;
-            let elapsed_str = format!(
-                "{:02}:{:02}:{:02}",
-                elapsed / 3600,
-                (elapsed % 3600) / 60,
-                elapsed % 60
-            );
-            ui.label(
-                egui::RichText::new(format!("\u{25A1} {:.2} Mev/s", stats.mev_per_s))
-                    .monospace()
-                    .size(11.0)
-                    .color(palette.fg_1),
-            );
-            ui.label(bullet());
-            ui.label(
-                egui::RichText::new(format!("\u{2191} {:.2} MB/s", stats.mb_per_s))
-                    .monospace()
-                    .size(11.0)
-                    .color(palette.fg_1),
-            );
-            ui.label(bullet());
-            ui.label(
-                egui::RichText::new(format!("\u{25EF} {elapsed_str} elapsed"))
-                    .monospace()
-                    .size(11.0)
-                    .color(palette.fg_1),
-            );
-            wrote_left = true;
+/// Everything the user has to know or can act on right now.
+fn draw_messages(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
+    if input.mode == AppMode::Recording {
+        for warning in input
+            .pipeline_stats
+            .iter()
+            .flat_map(|stats| stats.recording_warnings())
+        {
+            ui.colored_label(ui.visuals().error_fg_color, warning);
         }
-        if let Some(split) = polarity {
-            if wrote_left {
-                ui.label(bullet());
+    }
+    let live = !matches!(input.mode, AppMode::Idle | AppMode::Replaying);
+    if live && (input.config_dirty || input.acq_dirty) {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Settings were changed but not sent to the camera yet. Click Apply Settings.",
+        );
+    }
+    for warning in input.analysis_warnings {
+        ui.colored_label(
+            analysis_warning_color(warning.severity, ui.visuals()),
+            format!("{}: {}", warning.source, warning.message),
+        );
+    }
+    if let Some(notice) = input.analysis_notice {
+        ui.weak(notice);
+    }
+    if input.replay_open_task_active {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                input
+                    .replay_notice
+                    .unwrap_or("Opening the recording\u{2026}"),
+            );
+        });
+    }
+}
+
+/// The line below the image: the state of a recording and the numbers one
+/// follows while working. The Statistics window has the rest.
+fn draw_status_line(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
+    let button_width = crate::theme::button_width(ui, "Statistics");
+    let line_width = (ui.available_width() - button_width - crate::theme::sp::SP_3).max(80.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(line_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(line_width);
+                ui.horizontal_wrapped(|ui| draw_status_values(ui, input));
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            if ui
+                .button("Statistics")
+                .on_hover_text("Recording, camera and preview in detail")
+                .clicked()
+            {
+                statistics::open(ui.ctx());
             }
-            let on_color = egui::Color32::from_rgb(
-                crate::theme::POLARITY_ON_RGB[0],
-                crate::theme::POLARITY_ON_RGB[1],
-                crate::theme::POLARITY_ON_RGB[2],
-            );
-            let off_color = egui::Color32::from_rgb(
-                crate::theme::POLARITY_OFF_RGB[0],
-                crate::theme::POLARITY_OFF_RGB[1],
-                crate::theme::POLARITY_OFF_RGB[2],
-            );
-            ui.label(
-                egui::RichText::new(format!("ON {:.1}%", split.on_pct))
-                    .monospace()
-                    .size(11.0)
-                    .color(on_color),
-            );
-            ui.label(
-                egui::RichText::new(format!("OFF {:.1}%", split.off_pct))
-                    .monospace()
-                    .size(11.0)
-                    .color(off_color),
-            );
-            ui.label(bullet());
-            ui.label(
-                egui::RichText::new(format_thousands(split.total))
-                    .monospace()
-                    .size(11.0)
-                    .color(palette.fg_1),
-            );
-            ui.label(
-                egui::RichText::new("ev/frame")
-                    .size(11.0)
-                    .color(palette.fg_3),
-            );
-            wrote_left = true;
-        } else if !wrote_left {
-            ui.label(
-                egui::RichText::new("No live pipeline.")
-                    .size(11.0)
-                    .color(palette.fg_3),
-            );
-            wrote_left = true;
-        }
-        // Sensor conditions belong next to the throughput numbers: a bias
-        // setting only means something against the light level and die
-        // temperature it was chosen under, and this is the one place both are
-        // readable without opening the settings sidebar.
-        for reading in sensor_footer_readings(sensor) {
-            if wrote_left {
-                ui.label(bullet());
-            }
-            ui.label(
-                egui::RichText::new(reading)
-                    .monospace()
-                    .size(11.0)
-                    .color(palette.fg_2),
-            )
-            .on_hover_text(
-                "Measured on the sensor itself. Full readout in Camera Settings → Sensor Readout.",
-            );
-            wrote_left = true;
-        }
+        });
     });
+}
+
+fn draw_status_values(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
+    let palette = crate::theme::palette_for_visuals(ui.visuals());
+    ui.spacing_mut().item_spacing.x = crate::theme::sp::SP_2;
+    let mut first = true;
+    let mut value = |ui: &mut egui::Ui, text: String, color: egui::Color32, tip: &str| {
+        if !std::mem::take(&mut first) {
+            ui.label(egui::RichText::new("\u{00B7}").color(palette.fg_4));
+        }
+        // One label per value, so a line never breaks between number and unit.
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).size(12.0).color(color))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        )
+        .on_hover_text(tip);
+    };
+
+    let live_stats = input
+        .pipeline_stats
+        .filter(|_| input.mode != AppMode::Replaying);
+    if let Some(stats) = live_stats {
+        if input.mode == AppMode::Recording {
+            statistics::health_label(ui, Health::of(stats), 12.0);
+            value(
+                ui,
+                statistics::duration_text(stats.elapsed_s),
+                palette.fg_1,
+                "Time since the start of the recording",
+            );
+            value(
+                ui,
+                statistics::bytes_text(stats.bytes_total),
+                palette.fg_1,
+                "Recorded so far",
+            );
+        }
+        value(
+            ui,
+            format!(
+                "{} events/s",
+                statistics::count_text((stats.mev_per_s * 1e6) as u64)
+            ),
+            palette.fg_1,
+            "Events per second that the camera sends",
+        );
+    }
+    if let Some(split) = preview_polarity_split(input.frame) {
+        value(
+            ui,
+            format!("{} events in the image", statistics::grouped(split.total)),
+            palette.fg_1,
+            "Events during one acquisition time",
+        );
+        let [on, off] = [
+            crate::theme::POLARITY_ON_RGB,
+            crate::theme::POLARITY_OFF_RGB,
+        ]
+        .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
+        value(
+            ui,
+            format!("ON {:.0} %", split.on_pct),
+            on,
+            "Share of events where the pixel became brighter",
+        );
+        value(
+            ui,
+            format!("OFF {:.0} %", split.off_pct),
+            off,
+            "Share of events where the pixel became darker",
+        );
+    }
+    // Sensor conditions belong next to the throughput numbers: a bias setting
+    // only means something against the light level and die temperature it was
+    // chosen under.
+    for reading in sensor_footer_readings(input.sensor_monitoring) {
+        value(
+            ui,
+            reading,
+            palette.fg_2,
+            "Measured on the sensor itself. Full readout in Camera Settings \u{2192} Sensor Readout.",
+        );
+    }
+    if first {
+        if let Some(report) = input.last_recording.filter(|_| input.mode == AppMode::Idle) {
+            let tone = report.health().tone();
+            ui.label(egui::RichText::new("\u{25CF}").color(tone.color(&palette)));
+            ui.label(egui::RichText::new(report.summary()).size(12.0))
+                .on_hover_text(report.path.display().to_string());
+        }
+    }
 }
 
 /// Illumination and die temperature for the diagnostics row, dropped entirely
@@ -400,21 +319,6 @@ pub(super) fn sensor_footer_readings(
     readings
 }
 
-/// Format a `u64` with `,` thousands separators — e.g. `1192227 → 1,192,227`.
-/// Matches the design's `1,192,227 ev/frame` rendering.
-pub(super) fn format_thousands(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(*b as char);
-    }
-    out
-}
-
 /// ON / OFF event-count percentage split for a preview frame. Mirrors the
 /// design's coloured `ON 54.3%` / `OFF 45.7%` chips.
 pub(super) struct PolaritySplit {
@@ -434,14 +338,6 @@ pub(super) fn preview_polarity_split(frame: Option<&PreviewFrame>) -> Option<Pol
         off_pct: frame.off_count as f64 * 100.0 / total as f64,
         total,
     })
-}
-
-pub(super) fn preview_frame_status_summary(frame: Option<&PreviewFrame>) -> Option<String> {
-    let split = preview_polarity_split(frame)?;
-    Some(format!(
-        "ON {:.1}% / OFF {:.1}% ({} ev this frame)",
-        split.on_pct, split.off_pct, split.total
-    ))
 }
 
 pub(super) fn draw_preview_toolbar(
@@ -484,8 +380,10 @@ pub(super) fn draw_preview_toolbar(
                     state.annotation_manager.cancel_drawing();
                 }
 
-                let roi_tooltip = if input.settings_locked {
-                    "Hardware ROI editing is disabled during replay. Use the rectangle annotation tool instead."
+                let roi_tooltip = if input.settings_locked && input.mode == AppMode::Replaying {
+                    "A recording has no hardware ROI to change. Use the rectangle annotation tool instead."
+                } else if input.settings_locked {
+                    "The hardware ROI is locked during this recording, see \"Lock settings while recording\"."
                 } else {
                     "Select hardware ROI"
                 };
@@ -673,16 +571,14 @@ pub(super) fn draw_empty_preview_placeholder(
             });
             ui.add_space(6.0);
             match (input.last_error, input.last_recording) {
-                (Some(error), _) => ui.colored_label(ui.visuals().error_fg_color, error),
-                (None, Some(path)) => ui
-                    .colored_label(
-                        palette.fg_2,
-                        format!(
-                            "Saved {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                    )
-                    .on_hover_text(path.display().to_string()),
+                (Some(error), _) => {
+                    let label = ui.colored_label(ui.visuals().error_fg_color, error);
+                    help::remedy_link(ui, error);
+                    label
+                }
+                (None, Some(report)) => ui
+                    .colored_label(palette.fg_2, format!("Saved {}", report.file_name()))
+                    .on_hover_text(report.path.display().to_string()),
                 (None, None) => ui.colored_label(
                     palette.fg_2,
                     if input.virtual_sources.is_empty() {
@@ -805,7 +701,7 @@ pub(super) fn analysis_warning_color(
     visuals: &egui::Visuals,
 ) -> egui::Color32 {
     match severity {
-        AnalysisSeverity::Info => egui::Color32::from_rgb(30, 100, 220),
+        AnalysisSeverity::Info => crate::theme::palette_for_visuals(visuals).status_info,
         AnalysisSeverity::Warning => visuals.warn_fg_color,
         AnalysisSeverity::Error => visuals.error_fg_color,
     }
@@ -838,7 +734,9 @@ pub(crate) fn draw_replay_transport(
     ui.horizontal(|ui| {
         let transport_button_size =
             egui::vec2(ui.spacing().interact_size.y, ui.spacing().interact_size.y);
-        let play_pause = if replay.paused {
+        // At the end, play starts over.
+        let stopped = replay.paused || replay.finished;
+        let play_pause = if stopped {
             phosphor::PLAY
         } else {
             phosphor::PAUSE
@@ -855,27 +753,26 @@ pub(crate) fn draw_replay_transport(
         }
 
         if ui
-            .add_enabled(
-                replay.paused,
+            .add(
                 egui::Button::new(toolbar_icon(phosphor::CARET_LEFT))
                     .min_size(transport_button_size),
             )
-            .on_hover_text("Step back one frame (\u{2190})")
+            .on_hover_text(Shortcut::StepBack.hint(ui.ctx(), "Step back one frame"))
             .clicked()
         {
-            output.replay_step_frames = Some(-1);
+            step_replay(replay, -1, output);
         }
 
         if ui
-            .add_enabled(
-                !replay.finished,
-                egui::Button::new(toolbar_icon(play_pause)).min_size(transport_button_size),
-            )
-            .on_hover_text(if replay.paused {
-                "Play replay (Space)"
-            } else {
-                "Pause replay (Space)"
-            })
+            .add(egui::Button::new(toolbar_icon(play_pause)).min_size(transport_button_size))
+            .on_hover_text(Shortcut::PlayPause.hint(
+                ui.ctx(),
+                if stopped {
+                    "Play replay"
+                } else {
+                    "Pause replay"
+                },
+            ))
             .clicked()
         {
             output.replay_toggle_pause = true;
@@ -887,10 +784,10 @@ pub(crate) fn draw_replay_transport(
                 egui::Button::new(toolbar_icon(phosphor::CARET_RIGHT))
                     .min_size(transport_button_size),
             )
-            .on_hover_text("Step forward one frame (\u{2192})")
+            .on_hover_text(Shortcut::StepForward.hint(ui.ctx(), "Step forward one frame"))
             .clicked()
         {
-            output.replay_step_frames = Some(1);
+            step_replay(replay, 1, output);
         }
 
         if ui
@@ -917,13 +814,6 @@ pub(crate) fn draw_replay_transport(
                 }
             });
 
-        // Pre-compute so we can reserve its width in the scrubber calculation below.
-        let mb_text = format!(
-            "{:.1} / {:.1} MB",
-            replay.bytes_read as f64 / (1024.0 * 1024.0),
-            replay.data_len as f64 / (1024.0 * 1024.0)
-        );
-
         if has_duration {
             crate::theme::toolbar_separator(ui);
 
@@ -943,19 +833,8 @@ pub(crate) fn draw_replay_transport(
                 + ui.spacing().item_spacing.x * 2.0
                 + THUMB_CLEARANCE;
 
-            let mb_width = {
-                let small_font = egui::TextStyle::Small.resolve(ui.style());
-                ui.ctx()
-                    .fonts_mut(|f| {
-                        f.layout_no_wrap(mb_text.clone(), small_font, egui::Color32::WHITE)
-                    })
-                    .size()
-                    .x
-            } + ui.spacing().item_spacing.x * 3.0
-                + 1.0; // separator gap + padding
-
             let mut timeline_fraction = state.replay_seek_drag.unwrap_or(replay.fraction);
-            let slider_width = (ui.available_width() - time_width - mb_width).max(80.0);
+            let slider_width = (ui.available_width() - time_width).max(80.0);
             let track_height: f32 = 14.0;
             let (track_rect, response) = ui.allocate_exact_size(
                 egui::vec2(slider_width, track_height),
@@ -1002,9 +881,6 @@ pub(crate) fn draw_replay_transport(
             ui.add_space(THUMB_CLEARANCE);
             ui.label(&time_text);
         }
-
-        ui.separator();
-        ui.small(&mb_text);
     });
 
     if let Some(speed) = new_speed {
@@ -1012,33 +888,33 @@ pub(crate) fn draw_replay_transport(
     }
 }
 
+/// Single images only make sense in a paused replay.
+fn step_replay(replay: ViewerReplayState, frames: i64, output: &mut ViewerOutput) {
+    if !replay.paused {
+        output.replay_toggle_pause = true;
+    }
+    output.replay_step_frames = Some(frames);
+}
+
 pub(super) fn handle_replay_shortcuts(
     ctx: &egui::Context,
     replay: ViewerReplayState,
     output: &mut ViewerOutput,
 ) {
-    if !replay.active || ctx.egui_wants_keyboard_input() {
+    if !replay.active {
         return;
     }
 
-    let (frame_steps, toggle_pause) = ctx.input_mut(|input| {
-        let forward_steps =
-            input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as i64;
-        let backward_steps =
-            input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as i64;
-        let toggle_pause = input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-        (forward_steps - backward_steps, toggle_pause)
-    });
+    let frame_steps =
+        Shortcut::StepForward.press_count(ctx) as i64 - Shortcut::StepBack.press_count(ctx) as i64;
+    let toggle_pause = Shortcut::PlayPause.pressed(ctx);
 
     if frame_steps != 0 {
-        if !replay.paused {
-            output.replay_toggle_pause = true;
-        }
-        output.replay_step_frames = Some(frame_steps);
+        step_replay(replay, frame_steps, output);
         return;
     }
 
-    if toggle_pause && !replay.finished {
+    if toggle_pause {
         output.replay_toggle_pause = true;
     }
 }
@@ -1059,10 +935,11 @@ pub(crate) fn replay_speed_matches(current: f32, candidate: f32) -> bool {
     }
 }
 
+/// Milliseconds, because a step can be as short as one of them.
 pub(super) fn format_replay_time(duration_us: u64) -> String {
-    let total_tenths = ((duration_us as f64) / 100_000.0).round() as u64;
-    let minutes = total_tenths / 600;
-    let seconds = (total_tenths % 600) / 10;
-    let tenths = total_tenths % 10;
-    format!("{minutes:02}:{seconds:02}.{tenths}")
+    let total_ms = duration_us / 1_000;
+    let minutes = total_ms / 60_000;
+    let seconds = (total_ms % 60_000) / 1_000;
+    let millis = total_ms % 1_000;
+    format!("{minutes:02}:{seconds:02}.{millis:03}")
 }

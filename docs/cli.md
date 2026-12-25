@@ -74,7 +74,7 @@ Flags:
 
 ## `record`
 
-Record a camera stream to `<OUTPUT>`. For an EVK4 and for camera plugins with a raw EVT 3.0 stream, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. For native-packet requests, every extension other than `.raw` (matched case-insensitively) is normalized to `.raw`, including at the core `OpenedCamera` recording boundary. Camera plugins that deliver decoded events default to `.es`, which stores no trigger edges; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`. DAT rejects a first timestamp above `u32::MAX`, later timestamp decreases, and ambiguous sparse wraps or gaps of at least `2^32` µs that cannot round-trip; choose ES for arbitrary absolute timestamp epochs or timelines with such gaps.
+Record a camera stream to `<OUTPUT>`. For an EVK4 and for camera plugins with a raw EVT 3.0 stream, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. For native-packet requests, every extension other than `.raw` (matched case-insensitively) is normalized to `.raw`, including at the core `OpenedCamera` recording boundary. Camera plugins that deliver decoded events default to `.es`, which stores no trigger edges; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`. DAT rejects a first timestamp above `u32::MAX` and ambiguous sparse wraps or gaps of at least `2^32` µs that cannot round-trip; choose ES for arbitrary absolute timestamp epochs or timelines with such gaps.
 
 ```bash
 augur record captures/session.raw
@@ -94,7 +94,9 @@ Flags:
 - `--operator <NAME>` stores who ran the recording.
 - `--notes <TEXT>` stores free-form recording notes.
 
-During recording, the CLI prints throughput, elapsed time, written data, and writer statistics once per second. Natural EOF from a finite decoded source finalizes the writer and sidecar and exits normally. Shutdown reports final writer and buffer statistics and warns when host buffer starvation may have caused event gaps.
+During recording, the CLI prints throughput, elapsed time, written data, and writer statistics once per second. It warns when the drive is full within ten minutes at the current rate.
+
+The recording ends with `Ctrl+C`, `SIGTERM`, a closed terminal, `--duration-s`, or the natural end of a finite source. In every case the last data is written, the sidecar is completed, and the command waits until the drive has confirmed the file. It then prints the final counters and either "No gaps detected." or the reasons for possible gaps. If writing fails, the exit code is not zero, and the message says what is in the file. See [Recording Completeness](./features/recording-completeness.md).
 
 ## `analyze`
 
@@ -115,7 +117,7 @@ Flags:
 - `--t-start-us <US>` overrides the configured inclusive start timestamp.
 - `--t-end-us <US>` overrides the configured exclusive end timestamp.
 
-The output directory must not already exist. The runner writes into a temporary directory and renames it only after analysis and exports complete. Press `Ctrl+C` to cancel cleanly and remove partial output.
+The output directory must not already exist. Besides the results it contains `analysis.toml`, which records the input file, range, plugins, versions and settings. Pass it as `--config` to repeat the analysis. The runner writes into a temporary directory and renames it only after analysis and exports complete. Press `Ctrl+C` to cancel cleanly and remove partial output.
 
 Example analysis config:
 
@@ -132,7 +134,7 @@ threshold = 12.5
 
 ## `config`
 
-The mutating subcommands default to `augur.toml` in the current working directory. Each also accepts `--config <PATH>` after its positional arguments to use another file. A file that does not exist yet is created with the full sensor area of the built-in camera driver (1280 × 720 for the EVK4). Fields missing from an existing file take their defaults.
+The mutating subcommands default to `augur.toml` in the current working directory. Each also accepts `--config <PATH>` after its positional arguments to use another file. A file that does not exist yet is created with the full sensor area of the built-in camera driver (1280 × 720 for the EVK4). An existing file must contain the sections `biases`, `roi`, `pixel_mask`, and `digital_filter`, see [Configuration](./configuration.md). Without a sensor size in `[global]`, that of the built-in camera driver is used.
 
 ### `config show`
 

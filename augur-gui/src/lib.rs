@@ -5,6 +5,7 @@ mod diagnostics;
 mod export;
 mod export_dialog;
 mod gpu_timing;
+mod help;
 pub mod host_views;
 mod inspection_3d;
 pub mod investigation;
@@ -18,6 +19,8 @@ mod profile_store;
 mod python_ingress;
 mod render_backend;
 mod settings;
+mod shortcuts;
+mod statistics;
 pub mod theme;
 mod toast;
 mod updates;
@@ -41,6 +44,7 @@ pub fn run_app_with_overlay(create: &dyn Fn(&egui::Context) -> Overlay) -> efram
 }
 
 fn run(overlay: Option<&dyn Fn(&egui::Context) -> Overlay>) -> eframe::Result<()> {
+    app::remember_local_time_zone();
     // First, before anything can fail: a crash during startup is a crash worth
     // recording, and until this runs the program cannot report anything at all.
     if let Some(log) = diagnostics::install() {

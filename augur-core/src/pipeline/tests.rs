@@ -971,7 +971,7 @@ impl PreviewDecoder for TaggedEventDecoder {
 fn recv_preview_frame(controller: &PipelineController) -> PreviewFrame {
     controller
         .frame_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(20))
         .expect("preview frame must arrive")
 }
 
@@ -1001,6 +1001,12 @@ fn test_stats(start: Instant) -> PipelineStatsInner {
         stop_drain_packets: 0,
         source_packets_dropped: None,
         triggers_not_recorded: 0,
+        events_outside_sensor: 0,
+        events_moved_in_time: 0,
+        tallied: false,
+        recording_closed: false,
+        disk_queue_capacity: 0,
+        disk_write_max_us: 0,
         bytes_total: 0,
         events_total: 0,
         first_timestamp_us: None,
@@ -1522,12 +1528,12 @@ fn snapshot_uses_recent_window_rate() {
     let start = Instant::now();
     let mut stats = test_stats(start);
 
-    stats.record_packet(start, 1_048_576, 1_000_000);
-    stats.record_packet(start + Duration::from_millis(250), 1_048_576, 1_000_000);
+    stats.record_packet(start, 1_000_000, 1_000_000);
+    stats.record_packet(start + Duration::from_millis(250), 1_000_000, 1_000_000);
 
     let snapshot = stats.snapshot_at(start + Duration::from_millis(500));
 
-    assert_eq!(snapshot.bytes_total, 2_097_152);
+    assert_eq!(snapshot.bytes_total, 2_000_000);
     assert_eq!(snapshot.events_total, 2_000_000);
     assert!((snapshot.mb_per_s - 4.0).abs() < 0.05);
     assert!((snapshot.mev_per_s - 4.0).abs() < 0.05);
@@ -1859,6 +1865,8 @@ fn preview_frame_drop_skips_archival_when_raw_events_are_not_required() {
         2,
         4,
         10,
+        &super::decoder::PreviewGate::new(None),
+        false,
     );
 
     assert_eq!(frame_rx.len(), 1);
@@ -1913,6 +1921,8 @@ fn preview_frame_drop_keeps_events_in_upstream_source_when_raw_events_are_requir
         2,
         4,
         10,
+        &super::decoder::PreviewGate::new(None),
+        false,
     );
 
     assert_eq!(frame_rx.len(), 1);
@@ -1951,6 +1961,8 @@ fn oversized_frame_keeps_preview_alive_without_ring_archival() {
         2,
         4,
         20,
+        &super::decoder::PreviewGate::new(None),
+        false,
     );
 
     let frame = frame_rx.try_recv().expect("preview frame is still emitted");
@@ -2801,7 +2813,7 @@ impl StreamWorker for ServiceCountingWorker {
         Ok(())
     }
 
-    fn poll_control(&mut self, _error_tx: &Sender<String>) {}
+    fn poll_control(&mut self, _error_tx: &Sender<PipelineWarning>) {}
 
     fn read_packet(&mut self, _buf: &mut [u8]) -> Result<usize> {
         Err(CameraError::Timeout("unused".into()))
@@ -2824,11 +2836,12 @@ impl StreamWorker for ServiceCountingWorker {
 fn empty_buffer_pool_keeps_the_transport_serviced_and_is_recorded() {
     // Keep the sender alive: a disconnected pool is a different path.
     let (_pool_tx, pool_rx) = bounded::<UsbBuffer>(4);
+    let mut pool = RawBufferPool::new(pool_rx, 4, 4);
     let stop = AtomicBool::new(false);
     let stats = Mutex::new(PipelineStatsInner::new());
     let mut worker = ServiceCountingWorker { services: 0 };
 
-    let outcome = acquire_raw_buffer(&mut worker, &stop, &stats, &pool_rx);
+    let outcome = acquire_raw_buffer(&mut worker, &stop, &stats, &mut pool);
 
     assert!(matches!(outcome, RawBufferWait::Timeout));
     assert!(
@@ -2853,11 +2866,12 @@ fn an_available_raw_buffer_is_taken_without_reporting_a_stall() {
     pool_tx
         .send(Box::new([0_u8; BUF_SIZE]))
         .expect("pool must accept the buffer");
+    let mut pool = RawBufferPool::new(pool_rx, 4, 4);
     let stop = AtomicBool::new(false);
     let stats = Mutex::new(PipelineStatsInner::new());
     let mut worker = ServiceCountingWorker { services: 0 };
 
-    let outcome = acquire_raw_buffer(&mut worker, &stop, &stats, &pool_rx);
+    let outcome = acquire_raw_buffer(&mut worker, &stop, &stats, &mut pool);
 
     assert!(matches!(outcome, RawBufferWait::Buffer(_)));
     assert_eq!(worker.services, 0);

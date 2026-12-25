@@ -5,8 +5,7 @@
 GPU-accelerated preview rendering for `augur-gui`.
 
 - add preview-stage timing so the GUI can report an end-to-end accepted-frame total plus dequeue,
-  analysis, histogram, line-profile, CPU-fallback render, texture stage/submit, and
-  external-bridge costs
+  analysis, histogram, line-profile, CPU-fallback render, and texture stage/submit costs
 - refactor preview preparation around renderer-ready payloads instead of a mandatory CPU-colored
   `ColorImage`
 - add dual-backend startup with `AUGUR_RENDERER=glow|wgpu|auto`
@@ -31,7 +30,7 @@ not depend on GPU presentation.
 - `AUGUR_RENDERER=glow` forces the legacy OpenGL backend.
 - `wgpu` startup uses `Backends::PRIMARY | Backends::GL`, `HighPerformance`, and
   `desired_maximum_frame_latency = 1`.
-- The `Settings -> Advanced` panel now reports:
+- The `Settings -> Advanced` panel reports:
   - requested renderer
   - active app renderer
   - active preview renderer
@@ -42,9 +41,9 @@ not depend on GPU presentation.
   - accumulation
   - raw-event copy
   - frame send
-- WGPU count-mode previews (`Intensity`, `RedBlue`, `SignedCount`) now request raw preview events
+- WGPU count-mode previews (`Intensity`, `Polarity`, `Signed Count`) request raw preview events
   automatically so the renderer can accumulate those frames on the GPU.
-- WGPU `TimeSurface` now keeps its per-pixel last-event ticks in persistent GPU storage and no
+- WGPU `TimeSurface` keeps its per-pixel last-event ticks in persistent GPU storage and no
   longer uploads a full-frame CPU-owned tick texture on the happy path.
 - The renderer/performance labels in that panel have hover descriptions so the benchmark stages can
   be interpreted in the same way as the main settings tooltips.
@@ -55,13 +54,13 @@ not depend on GPU presentation.
 
 ## Preview Pipeline
 
-- `augur-gui/src/preview.rs` now exposes `PreparedPreviewFrame` variants:
+- `augur-gui/src/preview.rs` exposes `PreparedPreviewFrame` variants:
   - `IntensityR16`
   - `PolarityRg16`
   - `TimeSurfaceR8`
-- `augur-core` preview frames now carry cached total and signed-count histograms, so the GUI can
+- `augur-core` preview frames carry cached total and signed-count histograms, so the GUI can
   reuse incremental upstream histogram work instead of rescanning full pixel planes for the common
-  intensity, red/blue, and signed-count modes.
+  intensity, polarity, and signed-count modes.
 - The CPU fallback renderer reuses a persistent `ColorImage` plus a cached brightness LUT, so the
   inner loop no longer recalculates `powf` per pixel or allocates a fresh staging image every
   frame.
@@ -73,38 +72,38 @@ not depend on GPU presentation.
   - the histogram window being open
 - Auto-contrast no longer forces full histogram materialization when the histogram window is
   closed; it can derive the display max directly from the cached histogram path.
-- The time-surface histogram now reuses the cached histogram built during time-surface decay
+- The time-surface histogram reuses the cached histogram built during time-surface decay
   preparation instead of rescanning the prepared image values a second time.
 - In the WGPU path, `TimeSurface` histogram requests and auto-contrast sampling run against the
   GPU-owned tick surface and only read back the small histogram buffer.
 - Line-profile recomputation is gated to an active line plus either the line-profile window or the
   line tool itself.
-- Analysis overlays are painted in `augur-gui/src/viewer_widget.rs`, which keeps the preview
+- Analysis overlays are painted in `augur-gui/src/viewer_widget/`, which keeps the preview
   texture image-only and backend-neutral.
 
 ## WGPU Presentation
 
-- `augur-gui/src/preview_renderer.rs` introduces a shared `PreviewRenderer` abstraction with:
+- `augur-gui/src/preview_renderer/` provides a shared `PreviewRenderer` abstraction with:
   - `CpuPreviewRenderer`
   - `WgpuPreviewRenderer`
 - The WGPU path uploads compact source textures and renders into one offscreen `RGBA8` display
   texture registered with egui.
-- Phase-4 source formats are:
+- The source formats are:
   - intensity: `R16Uint`
-  - red/blue and signed count: `Rg16Uint`
+  - polarity and signed count: `Rg16Uint`
   - time surface fallback texture: `R32Uint` timestamp ticks for the CPU compatibility path only
 - A single fullscreen WGSL pipeline applies:
   - display min/max
   - gamma
   - LUT selection
   - mode-specific color mapping
-- When the WGPU preview path is active for intensity, red/blue, or signed-count modes, the GUI now
+- When the WGPU preview path is active for intensity, polarity, or signed-count modes, the GUI
   requests raw preview events and can accumulate the count preview on the GPU into storage buffers
   before shading the final display texture.
 - Count-mode histograms use the existing CPU count planes and histogram caches. GPU shading
   clamps total, ON and OFF counts to the same `u16` range before signed differences, so the
   displayed saturation and histogram semantics agree across upload representations.
-- `TimeSurface` now owns a persistent GPU last-tick buffer plus dedicated compute/render/histogram
+- `TimeSurface` owns a persistent GPU last-tick buffer plus dedicated compute/render/histogram
   pipelines in the WGPU renderer:
   - raw preview events update the GPU tick surface with `atomicMax(last_tick, event_tick)`
   - the fullscreen render pass computes decay directly from that GPU tick surface

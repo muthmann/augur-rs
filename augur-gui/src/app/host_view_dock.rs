@@ -255,7 +255,7 @@ pub(super) fn host_view_chip(
     active: bool,
     palette: &crate::theme::Palette,
 ) -> egui::Response {
-    let text = egui::RichText::new(label).monospace().size(10.0);
+    let text = egui::RichText::new(label).monospace().size(11.0);
     if active {
         ui.add(
             egui::Button::new(text.color(palette.ink))
@@ -966,8 +966,7 @@ impl CameraApp {
         let mut apply = false;
         let mut cancel = false;
         let mut updated_params = modal.params.clone();
-        egui::Window::new(&modal.title)
-            .collapsible(false)
+        crate::theme::window(ctx, &modal.title)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -1655,7 +1654,7 @@ impl CameraApp {
                         ui.label(
                             egui::RichText::new(format!("\u{00B7} {plugin}"))
                                 .monospace()
-                                .size(10.0)
+                                .size(11.0)
                                 .color(palette.fg_3),
                         );
                     }
@@ -1946,7 +1945,7 @@ impl CameraApp {
                                 }
                                 egui::viewport::ViewportClass::EmbeddedWindow => {
                                     let mut open = true;
-                                    egui::Window::new(&window_title)
+                                    crate::theme::window(ctx, &window_title)
                                         .open(&mut open)
                                         .default_size([1100.0, 760.0])
                                         .show(ctx, |ui| {
@@ -2125,7 +2124,7 @@ impl CameraApp {
                                 }
                                 egui::viewport::ViewportClass::EmbeddedWindow => {
                                     let mut open = true;
-                                    egui::Window::new(&window_title)
+                                    crate::theme::window(ctx, &window_title)
                                         .open(&mut open)
                                         .default_size([1100.0, 760.0])
                                         .show(ctx, |ui| {
@@ -2243,7 +2242,7 @@ impl CameraApp {
                                 }
                                 egui::viewport::ViewportClass::EmbeddedWindow => {
                                     let mut open = true;
-                                    egui::Window::new(&window_title)
+                                    crate::theme::window(ctx, &window_title)
                                         .open(&mut open)
                                         .default_size([1100.0, 760.0])
                                         .show(ctx, |ui| {
@@ -2369,7 +2368,7 @@ impl CameraApp {
                                 }
                                 egui::viewport::ViewportClass::EmbeddedWindow => {
                                     let mut open = true;
-                                    egui::Window::new(&window_title)
+                                    crate::theme::window(ctx, &window_title)
                                         .open(&mut open)
                                         .default_size([1100.0, 760.0])
                                         .show(ctx, |ui| {
@@ -2491,7 +2490,7 @@ impl CameraApp {
                                 }
                                 egui::viewport::ViewportClass::EmbeddedWindow => {
                                     let mut open = true;
-                                    egui::Window::new(&window_title)
+                                    crate::theme::window(ctx, &window_title)
                                         .open(&mut open)
                                         .default_size([1100.0, 760.0])
                                         .show(ctx, |ui| {

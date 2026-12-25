@@ -87,6 +87,11 @@ impl<W: Write> EsEventWriter<W> {
         Ok((self.bytes_written - start_bytes) as usize)
     }
 
+    pub fn flush(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
     pub fn finish(self) -> Result<usize> {
         let bytes_written = self.bytes_written();
         let mut writer = self.into_inner();
@@ -184,12 +189,9 @@ pub(crate) fn parse_es(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEve
             let delta_t = u64::from(b0 >> 1);
             let polarity = (b0 & 1) != 0;
             let mut coords = [0_u8; 4];
-            reader.read_exact(&mut coords).map_err(|err| {
-                CameraError::Config(format!(
-                    "es replay file {} ended inside a DVS event: {err}",
-                    path.display()
-                ))
-            })?;
+            if !read_whole_event(&mut reader, &mut coords)? {
+                break;
+            }
             timestamp = timestamp.saturating_add(delta_t);
             let x = u16::from_le_bytes([coords[0], coords[1]]);
             let y = u16::from_le_bytes([coords[2], coords[3]]);
@@ -215,12 +217,9 @@ pub(crate) fn parse_es(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEve
             let polarity = ((b0 >> 1) & 1) != 0;
             let is_threshold_crossing = (b0 & 1) != 0;
             let mut coords = [0_u8; 4];
-            reader.read_exact(&mut coords).map_err(|err| {
-                CameraError::Config(format!(
-                    "es replay file {} ended inside an ATIS event: {err}",
-                    path.display()
-                ))
-            })?;
+            if !read_whole_event(&mut reader, &mut coords)? {
+                break;
+            }
             timestamp = timestamp.saturating_add(delta_t);
             let x = u16::from_le_bytes([coords[0], coords[1]]);
             let y = u16::from_le_bytes([coords[2], coords[3]]);
@@ -237,6 +236,16 @@ pub(crate) fn parse_es(path: &Path, cancelled: &AtomicBool) -> Result<(Vec<CdEve
     }
 
     Ok((events, width, height))
+}
+
+/// False at the end of a file that was cut off, for example by a full drive or
+/// a power failure. Every event before that point is still good.
+fn read_whole_event(reader: &mut impl Read, coords: &mut [u8; 4]) -> Result<bool> {
+    match reader.read_exact(coords) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn validate_es_geometry(path: &Path, x: u16, y: u16, width: u16, height: u16) -> Result<()> {
@@ -473,5 +482,25 @@ mod tests {
             }]
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_cut_off_opens_up_to_the_last_whole_event() {
+        let path = temp_es("cut-off");
+        let events = [10_u64, 400].map(|timestamp| CdEvent {
+            x: 1,
+            y: 2,
+            polarity: true,
+            timestamp,
+        });
+        let mut bytes = Vec::new();
+        let mut writer = EsEventWriter::new(&mut bytes, 16, 8).unwrap();
+        writer.write_events(&events).unwrap();
+        for cut in 1..5 {
+            fs::write(&path, &bytes[..bytes.len() - cut]).unwrap();
+            let (read, _, _) = parse_es(&path, &AtomicBool::new(false)).unwrap();
+            assert_eq!(read, events[..1], "cut by {cut} bytes");
+        }
+        fs::remove_file(&path).unwrap();
     }
 }

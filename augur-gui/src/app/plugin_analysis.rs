@@ -190,6 +190,7 @@ pub(super) fn python_ingress_replay_info(
         total_duration_us,
         first_timestamp_us,
         nominal_bytes_per_sec,
+        time_index: Default::default(),
     }
 }
 
@@ -210,11 +211,7 @@ impl CameraApp {
                 let port = server.port();
                 self.python_ingress = Some(server);
                 self.last_error = None;
-                self.camera_status = format!("Python ingress listening on 127.0.0.1:{port}.");
-                self.toast_queue.push(
-                    format!("Python ingress listening on port {port}"),
-                    crate::toast::ToastTone::Success,
-                );
+                self.camera_status = format!("Waiting for events from Python on 127.0.0.1:{port}.");
             }
             Err(err) => {
                 self.last_error = Some(err.clone());
@@ -228,9 +225,7 @@ impl CameraApp {
             server.stop();
         }
         if self.python_stream_name.is_none() {
-            self.camera_status = "Python ingress stopped.".into();
-            self.toast_queue
-                .push("Python ingress stopped", crate::toast::ToastTone::Info);
+            self.camera_status = "No longer waiting for events from Python.".into();
         }
     }
 
@@ -384,7 +379,10 @@ impl CameraApp {
         self.replay_pending_fraction = Some(0.0);
         self.clear_replay_frame_history();
         self.replay_speed = 1.0;
-        self.replay_notice = Some("Python dataset opened as an in-memory replay.".into());
+        self.replay_notice = Some(
+            "These events came from Python and are only in memory. Default settings are shown."
+                .into(),
+        );
         self.texture = None;
         self.latest_frame = None;
         self.last_preview_process_at = None;
@@ -982,9 +980,11 @@ impl CameraApp {
         // A configuration change in flight is waiting on a reading to confirm
         // it, so it pins polling on regardless of what else is open.
         controller.sensor_monitoring_needed.store(
-            self.settings_panel_open
-                || self.runtime_plugins_enabled()
-                || self.pending_camera_configuration.is_some(),
+            // A file has no sensor to ask.
+            self.mode != AppMode::Replaying
+                && (self.settings_panel_open
+                    || self.runtime_plugins_enabled()
+                    || self.pending_camera_configuration.is_some()),
             Ordering::Relaxed,
         );
     }
@@ -1041,7 +1041,9 @@ impl CameraApp {
             });
             (path, timeline)
         } else {
-            (None, None)
+            // What was just recorded is the likely subject.
+            let recorded = self.last_recording.as_ref();
+            (recorded.map(|report| report.path.clone()), None)
         };
         self.analysis_runs
             .open_dialog(input, timeline, self.acq_time_ms, plugins);
@@ -1107,17 +1109,30 @@ impl CameraApp {
                         format!("Analysis run '{}' completed.", run.name)
                     } else {
                         format!(
-                            "Analysis run '{}' completed with {warning_count} warning(s); results were kept.",
-                            run.name
+                            "Analysis run '{}' completed with {}. The results were kept.",
+                            run.name,
+                            crate::statistics::plural(warning_count, "warning")
                         )
                     };
                     self.analysis_notice = Some(completion);
+                    let has_results = run.has_results();
                     self.toast_queue.push(
-                        format!(
-                            "Analysis run '{}' complete: {}",
-                            run.name,
-                            run.output_dir.display()
-                        ),
+                        if has_results {
+                            format!(
+                                "Analysis '{}' is finished. Results are in the folder {}",
+                                run.name,
+                                run.output_dir
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                            )
+                        } else {
+                            format!(
+                                "Analysis '{}' is finished. The plugins produced no results for \
+                                 this range.",
+                                run.name
+                            )
+                        },
                         if warning_count == 0 {
                             crate::toast::ToastTone::Success
                         } else {
@@ -1132,7 +1147,7 @@ impl CameraApp {
                         AppMode::Idle => false,
                         _ => true,
                     };
-                    if !playback_active {
+                    if !playback_active && has_results {
                         self.show_analysis_run_results(id);
                     }
                 }
@@ -1142,9 +1157,11 @@ impl CameraApp {
                         .run(id)
                         .map(|run| run.name.clone())
                         .unwrap_or_else(|| "analysis".to_owned());
-                    self.last_error = Some(error.clone());
-                    self.analysis_notice = Some(format!("Analysis run '{name}' failed: {error}"));
-                    self.toast_queue.push(error, crate::toast::ToastTone::Error);
+                    let message = format!("Analysis '{name}' failed: {error}");
+                    crate::diagnostics::error(&message);
+                    self.analysis_notice = Some(message.clone());
+                    self.toast_queue
+                        .push(message, crate::toast::ToastTone::Error);
                 }
             }
         }
@@ -1181,7 +1198,8 @@ impl CameraApp {
             format!("Showing results of analysis run '{name}'.")
         } else {
             format!(
-                "Showing results of analysis run '{name}' ({warning_count} warning(s); exports completed)."
+                "Showing results of analysis run '{name}', finished with {}.",
+                crate::statistics::plural(warning_count, "warning")
             )
         });
     }
@@ -1312,14 +1330,14 @@ impl CameraApp {
     ) -> bool {
         let Some(frame) = self.latest_frame.clone() else {
             self.analysis_notice = Some(format!(
-                "{reason} changed, but there is no decoded frame to recompute yet."
+                "{reason} changed. Results appear with the first image."
             ));
             return false;
         };
 
         self.run_analysis(&frame);
         self.analysis_notice = Some(format!(
-            "Recomputed the current replay frame after {reason}."
+            "{reason} changed. The results of this image are up to date."
         ));
         ctx.request_repaint();
         true
@@ -1330,7 +1348,7 @@ impl CameraApp {
             self.rerun_current_analysis_frame(ctx, reason);
         } else {
             self.analysis_notice = Some(format!(
-                "{reason} changed. Investigation outputs will refresh on the next processed frame."
+                "{reason} changed. Results update with the next image."
             ));
             self.host_view_registry_dirty = true;
             self.mark_host_view_datasets_stale();

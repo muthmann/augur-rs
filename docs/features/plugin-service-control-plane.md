@@ -10,7 +10,7 @@ The control plane is an extension, not a requirement for every plugin. Pure visi
 - `handle_service_request`; and
 - `control_snapshots`.
 
-`DynPlugin::has_control_extension` reports whether that optional vtable is present. There is no `UiMirror`, `PluginRuntimeRole`, or `LivePluginStateSnapshot` in ABI v7.
+`DynPlugin::has_control_extension` reports whether that optional vtable is present.
 
 ## Identity, Instances, And Execution
 

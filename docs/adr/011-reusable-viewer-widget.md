@@ -4,6 +4,9 @@
 
 Accepted
 
+Module paths below are historical: `viewer_widget.rs` and `app.rs` are now the directories `viewer_widget/`
+and `app/`. ImageJ streaming is a plugin.
+
 ## Context
 
 ADR 005 introduced a shared preview workspace so the embedded preview and popup would not drift in

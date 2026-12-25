@@ -22,7 +22,7 @@ use augur_runtime::{
     OfflineAnalysisOptions, OfflineAnalysisSummary, OfflineProgress, ReplayFileProbe,
 };
 
-use crate::theme;
+use crate::{export::range_end_offset_us, statistics::plural, theme};
 
 /// One plugin the user can include in a run, seeded from the GUI plugin
 /// manager when the dialog opens.
@@ -79,6 +79,11 @@ pub(crate) struct AnalysisRun {
 impl AnalysisRun {
     pub fn is_running(&self) -> bool {
         matches!(self.state, AnalysisRunState::Running { .. })
+    }
+
+    /// Whether any plugin produced a table, image or curve.
+    pub fn has_results(&self) -> bool {
+        matches!(self.state, AnalysisRunState::Completed { exported_files, .. } if exported_files > 0)
     }
 }
 
@@ -341,24 +346,19 @@ impl AnalysisRunsState {
         let mut actions = Vec::new();
         let mut cancel_requested = None;
         let mut open = self.panel_open;
-        egui::Window::new("Analysis Runs")
+        theme::window(ctx, "Analysis Runs")
             .open(&mut open)
-            .default_width(430.0)
+            .default_width(460.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "Deterministic analysis over a recording — exact, exportable results.",
-                        )
-                        .weak(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(theme::primary_button("New Analysis…")).clicked() {
-                            actions.push(AnalysisPanelAction::NewAnalysis);
-                        }
-                    });
-                });
+                ui.weak(
+                    "An analysis runs plugins over a whole recording. The results are complete, \
+                     repeatable, and saved to a folder.",
+                );
+                ui.add_space(theme::sp::SP_1);
+                if ui.add(theme::primary_button("New Analysis…")).clicked() {
+                    actions.push(AnalysisPanelAction::NewAnalysis);
+                }
                 ui.separator();
 
                 if self.runs.is_empty() {
@@ -373,6 +373,7 @@ impl AnalysisRunsState {
 
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
+                    .min_scrolled_height(420.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for run in &self.runs {
@@ -386,12 +387,9 @@ impl AnalysisRunsState {
                             ui.add_space(theme::sp::SP_2);
                         }
                     });
-                ui.small(
-                    "Live plugin output in the workspace is a preview; \
-                     runs hold the exact results.",
-                );
+                ui.small("The results you see while a camera or replay runs are only a preview.");
             });
-        self.panel_open = open;
+        self.panel_open = open && !theme::closed_by_escape(ctx, "Analysis Runs");
         if let Some(id) = cancel_requested {
             self.request_cancel(id);
         }
@@ -413,15 +411,16 @@ impl AnalysisRunsState {
         let next_run_id = self.next_run_id;
         let mut request = None;
         let mut open = self.dialog.open;
-        egui::Window::new("New Analysis")
+        theme::window(ctx, "New Analysis")
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .default_width(430.0)
             .show(ctx, |ui| {
                 request = self.dialog.draw_contents(ui, dctx, next_run_id);
             });
-        self.dialog.open = open && request.is_none();
+        let escape = theme::closed_by_escape(ctx, "New Analysis");
+        // Cancel closes the dialog from inside.
+        self.dialog.open &= open && request.is_none() && !escape;
         request
     }
 }
@@ -494,10 +493,9 @@ impl AnalysisDialog {
         next_run_id: u64,
     ) -> Option<AnalysisStartRequest> {
         ui.label(
-            "Runs every selected plugin over the chosen range with fixed \
-             windows. Results are deterministic and exported to disk.",
+            "Runs the selected plugins with their current settings over the whole \
+             recording or a part of it, and saves the results.",
         );
-        ui.small("Selected plugins run with their current settings.");
         ui.separator();
 
         // ── Input file ────────────────────────────────────────────────
@@ -508,7 +506,7 @@ impl AnalysisDialog {
                 .as_ref()
                 .and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "no file selected".to_owned());
+                .unwrap_or_else(|| "No recording selected".to_owned());
             ui.label(egui::RichText::new(label).strong()).on_hover_text(
                 self.input_path
                     .as_ref()
@@ -520,7 +518,7 @@ impl AnalysisDialog {
                     let extensions = augur_core::io::EventFormatRegistry::default_registry()
                         .supported_read_extensions();
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Replay Files", &extensions)
+                        .add_filter("Recordings", &extensions)
                         .pick_file()
                     {
                         self.set_input(path, None, next_run_id);
@@ -532,11 +530,14 @@ impl AnalysisDialog {
             TimelineState::Probing(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.small("Reading file timeline…");
+                    ui.small("Reading the length of the recording…");
                 });
             }
             TimelineState::Failed(err) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Probe failed: {err}"));
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("The recording cannot be read: {err}"),
+                );
             }
             TimelineState::Ready { first_us, last_us } => {
                 let span_us = last_us.saturating_sub(*first_us);
@@ -603,7 +604,7 @@ impl AnalysisDialog {
         ui.horizontal(|ui| {
             theme::field_label(ui, "Window", Some("ms"));
             ui.add(egui::DragValue::new(&mut self.window_ms).range(1..=60_000));
-            ui.small("events are grouped into fixed windows of this length");
+            ui.small("Plugins get the events in portions of this length.");
         });
         if let Some(windows) = self.estimated_windows() {
             ui.small(format!("Estimated windows: {windows}"));
@@ -618,7 +619,7 @@ impl AnalysisDialog {
             for choice in &mut self.plugins {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut choice.selected, &choice.name);
-                    theme::chip(ui, choice.phase, theme::Tone::Neutral);
+                    ui.weak(format!("works on {}", choice.phase.to_lowercase()));
                 });
             }
         }
@@ -644,15 +645,24 @@ impl AnalysisDialog {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if dctx.run_active {
-            ui.small("Another analysis is still running — one run executes at a time.");
+            ui.small("Another analysis is still running. Only one runs at a time.");
         }
 
         ui.separator();
         let mut request = None;
         ui.horizontal(|ui| {
-            let can_start = !dctx.run_active && self.input_path.is_some();
+            let missing = if dctx.run_active {
+                Some("Wait until the running analysis is finished.")
+            } else if self.input_path.is_none() {
+                Some("Choose a recording first.")
+            } else if !self.plugins.iter().any(|choice| choice.selected) {
+                Some("Select at least one plugin.")
+            } else {
+                None
+            };
             if ui
-                .add_enabled(can_start, theme::primary_button("Start analysis"))
+                .add_enabled(missing.is_none(), theme::primary_button("Start analysis"))
+                .on_disabled_hover_text(missing.unwrap_or_default())
                 .clicked()
             {
                 match self.build_request() {
@@ -693,7 +703,7 @@ impl AnalysisDialog {
         let input_path = self
             .input_path
             .clone()
-            .ok_or_else(|| "choose an input file".to_owned())?;
+            .ok_or_else(|| "choose a recording".to_owned())?;
         if matches!(self.timeline, TimelineState::Probing(_)) {
             return Err("still reading the file timeline — wait a moment".into());
         }
@@ -721,15 +731,11 @@ impl AnalysisDialog {
             if self.end_seconds <= self.start_seconds {
                 return Err("end time must be greater than start time".into());
             }
-            let duration = self.duration_seconds().unwrap_or(0.0);
             let start_us = first_us.saturating_add(seconds_to_us(self.start_seconds));
-            // The slider maxed out means "through the end of the file":
-            // extend past the last event so the half-open range includes it.
-            let end_us = if self.end_seconds >= duration {
-                last_us.saturating_add(1)
-            } else {
-                first_us.saturating_add(seconds_to_us(self.end_seconds))
-            };
+            let end_us = first_us.saturating_add(range_end_offset_us(
+                self.end_seconds,
+                last_us.saturating_sub(first_us),
+            ));
             (Some(start_us), Some(end_us))
         } else {
             (None, None)
@@ -754,6 +760,8 @@ impl AnalysisDialog {
         })
     }
 }
+
+const NO_RESULTS: &str = "The plugins produced no table, image or curve for this range.";
 
 fn draw_run_card(
     ui: &mut egui::Ui,
@@ -807,10 +815,10 @@ fn draw_run_card(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| run.input_path.display().to_string());
         ui.small(format!(
-            "{input_name} \u{00B7} {} \u{00B7} {} \u{00B7} {} plugin(s)",
+            "{input_name} \u{00B7} {} \u{00B7} {} \u{00B7} {}",
             run.range_label,
             run.window_label,
-            run.plugin_names.len()
+            plural(run.plugin_names.len(), "plugin")
         ))
         .on_hover_text(run.plugin_names.join(", "));
 
@@ -846,15 +854,26 @@ fn draw_run_card(
                 ..
             } => {
                 ui.horizontal(|ui| {
-                    if ui.button("View results").clicked() {
+                    if ui
+                        .add_enabled(run.has_results(), egui::Button::new("View results"))
+                        .on_disabled_hover_text(NO_RESULTS)
+                        .clicked()
+                    {
                         actions.push(AnalysisPanelAction::ViewResults(run.id));
                     }
                     if ui.button("Open folder").clicked() {
                         actions.push(AnalysisPanelAction::OpenFolder(run.id));
                     }
-                    ui.small(format!(
-                        "{processed_windows} window(s), {exported_files} file(s)"
-                    ));
+                    let windows = plural(*processed_windows as usize, "window");
+                    if *exported_files == 0 {
+                        ui.small(format!("{windows}, no results"))
+                            .on_hover_text(NO_RESULTS);
+                    } else {
+                        ui.small(format!(
+                            "{windows}, {}",
+                            plural(*exported_files, "result file")
+                        ));
+                    }
                 });
                 if !warnings.is_empty() {
                     let details = warnings
@@ -864,7 +883,7 @@ fn draw_run_card(
                         .join("\n");
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        format!("Completed with {} warning(s)", warnings.len()),
+                        format!("Completed with {}", plural(warnings.len(), "warning")),
                     )
                     .on_hover_text(details);
                 }
@@ -937,7 +956,12 @@ fn slugify(value: &str) -> String {
             }
         })
         .collect();
-    let trimmed = slug.trim_matches('_');
+    let slug = slug
+        .split('_')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    let trimmed = slug.as_str();
     if trimmed.is_empty() {
         "analysis_run".to_owned()
     } else {
@@ -958,7 +982,7 @@ mod tests {
 
     #[test]
     fn slugify_produces_filesystem_safe_names() {
-        assert_eq!(slugify("Run 3 — sample.raw"), "run_3___sample_raw");
+        assert_eq!(slugify("Run 3 — sample.raw"), "run_3_sample_raw");
         assert_eq!(slugify("???"), "analysis_run");
     }
 

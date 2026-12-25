@@ -32,9 +32,9 @@ pub enum PythonIngressStatus {
 impl PythonIngressStatus {
     pub fn label(&self) -> String {
         match self {
-            Self::Listening { port } => format!("Listening on 127.0.0.1:{port}"),
-            Self::Connected { peer } => format!("Connected: {peer}"),
-            Self::Error(err) => format!("Error: {err}"),
+            Self::Listening { port } => format!("Waiting for Python on port {port}"),
+            Self::Connected { peer } => format!("Python connected: {peer}"),
+            Self::Error(err) => format!("Python: {err}"),
         }
     }
 }

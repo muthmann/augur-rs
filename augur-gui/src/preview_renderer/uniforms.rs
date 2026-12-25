@@ -578,8 +578,34 @@ pub(super) fn write_texture(
     );
 }
 
+/// Lets one test at a time use the graphics driver. The software driver of
+/// Windows crashed when several tests set up a device at once, which the app
+/// never does.
 #[cfg(test)]
-pub(crate) fn test_render_state() -> Option<egui_wgpu::RenderState> {
+pub(crate) fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) struct TestGpu {
+    state: egui_wgpu::RenderState,
+    // Below `state`, so the device is gone when the next test starts.
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestGpu {
+    type Target = egui_wgpu::RenderState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_render_state() -> Option<TestGpu> {
+    let turn = gpu_turn();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -601,7 +627,7 @@ pub(crate) fn test_render_state() -> Option<egui_wgpu::RenderState> {
     );
     let target_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let renderer = egui_wgpu::Renderer::new(&device, target_format, Default::default());
-    Some(egui_wgpu::RenderState {
+    let state = egui_wgpu::RenderState {
         adapter,
         available_adapters: Vec::new(),
         device,
@@ -609,5 +635,6 @@ pub(crate) fn test_render_state() -> Option<egui_wgpu::RenderState> {
         target_format,
         renderer: std::sync::Arc::new(egui::epaint::mutex::RwLock::new(renderer)),
         surface_config: egui_wgpu::WgpuConfiguration::default().surface,
-    })
+    };
+    Some(TestGpu { state, _turn: turn })
 }

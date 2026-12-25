@@ -89,7 +89,7 @@ impl HistogramWindow {
 
         let mut open = true;
         let mut window = egui::Window::new(crate::theme::window_title("Contrast"))
-            .id(egui::Id::new("viewer_contrast_panel"))
+            .id(crate::theme::window_id("Contrast"))
             .open(&mut open)
             .collapsible(false)
             .default_width(PANEL_WIDTH)
@@ -99,7 +99,7 @@ impl HistogramWindow {
             window = window.default_pos(anchor);
         }
         window.show(ctx, |ui| self.contents(ui, contrast, mode));
-        self.open = open;
+        self.open = open && !crate::theme::closed_by_escape(ctx, "Contrast");
     }
 
     fn contents(&mut self, ui: &mut egui::Ui, contrast: &mut ContrastSettings, mode: PreviewMode) {
@@ -127,6 +127,7 @@ impl HistogramWindow {
                 None => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                crate::help::button(ui, crate::help::Topic::PREVIEW_MODES);
                 if ui
                     .button("Reset")
                     .on_hover_text("Back to automatic contrast with default settings")
