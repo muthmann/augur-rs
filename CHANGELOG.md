@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.1.0](https://github.com/muthmann/augur-rs/compare/v3.0.0...v3.1.0) (2026-12-25)
+
+
+### Features
+
+* ✨ plugin cameras like the EVK4 and plugins from GitHub ([e5cfdd8](https://github.com/muthmann/augur-rs/commit/e5cfdd819bb64bef8460a6a52eec97e103def8b5))
+* **plugins:** ✨ support plugin cameras like the EVK4 and install plugins from GitHub ([e5b5ed6](https://github.com/muthmann/augur-rs/commit/e5b5ed6f76558bed5356eee7488d4bb2a6f03b67))
+
 ## [3.0.0](https://github.com/muthmann/augur-rs/compare/v2.2.1...v3.0.0) (2026-12-23)
 
 
