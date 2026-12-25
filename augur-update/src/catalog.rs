@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::plugins::{
-    self, download_and_stage_plugin, latest_plugin_release, PluginUpdateSource, StagedPluginUpdate,
+    self, download_and_stage_plugin, latest_plugin_release, PluginRelease, PluginUpdateSource,
+    StagedPluginUpdate,
 };
 use crate::version::Version;
 use crate::{UpdateError, DISABLE_ENV};
@@ -25,20 +26,37 @@ pub struct CatalogPlugin {
     pub recommended: bool,
 }
 
+/// The project's own plugins. Its latest release can hold plugins that are
+/// newer than [`PLUGIN_CATALOG`].
+pub const PLUGIN_REPOSITORY: &str = "muthmann/augur-plugins";
+
+/// What AugurRS 3.0 offered. That version did not store which plugins it had
+/// shown, so this list stands in for it.
+pub const FIRST_CATALOG: &[&str] = &["org.augur.hot-pixels", "org.augur.imagej-bridge"];
+
 pub const PLUGIN_CATALOG: &[CatalogPlugin] = &[
     CatalogPlugin {
         id: "org.augur.hot-pixels",
         name: "Hot-Pixel Detection",
         summary: "Highlights pixels that keep firing and adds them to the camera's pixel mask.",
-        github_repo: "muthmann/augur-plugins",
+        github_repo: PLUGIN_REPOSITORY,
         asset_prefix: "augur_plugin_hot_pixels",
         recommended: true,
+    },
+    CatalogPlugin {
+        id: "org.augur.event-cameras",
+        name: "Event Cameras",
+        summary: "Beta: connects cameras from iniVation, Prophesee, CenturyArks, IDS and Lucid. \
+                  The Prophesee EVK4 works without it.",
+        github_repo: PLUGIN_REPOSITORY,
+        asset_prefix: "augur_plugin_event_cameras",
+        recommended: false,
     },
     CatalogPlugin {
         id: "org.augur.imagej-bridge",
         name: "ImageJ Bridge",
         summary: "Sends live preview frames to ImageJ or Fiji as an image stack.",
-        github_repo: "muthmann/augur-plugins",
+        github_repo: PLUGIN_REPOSITORY,
         asset_prefix: "augur_plugin_imagej_bridge",
         recommended: false,
     },
@@ -67,10 +85,7 @@ pub fn install_catalog_plugin(
     if !downloads_enabled() {
         return Err(UpdateError::Disabled);
     }
-    let destination = plugins_dir.join(plugin.folder());
-    if destination.exists() {
-        return Err(UpdateError::AlreadyInstalled(destination));
-    }
+    ensure_not_installed(plugin.id, plugins_dir)?;
     let release = latest_plugin_release(&PluginUpdateSource {
         plugin_id: plugin.id.to_owned(),
         installed_version: String::new(),
@@ -78,10 +93,43 @@ pub fn install_catalog_plugin(
         asset_prefix: plugin.asset_prefix.to_owned(),
         token_env: None,
     })?;
-    let staged = download_and_stage_plugin(&release, None)?;
-    let result = place_staged_plugin(&staged, &destination);
+    install_release(&release, &plugins_dir.join(plugin.folder()))
+}
+
+/// Download and verify a release and place it at `destination`, which must not
+/// exist yet.
+pub(crate) fn install_release(
+    release: &PluginRelease,
+    destination: &Path,
+) -> Result<Version, UpdateError> {
+    if destination.exists() {
+        return Err(UpdateError::AlreadyInstalled(destination.to_path_buf()));
+    }
+    let staged = download_and_stage_plugin(release, None)?;
+    let result = place_staged_plugin(&staged, destination);
     plugins::discard_staged_plugin(&staged);
     result.map(|()| staged.version)
+}
+
+/// A plugin copied by hand can be in a folder of any name.
+pub(crate) fn ensure_not_installed(id: &str, plugins_dir: &Path) -> Result<(), UpdateError> {
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        id: Option<String>,
+    }
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Ok(());
+    };
+    for folder in entries.flatten().map(|entry| entry.path()) {
+        let installed = std::fs::read_to_string(folder.join("plugin.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<Identity>(&text).ok())
+            .and_then(|manifest| manifest.id);
+        if installed.as_deref() == Some(id) {
+            return Err(UpdateError::AlreadyInstalled(folder));
+        }
+    }
+    Ok(())
 }
 
 /// Move verified files to `destination`. The folder appears complete or not at
@@ -220,6 +268,20 @@ mod tests {
         );
         assert!(destination.join("plugin.toml").is_file());
         assert_eq!(entries(&home.0.join("plugins")), 1, "no leftovers");
+    }
+
+    #[test]
+    fn a_plugin_is_recognized_in_a_folder_of_any_name() {
+        let home = TestDir::new();
+        let copied = home.0.join("copied-by-hand");
+        std::fs::create_dir(&copied).unwrap();
+        std::fs::write(copied.join("plugin.toml"), "id = \"org.example.one\"").unwrap();
+        assert!(matches!(
+            ensure_not_installed("org.example.one", &home.0),
+            Err(UpdateError::AlreadyInstalled(folder)) if folder == copied
+        ));
+        assert!(ensure_not_installed("org.example.two", &home.0).is_ok());
+        assert!(ensure_not_installed("org.example.two", &home.0.join("missing")).is_ok());
     }
 
     #[test]

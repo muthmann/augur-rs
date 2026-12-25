@@ -452,6 +452,66 @@ fn finite_batch_reader_delivers_final_events_then_publishes_natural_completion()
     let sidecar: RecordingSidecar =
         toml::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
     assert_eq!(sidecar.metadata.total_events, Some(1));
+    assert_eq!(
+        sidecar.metadata.driver_packets_dropped, None,
+        "a driver without a loss count must not be recorded as lossless"
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(sidecar_path).unwrap();
+}
+
+struct LossyTriggerReader {
+    batches: VecDeque<EventBatch>,
+}
+
+impl EventBatchReader for LossyTriggerReader {
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+        let Some(batch) = self.batches.pop_front() else {
+            return Ok(false);
+        };
+        *out = batch;
+        Ok(true)
+    }
+
+    fn dropped_packets(&mut self) -> Option<u64> {
+        Some(3)
+    }
+}
+
+#[test]
+fn decoded_recording_reports_driver_loss_and_triggers_it_cannot_store() {
+    let path = decoded_recording_path("es");
+    let sidecar_path = recording_config_path(&path).expect("sidecar path");
+    let batches = [100, 200]
+        .into_iter()
+        .map(|timestamp| EventBatch {
+            events: vec![CompactEvent::new(1, 1, timestamp, 1)],
+            triggers: vec![ExternalTriggerEvent::new(timestamp, 0, true)],
+        })
+        .collect();
+    let controller = spawn_batch_pipeline(
+        LossyTriggerReader { batches },
+        CameraConfig::default(),
+        PipelineOptions::for_recording(&path, SensorGeometry::new(640, 480)),
+    )
+    .expect("decoded recording starts");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controller.is_stopped() {
+        assert!(Instant::now() < deadline, "finite reader did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let stats = controller.shutdown_with_stats().expect("clean shutdown");
+    assert_eq!(stats.source_packets_dropped, Some(3));
+    assert_eq!(stats.triggers_not_recorded, 2);
+    assert!(stats.recording_may_have_gaps());
+    let warnings = stats.recording_warnings().join("\n");
+    assert!(warnings.contains("lost 3 packet"), "{warnings}");
+    assert!(warnings.contains("2 trigger edge"), "{warnings}");
+
+    let sidecar: RecordingSidecar =
+        toml::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(sidecar.metadata.driver_packets_dropped, Some(3));
+    assert_eq!(sidecar.metadata.triggers_not_recorded, Some(2));
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(sidecar_path).unwrap();
 }
@@ -939,6 +999,8 @@ fn test_stats(start: Instant) -> PipelineStatsInner {
         raw_pool_starvation_us: 0,
         raw_pool_starvation_max_us: 0,
         stop_drain_packets: 0,
+        source_packets_dropped: None,
+        triggers_not_recorded: 0,
         bytes_total: 0,
         events_total: 0,
         first_timestamp_us: None,

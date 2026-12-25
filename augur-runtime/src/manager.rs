@@ -72,6 +72,14 @@ impl ManagedPlugin {
         self.load_error.as_deref()
     }
 
+    /// Whether the manifest announces a camera, also when loading failed.
+    pub fn provides_camera_source(&self) -> bool {
+        self.spec
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.provides_camera_source)
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled && self.plugin.is_some()
     }

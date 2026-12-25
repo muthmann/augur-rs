@@ -227,6 +227,9 @@ pub struct HostCommandRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
+// Boxing the snapshot would break every plugin that matches on it, and replies
+// are far too rare for the size to matter.
+#[allow(clippy::large_enum_variant)]
 pub enum HostCommandOutcome {
     RecordingStarted {
         actual_raw_path: String,
@@ -331,6 +334,11 @@ pub struct CameraConfigurationSnapshotV1 {
     pub digital_filter: CameraDigitalFilterV1,
     #[serde(default)]
     pub external_trigger: CameraExternalTriggerV1,
+    /// Values of the settings a camera declares in
+    /// `CameraSourceCapabilitiesV1::extra_parameters`. Empty for cameras
+    /// without such settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: crate::CameraParameterValuesV1,
     pub global: CameraGlobalSettingsV1,
 }
 

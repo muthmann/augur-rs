@@ -52,6 +52,7 @@ See the [Plugin Authoring Guide](./plugin-authoring-guide.md) for the ABI v7 int
 - [Reusable Viewer Widget](./reusable-viewer-widget.md) — one shared central viewer component for the main window and popup host
 - [Viewer Toolbar And Status Layout](./viewer-toolbar-and-status-layout.md) — consistent toolbar/display-strip/footer structure across the 2D and 3D viewers
 - [Plugin Catalog And First Start](./plugin-catalog.md) — choosing and installing plugins, and what the GUI remembers between starts
+- [Camera Plugins](./camera-plugins.md) — connecting further event cameras: raw or decoded streams, loss counts, camera-specific settings, and which settings belong to which camera
 - [Plugin Authoring Guide](./plugin-authoring-guide.md) — ABI v7 single worker-owned instances, unified marker overlays/actions, DAG dependencies, binary datasets, `StreamMetadata`, and the optional control vtable
 - [Host View Registry](./host-view-registry.md) — generic dataset/view descriptors, precedence rules, host-rendered tables, plots, and images
 - [Dynamic Plugin Loading](./dynamic-plugins.md) — ABI v7 plugin directory layout, manifest expectations, single-instance ownership, and Plugin Manager workflow

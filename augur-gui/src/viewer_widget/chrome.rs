@@ -173,17 +173,10 @@ pub(super) fn draw_status_footer(
                             // Recording integrity: preview drops are expected
                             // and harmless, but a sustained recording stall can
                             // overflow the camera FIFO.
-                            if stats.recording_may_have_gaps() {
-                                ui.colored_label(
-                                    ui.visuals().error_fg_color,
-                                    format!(
-                                        "Recording path stalled {}\u{00D7} (longest {:.1} ms, total {:.1} ms) \u{2014} the recording may have event gaps.",
-                                        stats.raw_pool_starvation_events,
-                                        stats.raw_pool_starvation_max_us as f64 / 1_000.0,
-                                        stats.raw_pool_starvation_us as f64 / 1_000.0,
-                                    ),
-                                );
-                            } else {
+                            for warning in stats.recording_warnings() {
+                                ui.colored_label(ui.visuals().error_fg_color, warning);
+                            }
+                            if !stats.recording_may_have_gaps() {
                                 ui.small("Recording path: no host buffer starvation observed.");
                             }
                         }

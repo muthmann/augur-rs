@@ -16,8 +16,9 @@ To build AugurRS yourself, continue below.
 - On Linux, the packages listed in [install-linux-deps.sh](../.github/scripts/install-linux-deps.sh)
 
 **For live camera capture only** (not needed for replay and analysis):
-- Prophesee EVK4 with IMX636 sensor
+- Prophesee EVK4 with IMX636 sensor, which AugurRS supports directly and is tested with
 - Direct USB 3.0 connection to the host machine
+- Any other camera needs a plugin, see [Other event cameras](#other-event-cameras-beta)
 
 ## Build
 
@@ -91,7 +92,7 @@ HDF5 replay requires a build with the `hdf5` feature as described above. AEDAT 4
 
 AugurRS does not bundle a built-in camera simulator. Virtual cameras, simulators, and third-party hardware backends are loaded dynamically as ABI v7 **camera-source plugins** (`CameraSourcePlugin`).
 
-In the GUI, installed camera-source plugins appear automatically in the `Camera` menu under `Hardware drivers` or `Virtual / plugin sources`; select a source and choose `Camera -> Preview`. On the CLI, enumerate registered drivers and inspect a specific driver with:
+In the GUI, installed camera-source plugins appear automatically in the `Camera` menu under `Hardware drivers` or `Virtual / plugin sources`. Connected cameras are listed by model and serial number. Select one and choose `Camera -> Preview`. On the CLI, enumerate registered drivers and inspect a specific driver with:
 
 ```bash
 cargo run --bin augur -- devices
@@ -99,6 +100,12 @@ cargo run --bin augur -- status --driver <DRIVER_ID>
 ```
 
 Automatic camera opening skips virtual drivers, so pass `--driver <DRIVER_ID>` (and optionally `--device <DEVICE_ID>`) for virtual sources.
+
+### Other Event Cameras (Beta)
+
+The [Event Cameras plugin](https://github.com/muthmann/augur-plugins/tree/main/plugins/event-cameras) connects cameras from iniVation, Prophesee (EVK1 and EVK3), CenturyArks, IDS, and Lucid. Install it under **Plugins ▸ Add Plugins…**. Its page lists the models, what each one can do, and how to set it up.
+
+These cameras are in beta: the plugin has not been tested with real devices yet. Check a short test recording before you rely on it, and [report](https://github.com/muthmann/augur-plugins/issues) what works and what does not.
 
 If you have a Prophesee EVK4 and want to do physical camera capture, continue below.
 
@@ -181,7 +188,7 @@ Suggested first run:
 4. Adjust pixel scale, acquisition time, or retained history budget from the top-bar `Settings` menu.
 5. Adjust ROI, pixel mask, or digital filters in the left settings panel when the selected driver supports those controls.
 6. Click `Apply Settings` to push live camera changes while previewing.
-7. Set the file name and folder under `Recording` in the left panel and click `Record` when ready. Native EVK4 packets produce `.raw`; decoded camera-source plugins support `.es` recording (and `.dat` when its timestamp/coordinate limits fit).
+7. Set the file name and folder under `Recording` in the left panel and click `Record` when ready. The EVK4 and camera plugins that pass on the raw EVT 3.0 stream produce `.raw`; camera plugins that deliver decoded events support `.es` recording (and `.dat` when its timestamp/coordinate limits fit).
 
 ## Next Steps
 

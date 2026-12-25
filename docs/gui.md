@@ -29,7 +29,7 @@ The panel icons at the far left and far right of the menu bar show or hide the t
 
 ### Camera-Source Plugins
 
-The `Camera` menu is generated from registered hardware drivers and discovered ABI v7 camera-source plugins (`Hardware drivers` and `Virtual / plugin sources`). While idle, select any plugin-provided source and choose `Camera -> Start Preview` to run live preview, investigation, and plugin analysis. Set an output such as `captures/session.es` and choose `Camera -> Record` to write Event Stream v2.0 DVS plus a `.toml` sidecar.
+The `Camera` menu is generated from registered hardware drivers and discovered ABI v7 camera-source plugins (`Hardware drivers` and `Virtual / plugin sources`). Connected cameras are listed by model and serial number, and the selected one is opened. Each camera model keeps its own settings until AugurRS is closed; a model seen for the first time starts from its defaults. While idle, select any plugin-provided source and choose `Camera -> Start Preview` to run live preview, investigation, and plugin analysis. Set an output such as `captures/session.es` and choose `Camera -> Record` to write Event Stream v2.0 DVS plus a `.toml` sidecar. Plugins that pass on the raw EVT 3.0 stream record `.raw` like the EVK4.
 
 ---
 
@@ -89,9 +89,13 @@ See the [Plugin Authoring Guide](./features/plugin-authoring-guide.md) for the p
 
 ## Add Plugins
 
-On the first start, AugurRS asks which plugins you want to use. **Hot-Pixel Detection** is preselected; the **ImageJ Bridge** is the other choice. AugurRS downloads the selected plugins from GitHub, verifies them, and switches them on. Choose **Plugins ▸ Add Plugins…** to do this later.
+On the first start, AugurRS asks which plugins you want to use. **Hot-Pixel Detection** is preselected. **Event Cameras** (beta) connects cameras other than the EVK4, and **ImageJ Bridge** sends the preview to ImageJ or Fiji. AugurRS downloads the selected plugins from GitHub, verifies them, and switches them on. Choose **Plugins ▸ Add Plugins…** to do this later.
 
 With Hot-Pixel Detection on, click **Mask detected pixels** on its card to add the highlighted pixels to **Pixel Mask (DEM)** in the camera settings, then click **Apply Settings**.
+
+When a new plugin is released, AugurRS tells you once and marks the **Plugins** menu with **New** until you have looked at **Add Plugins…**. It checks at most once a day, together with the check for updates. To switch both off, clear **Check on startup** in the **Help** menu.
+
+To add a plugin from someone else, paste the link of its GitHub repository under **Add from GitHub** and click **Find Plugins**. This works for every repository that publishes releases like the [plugin template](../templates/plugin-repo/README.md). Plugins can do anything your user account can, so only add plugins from people you trust.
 
 See [Plugin Catalog And First Start](./features/plugin-catalog.md) for details.
 

@@ -247,6 +247,7 @@ impl Imx636 {
                     summary: "Hardware noise filters on the sensor's digital pipeline. STC and Trail are mutually exclusive — they share the same on-chip processing block.".into(),
                 },
             },
+            extra_parameters: Vec::new(),
         }
     }
 

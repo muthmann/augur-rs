@@ -74,7 +74,7 @@ Flags:
 
 ## `record`
 
-Record a camera stream to `<OUTPUT>`. For an EVK4, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. For native-packet requests, every extension other than `.raw` (matched case-insensitively) is normalized to `.raw`, including at the core `OpenedCamera` recording boundary. Decoded sources such as camera-source plugins default to `.es`; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`. DAT rejects a first timestamp above `u32::MAX`, later timestamp decreases, and ambiguous sparse wraps or gaps of at least `2^32` µs that cannot round-trip; choose ES for arbitrary absolute timestamp epochs or timelines with such gaps.
+Record a camera stream to `<OUTPUT>`. For an EVK4 and for camera plugins with a raw EVT 3.0 stream, the output is an EVT3 `.raw` stream with a companion `.toml` sidecar containing effective configuration and recording metadata. For native-packet requests, every extension other than `.raw` (matched case-insensitively) is normalized to `.raw`, including at the core `OpenedCamera` recording boundary. Camera plugins that deliver decoded events default to `.es`, which stores no trigger edges; an explicit `.es` or `.dat` extension is preserved, while a decoded `.raw` request is normalized to `.es`. DAT rejects a first timestamp above `u32::MAX`, later timestamp decreases, and ambiguous sparse wraps or gaps of at least `2^32` µs that cannot round-trip; choose ES for arbitrary absolute timestamp epochs or timelines with such gaps.
 
 ```bash
 augur record captures/session.raw
@@ -192,6 +192,13 @@ augur plugins --plugins-dir ./plugins list
 ```bash
 augur plugins available
 augur plugins install hot-pixels imagej-bridge
+```
+
+With `--from`, both commands use the latest release of another GitHub repository, given as a link or as `owner/name`. The names can be left out if the repository has a single plugin. Plugins can do anything your user account can, so only use repositories you trust.
+
+```bash
+augur plugins available --from https://github.com/owner/repository
+augur plugins install --from https://github.com/owner/repository
 ```
 
 ### `plugins check-updates`

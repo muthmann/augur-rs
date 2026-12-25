@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::{collections::BTreeMap, ffi::c_void};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,86 @@ pub struct CameraParameterSchemaV1 {
     pub digital_filters: DigitalFilterCapabilitiesV1,
 }
 
+/// How an opened camera session delivers its data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraStreamFormatV1 {
+    /// Decoded events through [`CameraSourceSession::read_batch`]. Recorded as
+    /// `.es` or `.dat`, which cannot store external trigger edges.
+    #[default]
+    Decoded,
+    /// Prophesee EVT 3.0 bytes exactly as sent by the camera, through
+    /// [`CameraSourceSession::read_packet`]. The host records them unchanged
+    /// as `.raw` and decodes a copy for the preview, as for the built-in EVK4.
+    Evt3,
+}
+
+/// Value of a camera setting declared by [`CameraParameterSpecV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CameraParameterValueV1 {
+    Switch(bool),
+    Integer(i64),
+    Choice(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraParameterOptionV1 {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CameraParameterKindV1 {
+    Switch {
+        default: bool,
+    },
+    Integer {
+        min: i64,
+        max: i64,
+        default: i64,
+        /// Physical unit, only when the vendor documents one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    Choice {
+        options: Vec<CameraParameterOptionV1>,
+        default: String,
+    },
+}
+
+/// One camera setting without a dedicated field in
+/// [`CameraConfigurationSnapshotV1`], such as an exposure time, a readout
+/// rate, or an event-rate limit. The host draws the control, stores the value
+/// in profiles and sidecars, and passes it back in
+/// `CameraConfigurationSnapshotV1::parameters` under `key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraParameterSpecV1 {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: CameraParameterKindV1,
+}
+
+impl CameraParameterSpecV1 {
+    pub fn default_value(&self) -> CameraParameterValueV1 {
+        match &self.kind {
+            CameraParameterKindV1::Switch { default } => CameraParameterValueV1::Switch(*default),
+            CameraParameterKindV1::Integer { default, .. } => {
+                CameraParameterValueV1::Integer(*default)
+            }
+            CameraParameterKindV1::Choice { default, .. } => {
+                CameraParameterValueV1::Choice(default.clone())
+            }
+        }
+    }
+}
+
+/// Values of the settings declared by [`CameraParameterSpecV1`], by key.
+pub type CameraParameterValuesV1 = BTreeMap<String, CameraParameterValueV1>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraSourceCapabilitiesV1 {
     pub width: u16,
@@ -86,6 +166,11 @@ pub struct CameraSourceCapabilitiesV1 {
     pub triggers_changeable_while_streaming: bool,
     pub monitoring: SensorMonitoringCapabilitiesV1,
     pub parameters: CameraParameterSchemaV1,
+    #[serde(default)]
+    pub stream_format: CameraStreamFormatV1,
+    /// Settings beyond biases, ROI, pixel mask, digital filters, and triggers.
+    #[serde(default)]
+    pub extra_parameters: Vec<CameraParameterSpecV1>,
 }
 
 impl Default for CameraSourceCapabilitiesV1 {
@@ -107,6 +192,8 @@ impl CameraSourceCapabilitiesV1 {
             triggers_changeable_while_streaming: false,
             monitoring: SensorMonitoringCapabilitiesV1::default(),
             parameters: CameraParameterSchemaV1::default(),
+            stream_format: CameraStreamFormatV1::default(),
+            extra_parameters: Vec::new(),
         }
     }
 }
@@ -141,6 +228,23 @@ pub enum BatchReadStatus {
     Ready,
     Timeout,
     Eof,
+}
+
+/// Outcome of [`CameraSourceSession::read_packet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketReadStatus {
+    /// This many bytes were written to the start of the host buffer.
+    Ready(usize),
+    Timeout,
+    Eof,
+}
+
+/// Data a driver knows it lost before the host could read it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceLoss {
+    /// Transport packets lost since the session was opened. Never decreases.
+    pub dropped_packets: u64,
 }
 
 pub type SourceEmitEventsFn =
@@ -212,15 +316,40 @@ pub struct PluginSourceVTable {
     ) -> FfiBatchReadStatus,
     pub read_monitoring:
         unsafe extern "C" fn(*mut c_void, FfiSlice<u8>, *mut *const u8, *mut usize) -> bool,
+    /// Fills a host buffer: session, timeout in ms, buffer, capacity, bytes
+    /// written, error bytes, error length.
+    pub read_packet: unsafe extern "C" fn(
+        *mut c_void,
+        u32,
+        *mut u8,
+        usize,
+        *mut usize,
+        *mut *const u8,
+        *mut usize,
+    ) -> FfiBatchReadStatus,
+    /// Writes the loss counters. Returns `false` if the driver keeps none.
+    pub read_loss: unsafe extern "C" fn(*mut c_void, *mut SourceLoss) -> bool,
 }
 
 // SAFETY: `PluginSourceVTable` contains stateless function pointers and a size.
 unsafe impl Sync for PluginSourceVTable {}
 
 /// Optional extension for plugins that provide camera event streams.
+///
+/// One plugin may serve several camera models: capabilities reported by a
+/// device in [`Self::list_devices`] take precedence over
+/// [`Self::source_capabilities`].
 pub trait CameraSourcePlugin: Plugin {
     fn source_descriptor(&self) -> CameraSourceDescriptorV1;
     fn source_capabilities(&self) -> CameraSourceCapabilitiesV1;
+
+    /// Cameras connected right now.
+    ///
+    /// The host calls this many times per second, also while a camera streams,
+    /// so that a camera appears as soon as it is plugged in. It must return a
+    /// cached list at once and never open or claim a device. `device_id`
+    /// should stay the same when a camera is plugged in again, so prefer the
+    /// serial number to a bus address.
     fn list_devices(&self) -> Vec<CameraSourceDeviceV1>;
     fn open_source(&mut self, device_id: &str) -> Result<Box<dyn CameraSourceSession>, String>;
 }
@@ -243,11 +372,41 @@ pub trait CameraSourceSession: Send {
         Ok(())
     }
 
+    /// Delivers decoded events. Required for [`CameraStreamFormatV1::Decoded`];
+    /// the host never calls it for a raw stream.
     fn read_batch(
         &mut self,
-        timeout_ms: u32,
-        sink: &mut EventBatchSink<'_>,
-    ) -> Result<BatchReadStatus, String>;
+        _timeout_ms: u32,
+        _sink: &mut EventBatchSink<'_>,
+    ) -> Result<BatchReadStatus, String> {
+        Err("this camera source does not deliver decoded events".into())
+    }
+
+    /// Writes unmodified camera bytes to the start of `buffer`. Required for
+    /// every raw [`CameraStreamFormatV1`]; the host never calls it for a
+    /// decoded stream.
+    ///
+    /// - Write whole data words, for EVT 3.0 an even number of bytes. Keep what
+    ///   does not fit and return it on the next call.
+    /// - Return within roughly `timeout_ms`. Other calls to this session wait
+    ///   until the read returns.
+    /// - When a recording ends, shortly before or after [`Self::stop`], the host
+    ///   reads with a timeout of 0 to fetch data that already arrived. Return
+    ///   [`PacketReadStatus::Timeout`] once nothing is left.
+    fn read_packet(
+        &mut self,
+        _timeout_ms: u32,
+        _buffer: &mut [u8],
+    ) -> Result<PacketReadStatus, String> {
+        Err("this camera source does not deliver raw packets".into())
+    }
+
+    /// Loss counted by the driver, or `None` if it cannot tell. The host shows
+    /// the count and writes it to the recording's sidecar, so report `None`
+    /// rather than zero when losses would go unnoticed.
+    fn loss(&mut self) -> Option<SourceLoss> {
+        None
+    }
 
     fn read_monitoring(
         &mut self,

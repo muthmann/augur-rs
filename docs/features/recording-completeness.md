@@ -9,6 +9,7 @@ Related: [ADR 030](../adr/030-recording-completeness-accounting.md),
 [ADR 023](../adr/023-split-control-and-stream-transport.md),
 [ADR 013](../adr/013-self-describing-recording-metadata.md),
 [ADR 025](../adr/025-analysis-runs-primary-interface.md),
+[ADR 042](../adr/042-native-plugin-cameras.md),
 [Performance safeguards](./performance-safeguards.md).
 
 ## The capture path
@@ -84,20 +85,26 @@ possible gaps rather than proving device-side loss. Every wait is recorded:
 | `raw_pool_starvation_events` | How often the recording path could not accept the next packet |
 | `raw_pool_starvation_max_us` | Longest single stall — the headline integrity number |
 | `raw_pool_starvation_us` | Total time unable to accept data |
+| `source_packets_dropped` | Packets the camera driver lost before the host read them; `None` when the driver keeps no count |
+| `triggers_not_recorded` | Trigger edges missing from a decoded recording, because `.es` and `.dat` store no triggers |
 | `stop_drain_packets` | Packets recovered from the reader at stop |
 | `bytes_total` | Ingress payload bytes, including packets recovered at stop; excludes the file header |
 | `disk_queue_high_water` | Maximum observed queued writer packets |
 | `disk_write_p95_us`, `disk_write_p99_us` | Recent host buffered write/flush duration; not physical storage latency |
 
 `PipelineStatsSnapshot::recording_may_have_gaps()` is the single question a
-caller should ask.
+caller should ask. `recording_warnings()` returns the reasons as sentences; GUI
+and CLI show the same text.
+
+The driver count comes from camera plugins (see
+[Camera Plugins](./camera-plugins.md)). The built-in EVK4 driver has none.
 
 ## Where it is reported
 
 - **GUI** — the viewer's Diagnostics section states either
-  "Recording path: no host buffer starvation observed." or a highlighted
-  "Recording path stalled N× (longest … ms, total … ms) — the recording may have
-  event gaps."
+  "Recording path: no host buffer starvation observed." or highlights each
+  reason for possible gaps: stalls of the recording path, packets lost by the
+  camera driver, and trigger edges the file cannot store.
 - **CLI** — `augur record` obtains final counters after drain/flush through
   `shutdown_with_stats`, then reports queue occupancy, starvation, writer tails,
   recovered packets and shutdown duration. Zero starvation is reported as
@@ -105,7 +112,9 @@ caller should ask.
 - **The recording itself** — the `.toml` sidecar carries `reader_stall_events`,
   `reader_stall_max_us`, and `reader_stall_total_us`. `reader_stall_events = 0`
   is a positive claim that the file was recorded without a single stall; absent
-  fields mean the recording predates this accounting.
+  fields mean the recording predates this accounting. `driver_packets_dropped` is
+  present when the camera driver keeps a count, `triggers_not_recorded` when
+  trigger edges are missing from the file.
 
 ## Live analysis is sampled, and says so
 
@@ -135,8 +144,8 @@ export or a deterministic analysis run rather than a sampled live preview.
 ## Known limits
 
 - The stall counter is host-side. It cannot observe a device-side FIFO overflow
-  with another cause; device-side overflow counters need transport support that
-  does not exist yet.
+  with another cause. A camera plugin can report losses its driver sees; the
+  EVK4 transport has no such counter.
 - If the sustained disk write rate is below the camera's event rate, the 16 MiB
   in-flight budget only delays the loss. The system will report it, but it
   cannot prevent it.

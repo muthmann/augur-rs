@@ -53,3 +53,4 @@ Name files as `docs/adr/<nnn>-<slug>.md` and keep this index updated.
 - [ADR 039: Preserve Decoder-Native Stream Timestamps](./039-native-stream-timestamps.md)
 - [ADR 040: v3.0 Generic Neuromorphic Architecture & Ecosystem Alignment](./040-v3-generic-neuromorphic-architecture.md)
 - [ADR 041: Plugin Catalog And External Hot-Pixel Detection](./041-plugin-catalog-and-external-hot-pixel-detection.md)
+- [ADR 042: Plugin Cameras Match The Built-in Camera](./042-native-plugin-cameras.md)

@@ -56,6 +56,12 @@ git push origin v0.1.0
 
 The included workflow builds Linux x86_64, universal macOS (ad-hoc signed), and Windows x86_64 libraries. It publishes these assets plus `template_plugin-plugin.toml` and a mandatory `SHA256SUMS` file to the tag's GitHub release. The workflow rejects tags whose versions do not match both manifests and rejects semantic prereleases such as `v0.2.0-rc.1`, because the Augur updater offers only stable semantic versions. You can run it manually without publishing on a branch. Manual publishing requires an existing, valid `vX.Y.Z` tag (with optional semantic build metadata) that matches both manifests; setting `publish=true` without that tag fails before upload.
 
+Once the release is public, users can install the plugin with nothing but the link of your repository: in AugurRS under **Plugins ▸ Add Plugins… ▸ Add from GitHub**, or with
+
+```bash
+augur plugins install --from https://github.com/owner/repository
+```
+
 ## 4. Update private-repository plugins
 
 On each lab PC that needs private-release access, create a fine-grained GitHub personal access token with **Contents: Read** access to the plugin repository and expose it to Augur:

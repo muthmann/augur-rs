@@ -345,6 +345,7 @@ impl CameraApp {
                 config: self.config.clone(),
                 mask_file: self.mask_file.clone(),
                 active_driver_id: self.active_driver_id.clone(),
+                selected_device_id: self.selected_device_id.clone(),
                 active_source_is_virtual: self.active_source_is_virtual,
                 active_source_decoded_recording: self.active_source_decoded_recording,
                 camera_info: self.camera_info.clone(),
@@ -561,11 +562,25 @@ impl CameraApp {
             .collect()
     }
 
+    /// `label`, followed by "New" while there are plugins to discover.
+    pub(super) fn with_news_mark(
+        &self,
+        ui: &egui::Ui,
+        label: &'static str,
+    ) -> egui::Atoms<'static> {
+        let mut atoms = egui::Atoms::new(label);
+        if self.plugin_picker.has_news() {
+            let color = crate::theme::palette_for_visuals(ui.visuals()).status_info;
+            atoms.push_right(egui::RichText::new("New").small().strong().color(color));
+        }
+        atoms
+    }
+
     /// The one entry point to the plugin picker, used in every place.
     pub(super) fn add_plugins_button(&self, ui: &mut egui::Ui) -> egui::Response {
         ui.add_enabled(
             self.plugin_picker.is_available(),
-            egui::Button::new("Add Plugins…"),
+            egui::Button::new(self.with_news_mark(ui, "Add Plugins…")),
         )
         .on_hover_text("Choose plugins and install them from GitHub")
         .on_disabled_hover_text(
@@ -580,12 +595,16 @@ impl CameraApp {
             .iter()
             .filter_map(|descriptor| descriptor.id.clone())
             .collect();
+        let memory_before = self.plugin_picker.memory().clone();
         if self.plugin_registry_catalog_received {
             self.plugin_picker.open_on_first_start(&present);
+            if let Some(message) = self.plugin_picker.news(&present) {
+                self.toast_queue
+                    .push(message, crate::toast::ToastTone::Info);
+            }
         }
-        let seen_before = self.plugin_picker.seen();
         let output = self.plugin_picker.show(ctx, &self.plugins_dir, &present);
-        if self.plugin_picker.seen() != seen_before {
+        if *self.plugin_picker.memory() != memory_before {
             self.ui_choices_changed = true;
         }
         if !output.installed.is_empty() {
@@ -821,6 +840,7 @@ impl CameraApp {
                 .replace_or_register(self.live_analysis_worker.make_camera_driver(summary));
         }
         self.camera_registry = camera_registry;
+        self.forget_connected_cameras();
 
         self.revalidate_idle_driver_selection();
     }

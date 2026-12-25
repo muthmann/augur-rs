@@ -356,6 +356,7 @@ impl CameraApp {
 
     pub(super) fn clear_active_source_provenance(&mut self) {
         self.active_driver_id = None;
+        self.selected_device_id = None;
         self.active_source_is_virtual = false;
         self.active_source_decoded_recording = false;
     }
@@ -645,6 +646,10 @@ impl CameraApp {
                 .pixel_mask
                 .masked_pixels
                 .retain(|&(x, y)| x < next_width && y < next_height);
+            let declared = &self.camera_capabilities.extra_parameters;
+            self.config
+                .parameters
+                .retain(|key, _| declared.iter().any(|spec| spec.key == *key));
             if !self.pixel_scale_calibrated {
                 if let Some(pitch_nm) = self.camera_capabilities.default_pixel_pitch_nm {
                     self.nm_per_pixel = pitch_nm;
@@ -655,12 +660,12 @@ impl CameraApp {
     }
 
     pub(super) fn probe_camera(&mut self) {
-        self.probe_camera_driver(None);
+        self.probe_camera_driver(None, None);
     }
 
-    pub(super) fn probe_camera_driver(&mut self, driver_id: Option<&str>) {
+    pub(super) fn probe_camera_driver(&mut self, driver_id: Option<&str>, device_id: Option<&str>) {
         let result = match driver_id {
-            Some(id) => self.camera_registry.open(id, None),
+            Some(id) => self.camera_registry.open(id, device_id),
             None => self.camera_registry.open_first(),
         };
         match result {
@@ -684,12 +689,18 @@ impl CameraApp {
                 )
                 .trim()
                 .to_string();
+                let settings_replaced =
+                    self.adopt_config_for_camera(&driver_id, &info, &capabilities);
                 self.camera_info = Some(info);
                 self.active_driver_id = Some(driver_id);
+                self.selected_device_id = device_id.map(str::to_owned);
                 self.active_source_is_virtual = source_is_virtual;
                 self.active_source_decoded_recording = decoded_recording;
                 self.apply_discovered_capabilities(capabilities, true);
                 self.last_error = None;
+                if settings_replaced {
+                    self.announce_replaced_settings();
+                }
             }
             Err(e) => {
                 self.camera_status = format!("Probe failed: {e}");
@@ -700,6 +711,20 @@ impl CameraApp {
                 self.toast_queue.push(msg, crate::toast::ToastTone::Error);
             }
         }
+    }
+
+    fn announce_replaced_settings(&mut self) {
+        let model = self
+            .camera_info
+            .as_ref()
+            .map(|info| info.model.trim())
+            .filter(|model| !model.is_empty())
+            .unwrap_or("this camera")
+            .to_owned();
+        self.toast_queue.push(
+            format!("Camera settings switched to those of {model}"),
+            crate::toast::ToastTone::Info,
+        );
     }
 
     /// Id and name of the installed simulations and other virtual sources.
@@ -766,10 +791,19 @@ impl CameraApp {
 
     pub(super) fn start_recording(&mut self) {
         match self.begin_recording(None, BTreeMap::new(), None) {
-            Ok(path) => self.toast_queue.push(
-                format!("Recording started: {}", path.display()),
-                crate::toast::ToastTone::Info,
-            ),
+            Ok(path) => {
+                self.toast_queue.push(
+                    format!("Recording started: {}", path.display()),
+                    crate::toast::ToastTone::Info,
+                );
+                if self.active_source_decoded_recording && self.config.external_triggers.enabled {
+                    self.toast_queue.push(
+                        "This recording will not contain the trigger edges. Its file format \
+                         stores events only.",
+                        crate::toast::ToastTone::Warn,
+                    );
+                }
+            }
             Err(e) => {
                 self.last_error = Some(e.clone());
                 self.toast_queue.push(e, crate::toast::ToastTone::Error);
@@ -851,6 +885,7 @@ impl CameraApp {
             config: self.config.clone(),
             mask_file: self.mask_file.clone(),
             active_driver_id: self.active_driver_id.clone(),
+            selected_device_id: self.selected_device_id.clone(),
             active_source_is_virtual: self.active_source_is_virtual,
             active_source_decoded_recording: self.active_source_decoded_recording,
             camera_info: self.camera_info.clone(),
@@ -1143,7 +1178,9 @@ impl CameraApp {
 
         let previously_selected_driver_id = self.active_driver_id.clone();
         let opened = match self.active_driver_id.as_deref() {
-            Some(id) => self.camera_registry.open(id, None),
+            Some(id) => self
+                .camera_registry
+                .open(id, self.selected_device_id.as_deref()),
             None => self.camera_registry.open_first(),
         }
         .map_err(|e| {
@@ -1165,17 +1202,26 @@ impl CameraApp {
         let driver_changed = self.camera_info.is_none()
             || previously_selected_driver_id.as_deref() != Some(driver_id.as_str());
 
+        // A different model brings its own settings.
+        let settings_replaced =
+            self.adopt_config_for_camera(&driver_id, &camera_info, &capabilities);
         // Automatic fallback may open a different sensor than the configuration
         // was built for. Reconcile full-frame ROI and other capabilities only
         // for that transition; reopening the same driver must not overwrite
         // deliberate local edits.
-        self.apply_discovered_capabilities(capabilities.clone(), driver_changed);
+        self.apply_discovered_capabilities(
+            capabilities.clone(),
+            driver_changed || settings_replaced,
+        );
         if let Err(e) =
             capabilities.validate_config_with_geometry(&self.config, opened_width, opened_height)
         {
             return Err(format!("settings invalid for {}: {e}", camera_info.model));
         }
         self.camera_info = Some(camera_info.clone());
+        if settings_replaced {
+            self.announce_replaced_settings();
+        }
         self.active_driver_id = Some(driver_id.clone());
         self.active_source_is_virtual = source_is_virtual;
         self.active_source_decoded_recording = decoded_recording;
@@ -1675,6 +1721,7 @@ impl CameraApp {
                 .active_driver_id
                 .filter(|driver_id| self.camera_registry.driver(driver_id).is_some());
             if self.active_driver_id.is_some() {
+                self.selected_device_id = saved.selected_device_id;
                 self.active_source_is_virtual = saved.active_source_is_virtual;
                 self.active_source_decoded_recording = saved.active_source_decoded_recording;
                 self.camera_info = saved.camera_info;

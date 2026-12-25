@@ -27,7 +27,7 @@ use libloading::Library;
 use serde_json::Value;
 
 use crate::{
-    camera_source::PluginCameraBatchReader,
+    camera_source::PluginSession,
     control_plane::rejected_service_reply,
     event_history::{AnalysisPassContext, EventStoreBridge, PluginEventFrameData},
     manifest::{find_library_file, PluginManifest, PluginSpec},
@@ -242,10 +242,7 @@ impl DynPlugin {
         self.read_json(source.list_devices)
     }
 
-    pub(crate) fn open_camera_source(
-        &mut self,
-        device_id: &str,
-    ) -> Result<PluginCameraBatchReader, String> {
+    pub(crate) fn open_camera_source(&mut self, device_id: &str) -> Result<PluginSession, String> {
         let source = self
             .source_vtable
             .ok_or_else(|| "plugin has no camera source extension".to_owned())?;
@@ -268,7 +265,7 @@ impl DynPlugin {
             });
         }
         self.active_source_sessions.fetch_add(1, Ordering::AcqRel);
-        Ok(PluginCameraBatchReader::new(
+        Ok(PluginSession::new(
             session,
             source,
             Arc::clone(&self.active_source_sessions),
@@ -805,6 +802,8 @@ pub(crate) fn plugin_source_vtable_looks_plausible(vtable: &PluginSourceVTable) 
         vtable.configure_session as usize,
         vtable.read_batch as usize,
         vtable.read_monitoring as usize,
+        vtable.read_packet as usize,
+        vtable.read_loss as usize,
     ]
     .into_iter()
     .all(|address| address >= MIN_PLAUSIBLE_FUNCTION_POINTER)

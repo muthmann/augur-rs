@@ -195,6 +195,7 @@ impl eframe::App for CameraApp {
                                         .map(|p| p.display().to_string())
                                         .unwrap_or_default();
                                     self.config = cfg;
+                                    self.config_camera = None;
                                     let global = self.config.global.clone();
                                     self.apply_global_config(&global);
                                     self.mask_file = mask_file;
@@ -323,6 +324,19 @@ impl eframe::App for CameraApp {
                                                         _ => None,
                                                     };
                                                     self.config = loaded.profile.camera;
+                                                    // The camera in use takes the profile as
+                                                    // requested. Without one, the profile waits
+                                                    // for the camera it was saved for.
+                                                    self.config_camera = loaded
+                                                        .profile
+                                                        .driver_id
+                                                        .filter(|_| self.active_driver_id.is_none())
+                                                        .map(|driver_id| {
+                                                            camera_selection::CameraModelKey {
+                                                                driver_id,
+                                                                model: loaded.profile.sensor_model,
+                                                            }
+                                                        });
                                                     let global = self.config.global.clone();
                                                     self.apply_global_config(&global);
                                                     self.mask_file = self
@@ -484,6 +498,7 @@ impl eframe::App for CameraApp {
                         ui.close();
                     }
                     ui.separator();
+                    let connected = self.connected_cameras();
                     for virtual_group in [false, true] {
                         if !camera_drivers
                             .iter()
@@ -502,21 +517,44 @@ impl eframe::App for CameraApp {
                             .filter(|(_, _, is_virtual)| *is_virtual == virtual_group)
                         {
                             let active = self.active_driver_id.as_deref() == Some(driver_id);
-                            let indicator = if active {
-                                format!("{} ", egui_phosphor::regular::CHECK)
-                            } else {
-                                String::new()
-                            };
-                            if ui
-                                .add_enabled(
-                                    mode == AppMode::Idle,
-                                    egui::Button::new(format!("{indicator}{display_name}")),
-                                )
-                                .on_hover_text(format!("Select this source. Driver: {driver_id}"))
-                                .clicked()
-                            {
-                                self.probe_camera_driver(Some(driver_id));
-                                ui.close();
+                            let mut entries: Vec<(Option<&str>, String)> = connected
+                                .iter()
+                                .filter(|device| device.driver_id == *driver_id)
+                                .map(|device| {
+                                    (
+                                        Some(device.device_id.as_str()),
+                                        camera_selection::camera_device_label(device),
+                                    )
+                                })
+                                .collect();
+                            // One virtual source is one entry, and a driver
+                            // without a connected camera still shows up.
+                            if entries.is_empty() || (virtual_group && entries.len() == 1) {
+                                entries = vec![(None, display_name.clone())];
+                            }
+                            let only_entry = entries.len() == 1;
+                            for (device_id, label) in entries {
+                                let selected = active
+                                    && (only_entry
+                                        || self.selected_device_id.as_deref() == device_id);
+                                let indicator = if selected {
+                                    format!("{} ", egui_phosphor::regular::CHECK)
+                                } else {
+                                    String::new()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        mode == AppMode::Idle,
+                                        egui::Button::new(format!("{indicator}{label}")),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Select this source. Driver: {display_name} ({driver_id})"
+                                    ))
+                                    .clicked()
+                                {
+                                    self.probe_camera_driver(Some(driver_id), device_id);
+                                    ui.close();
+                                }
                             }
                         }
                     }
@@ -1094,7 +1132,7 @@ impl eframe::App for CameraApp {
                 });
 
                 // ── Plugins ───────────────────────────────────────────────────
-                ui.menu_button("Plugins", |ui| {
+                ui.menu_button(self.with_news_mark(ui, "Plugins"), |ui| {
                     if self.add_plugins_button(ui).clicked() {
                         self.plugin_picker.open();
                         ui.close();
@@ -1366,6 +1404,7 @@ impl eframe::App for CameraApp {
                                 self.sensor_width,
                                 self.sensor_height,
                                 trigger_stats,
+                                !self.active_source_decoded_recording,
                                 sensor_monitoring.as_ref(),
                                 settings_locked,
                             );
@@ -2760,8 +2799,17 @@ impl eframe::App for CameraApp {
         }
         storage.set_string(
             PLUGIN_PICKER_SEEN_STORAGE_KEY,
-            self.plugin_picker.seen().to_string(),
+            self.plugin_picker.memory().seen.to_string(),
         );
+        let memory = self.plugin_picker.memory();
+        let lines = |ids: &BTreeSet<String>| {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            ids.join("\n")
+        };
+        if let Some(known) = &memory.known {
+            storage.set_string(KNOWN_PLUGINS_STORAGE_KEY, lines(known));
+        }
+        storage.set_string(NEW_PLUGINS_STORAGE_KEY, lines(&memory.unseen));
         storage.set_string(
             DOCK_DEFAULTS_SEEDED_STORAGE_KEY,
             self.dock_defaults_seeded.to_string(),

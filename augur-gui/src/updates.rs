@@ -68,7 +68,9 @@ mod disabled {
         pub(crate) fn new() -> Self {
             Self
         }
-        pub(crate) fn start_automatic_check(&mut self) {}
+        pub(crate) fn start_automatic_check(&mut self) -> bool {
+            false
+        }
         pub(crate) fn poll(&mut self, _ctx: &egui::Context) -> UpdateAction {
             UpdateAction::None
         }
@@ -137,13 +139,15 @@ mod enabled {
             }
         }
 
-        /// Start the once-a-day check, if it is due and enabled.
-        pub(crate) fn start_automatic_check(&mut self) {
+        /// Start the once-a-day check, if it is due and enabled. Returns
+        /// whether it was started.
+        pub(crate) fn start_automatic_check(&mut self) -> bool {
             if !self.prefs.check_on_startup || self.prefs.checked_recently() {
-                return;
+                return false;
             }
             self.automatic = true;
             self.spawn_check();
+            true
         }
 
         /// Start a check the user explicitly asked for, ignoring the interval.
@@ -284,8 +288,8 @@ mod enabled {
             if ui
                 .checkbox(&mut auto, "Check on startup")
                 .on_hover_text(
-                    "Looks for a newer release at most once a day. Updates are never installed \
-                     without asking.",
+                    "Looks for a newer release and for new plugins at most once a day. Nothing is \
+                     installed without asking.",
                 )
                 .changed()
             {

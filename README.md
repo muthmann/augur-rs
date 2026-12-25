@@ -66,11 +66,14 @@ Press <kbd>1</kbd>, <kbd>2</kbd>, or <kbd>3</kbd> to switch between 2D, split, a
 
 | | Supported |
 |---|---|
-| **Cameras** | Prophesee EVK4 (IMX636) over USB 3, plus hardware or virtual camera-source plugins |
+| **Cameras** | Prophesee EVK4 (IMX636) over USB 3: built in and tested |
+| **More cameras (beta)** | iniVation, Prophesee EVK1 and EVK3, CenturyArks, IDS, and Lucid through the [Event Cameras plugin](https://github.com/muthmann/augur-plugins/tree/main/plugins/event-cameras) |
 | **Replay** | `.raw` (EVT3), `.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, and `.h5` / `.hdf5` ([source build](./docs/features/hdf5-file-support.md)) |
-| **Recording** | `.raw` from the EVK4, `.es` or `.dat` from other sources |
+| **Recording** | `.raw` from the EVK4 and camera plugins with a raw EVT 3.0 stream, `.es` or `.dat` from other sources |
 
 AugurRS talks to the EVK4 directly, so macOS and Linux need neither the Metavision SDK nor OpenEB. Windows needs the [USB driver](./docs/getting-started.md#windows-camera-driver) that comes with the SDK installer. You can adjust biases, region of interest, pixel mask, and noise filters while the camera runs.
+
+The other cameras are in beta: the plugin has not been tested with real devices yet. If you have one, please [tell us how it works](https://github.com/muthmann/augur-plugins/issues). You can also [connect your own camera](./docs/features/camera-plugins.md) with a plugin.
 
 ## Script it
 
@@ -93,7 +96,7 @@ augur_events.publish_events(x=x, y=y, p=p, t=t, geometry=(1280, 720), name="my d
 
 ## Extend it
 
-On the first start, AugurRS offers ready-made plugins: hot-pixel detection and a live bridge to ImageJ and Fiji. You can add them later under **Plugins ▸ Add Plugins…**.
+On the first start, AugurRS offers ready-made plugins: hot-pixel detection, support for more event cameras (beta), and a live bridge to ImageJ and Fiji. You can add them later under **Plugins ▸ Add Plugins…**, which also installs plugins from any GitHub repository that follows the plugin template.
 
 Plugins are small Rust libraries that load at runtime. They receive events or frames and return overlays, tables, plots, and 3D layers, which AugurRS draws for you. Start from the [plugin template](./templates/plugin-repo/README.md), which includes tests and a release workflow, and read the [authoring guide](./docs/features/plugin-authoring-guide.md).
 

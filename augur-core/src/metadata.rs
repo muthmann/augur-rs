@@ -30,6 +30,8 @@ const NON_HEADER_KEYS: &[&str] = &[
     "reader_stall_events",
     "reader_stall_max_us",
     "reader_stall_total_us",
+    "driver_packets_dropped",
+    "triggers_not_recorded",
     "experiment_id",
     "operator",
     "notes",
@@ -96,6 +98,14 @@ pub struct RecordingMetadata {
     /// Total time the recording path spent unable to accept data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader_stall_total_us: Option<u64>,
+    /// Packets the camera driver lost before the host could read them. `None`
+    /// means the driver keeps no count, not that nothing was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_packets_dropped: Option<u64>,
+    /// Trigger edges that arrived during the recording but are missing from
+    /// the file, because its format stores no triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggers_not_recorded: Option<u64>,
     #[serde(default, skip_serializing_if = "annotations_are_empty")]
     pub annotations: RecordingAnnotations,
     #[serde(default, flatten)]

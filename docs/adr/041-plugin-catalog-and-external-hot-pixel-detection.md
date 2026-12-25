@@ -29,13 +29,22 @@ searching for a download.
 5. **Enabled plugins stay enabled** across restarts. The built-in detector was
    always on; a plugin that has to be switched on at every start would be a step
    back.
+6. **Any GitHub repository can be a source** (added 2026-12-25). The user enters
+   a link, and AugurRS lists the plugins of the latest release. The repository
+   has to publish releases like the plugin template; there is no second format
+   and no compilation on the user's computer. The checksums protect the download,
+   not against a malicious author, so the window asks to trust the source.
+7. **New plugins of the project's repository are reported** (added 2026-12-25).
+   The daily update check also lists that repository's latest release. A new
+   plugin is reported once and marked until the user has looked. The embedded
+   catalog stays as the offline list and for the first start.
 
 ## Alternatives
 
 - **Bundle the plugin in the installers.** This would work offline, but the
   plugin builds against a released `augur-plugin-api` tag, so the first AugurRS
   release could not contain it. It would also need a second path for updates.
-- **Fetch the catalog from the network.** The list has two entries. An embedded
+- **Fetch the catalog from the network.** The list is short. An embedded
   list needs no request before the user decides, and can be replaced later.
 
 - **Move Python event ingress into a plugin as well.** It opens a finite dataset

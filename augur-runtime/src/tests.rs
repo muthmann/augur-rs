@@ -2448,6 +2448,26 @@ unsafe extern "C" fn fixture_source_read_monitoring(
     true
 }
 
+unsafe extern "C" fn fixture_source_read_packet(
+    _: *mut c_void,
+    _: u32,
+    _: *mut u8,
+    _: usize,
+    _: *mut usize,
+    _: *mut *const u8,
+    _: *mut usize,
+) -> FfiBatchReadStatus {
+    panic!("the host must not read packets from a decoded source")
+}
+
+unsafe extern "C" fn fixture_source_read_loss(
+    _: *mut c_void,
+    out: *mut augur_plugin_api::SourceLoss,
+) -> bool {
+    unsafe { (*out).dropped_packets = 4 };
+    true
+}
+
 unsafe extern "C" fn fixture_source_destroy_plugin(instance: *mut c_void) {
     drop(unsafe { Box::from_raw(instance.cast::<SourcePluginFixture>()) });
 }
@@ -2465,6 +2485,8 @@ fn test_source_vtable() -> PluginSourceVTable {
         configure_session: fixture_source_configure_session,
         read_batch: fixture_source_read_batch,
         read_monitoring: fixture_source_read_monitoring,
+        read_packet: fixture_source_read_packet,
+        read_loss: fixture_source_read_loss,
     }
 }
 
@@ -3133,9 +3155,10 @@ fn worker_camera_driver_streams_configures_monitors_and_releases_session() {
     assert_eq!(biases.code_by_key("diff_on"), Some((11, 1)));
     assert_eq!(biases.code_by_key("refr"), Some((15, 5)));
 
-    controller
-        .shutdown()
+    let stats = controller
+        .shutdown_with_stats()
         .expect("EOF pipeline shuts down cleanly");
+    assert_eq!(stats.source_packets_dropped, Some(4));
     assert_eq!(active.load(Ordering::Acquire), 0);
     assert_eq!(source_state.starts.load(Ordering::Acquire), 1);
     assert_eq!(source_state.stops.load(Ordering::Acquire), 1);
@@ -3155,6 +3178,235 @@ fn worker_camera_driver_streams_configures_monitors_and_releases_session() {
     drop(driver);
     drop(worker);
     let _ = fs::remove_dir_all(plugins_dir);
+}
+
+/// What the raw-packet camera below did. Global because the host creates the
+/// plugin through its vtable; only one test uses it.
+static PACKET_CAMERA: Mutex<PacketCameraLog> = Mutex::new(PacketCameraLog {
+    sent: Vec::new(),
+    configurations: Vec::new(),
+    stopped: false,
+});
+
+struct PacketCameraLog {
+    sent: Vec<u8>,
+    configurations: Vec<CameraConfigurationSnapshotV1>,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct PacketCameraPlugin;
+
+impl augur_plugin_api::Plugin for PacketCameraPlugin {
+    fn name(&self) -> &'static str {
+        "Packet Camera"
+    }
+
+    fn reset(&mut self) {}
+
+    fn process_frame(
+        &mut self,
+        _: &augur_plugin_api::PluginFrame<'_>,
+        _: &mut augur_plugin_api::HostOutput<'_>,
+        _: &mut augur_plugin_api::HostContext<'_>,
+        _: &augur_plugin_api::EventStoreHandle<'_>,
+    ) {
+    }
+}
+
+impl augur_plugin_api::CameraSourcePlugin for PacketCameraPlugin {
+    fn source_descriptor(&self) -> CameraSourceDescriptorV1 {
+        CameraSourceDescriptorV1 {
+            driver_id: "packet-camera".into(),
+            display_name: "Packet Camera".into(),
+            is_virtual: false,
+        }
+    }
+
+    // The plugin's default is a decoded camera; the device overrides it.
+    fn source_capabilities(&self) -> CameraSourceCapabilitiesV1 {
+        CameraSourceCapabilitiesV1::generic_unknown(4, 4)
+    }
+
+    fn list_devices(&self) -> Vec<CameraSourceDeviceV1> {
+        vec![CameraSourceDeviceV1 {
+            device_id: "packet-0".into(),
+            display_name: None,
+            info: CameraSourceDeviceInfoV1::default(),
+            capabilities: Some(CameraSourceCapabilitiesV1 {
+                stream_format: augur_plugin_api::CameraStreamFormatV1::Evt3,
+                extra_parameters: vec![augur_plugin_api::CameraParameterSpecV1 {
+                    key: "exposure_us".into(),
+                    label: "Exposure".into(),
+                    description: String::new(),
+                    kind: augur_plugin_api::CameraParameterKindV1::Integer {
+                        min: 1,
+                        max: 100,
+                        default: 40,
+                        unit: Some("µs".into()),
+                    },
+                }],
+                ..CameraSourceCapabilitiesV1::generic_unknown(64, 48)
+            }),
+        }]
+    }
+
+    fn open_source(
+        &mut self,
+        _: &str,
+    ) -> Result<Box<dyn augur_plugin_api::CameraSourceSession>, String> {
+        Ok(Box::new(PacketCameraSession { tail: 3 }))
+    }
+}
+
+struct PacketCameraSession {
+    /// Packets the driver still holds when the recording ends.
+    tail: usize,
+}
+
+impl augur_plugin_api::CameraSourceSession for PacketCameraSession {
+    fn stop(&mut self) -> Result<(), String> {
+        PACKET_CAMERA.lock().unwrap().stopped = true;
+        Ok(())
+    }
+
+    fn configure(&mut self, config: &CameraConfigurationSnapshotV1) -> Result<(), String> {
+        PACKET_CAMERA
+            .lock()
+            .unwrap()
+            .configurations
+            .push(config.clone());
+        Ok(())
+    }
+
+    fn read_packet(
+        &mut self,
+        timeout_ms: u32,
+        buffer: &mut [u8],
+    ) -> Result<augur_plugin_api::PacketReadStatus, String> {
+        if timeout_ms == 0 {
+            if self.tail == 0 {
+                return Ok(augur_plugin_api::PacketReadStatus::Timeout);
+            }
+            self.tail -= 1;
+        } else {
+            // Hold the session for as long as the host allows, back to back.
+            thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+        }
+        let mut log = PACKET_CAMERA.lock().unwrap();
+        let counter = (log.sent.len() / 2) as u16;
+        // EVT 3.0 TIME_HIGH words with a running number as payload.
+        let word = (0x8000 | (counter & 0x0fff)).to_le_bytes();
+        buffer[..2].copy_from_slice(&word);
+        log.sent.extend_from_slice(&word);
+        Ok(augur_plugin_api::PacketReadStatus::Ready(2))
+    }
+
+    fn loss(&mut self) -> Option<augur_plugin_api::SourceLoss> {
+        Some(augur_plugin_api::SourceLoss { dropped_packets: 2 })
+    }
+}
+
+#[test]
+fn raw_packet_plugin_camera_records_unchanged_bytes_and_applies_settings_while_reading() {
+    let vtable = augur_plugin_api::__private::build_vtable::<PacketCameraPlugin>(
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    let mut record = test_fixture_plugin(
+        "Packet Camera",
+        unsafe { (vtable.create)() },
+        vtable,
+        PluginInput::FrameOnly,
+        PluginCapabilities::default(),
+    );
+    record
+        .spec
+        .manifest
+        .as_mut()
+        .unwrap()
+        .provides_camera_source = true;
+    let plugin = record.plugin_mut().unwrap();
+    plugin.manifest.provides_camera_source = true;
+    plugin.source_vtable = Some(augur_plugin_api::__private::build_source_vtable::<
+        PacketCameraPlugin,
+    >());
+    let active = Arc::clone(&plugin.active_source_sessions);
+
+    let directory = unique_temp_dir("raw-packet-camera");
+    fs::create_dir_all(&directory).unwrap();
+    let mut manager = PluginManager::new(directory.clone());
+    manager.records.push(record);
+    let manager = Arc::new(Mutex::new(manager));
+    let driver = crate::camera_drivers(manager).remove(0);
+    let opened = driver.open(None).expect("packet camera opens");
+    assert!(matches!(
+        opened.stream,
+        CameraStream::NativePackets {
+            write_evt3_header: true,
+            ..
+        }
+    ));
+
+    let opened_geometry = opened.capabilities().geometry;
+    let mut config = CameraConfig::for_capabilities(opened.capabilities());
+    let path = directory.join("capture.raw");
+    let controller = opened
+        .spawn_pipeline(
+            config.clone(),
+            PipelineOptions::for_recording(&path, opened_geometry),
+        )
+        .expect("recording starts");
+    let wait_for = |what: &str, ready: &dyn Fn(&PacketCameraLog) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(&PACKET_CAMERA.lock().unwrap()) {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_for("no packets arrived", &|log| log.sent.len() >= 4);
+
+    config.parameters.insert(
+        "exposure_us".into(),
+        augur_core::camera::CameraParameterValue::Integer(77),
+    );
+    let requested_at = Instant::now();
+    controller.try_apply_settings(config).unwrap();
+    wait_for("the stream reader starved the settings change", &|log| {
+        log.configurations.len() == 2
+    });
+    assert!(
+        requested_at.elapsed() < Duration::from_secs(1),
+        "a settings change waits for one read, not for many"
+    );
+
+    let stats = controller.shutdown_with_stats().expect("clean shutdown");
+    let log = PACKET_CAMERA.lock().unwrap();
+    assert_eq!(
+        log.configurations
+            .iter()
+            .map(|config| config.parameters["exposure_us"].clone())
+            .collect::<Vec<_>>(),
+        [40, 77].map(augur_plugin_api::CameraParameterValueV1::Integer)
+    );
+    assert!(log.stopped);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(stats.source_packets_dropped, Some(2));
+    assert_eq!(stats.stop_drain_packets, 3);
+
+    let recorded = fs::read(&path).unwrap();
+    let header_end = recorded
+        .windows(6)
+        .position(|window| window == b"% end\n")
+        .expect("raw recording starts with an EVT 3.0 header")
+        + 6;
+    assert_eq!(
+        &recorded[header_end..],
+        &log.sent[..],
+        "every byte the camera delivered must be in the file, in order"
+    );
+    drop(log);
+    let _ = fs::remove_dir_all(directory);
 }
 
 enum ControlFixtureRole {

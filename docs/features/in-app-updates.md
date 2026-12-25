@@ -20,6 +20,7 @@ this, and [Release Distribution](./release-distribution.md) for the artifacts it
 - `Help ▸ Check for updates…` runs a check immediately and opens the update window.
 - `Help ▸ Check on startup` (on by default) runs the same check in the background at most once
   every 24 hours. It never blocks startup and never blocks a frame.
+  It also looks for [new plugins](./plugin-catalog.md#new-plugins).
 - A newer release raises a toast and opens a window with the version, the release notes, and a
   **Download and install** button. **Skip this version** silences the automatic prompt for that
   version only; an explicit check still shows it.

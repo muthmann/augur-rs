@@ -69,10 +69,12 @@ tagging is needed.
 
 ### Plugins after a release
 
-The first-start window installs plugins from `muthmann/augur-plugins`. That
+The first-start window and **Add Plugins…** install plugins from `muthmann/augur-plugins`. That
 repository builds against an AugurRS release tag, so publish it right after an
 AugurRS release that changes the plugin ABI, and before announcing the release.
-Until then the window reports that no release has been published yet.
+Until then an installation from the window fails with a message. This also applies
+to a plugin that is new in the catalog: its first release must be public before
+the AugurRS release that lists it is announced.
 
 ### Why the build is not triggered by the tag
 

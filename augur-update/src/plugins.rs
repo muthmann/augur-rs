@@ -22,7 +22,7 @@ use crate::{
 pub const DEFAULT_PLUGIN_TOKEN_ENV: &str = "AUGUR_PLUGIN_GITHUB_TOKEN";
 
 const FALLBACK_TOKEN_ENV: &str = "GITHUB_TOKEN";
-const PLUGIN_MANIFEST: &str = "plugin.toml";
+pub(crate) const PLUGIN_MANIFEST: &str = "plugin.toml";
 const MAX_PLUGIN_LIBRARY_BYTES: u64 = 512 * 1024 * 1024;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -186,19 +186,34 @@ pub(crate) fn latest_plugin_release(
 ) -> Result<PluginRelease, UpdateError> {
     validate_source(source)?;
     let target = current_plugin_target().ok_or(UpdateError::UnsupportedPlatform)?;
-    let token = plugin_token(source.token_env.as_deref());
-    let url = format!(
-        "{}/repos/{}/releases/latest",
-        crate::api_base(),
-        source.github_repo
-    );
+    let api = latest_api_release(&source.github_repo, source.token_env.as_deref())?;
+    resolve_release(api, source, target)
+}
+
+pub(crate) fn latest_api_release(
+    repo: &str,
+    token_env: Option<&str>,
+) -> Result<ApiRelease, UpdateError> {
+    let token = plugin_token(token_env);
+    let url = format!("{}/repos/{repo}/releases/latest", crate::api_base());
     let body = get_api_text(&url, token.as_deref()).map_err(|error| match error {
-        UpdateError::HttpStatus(404) => UpdateError::NoRelease(source.github_repo.clone()),
+        UpdateError::HttpStatus(404) => UpdateError::NoRelease(repo.to_owned()),
         error => error,
     })?;
-    let api: ApiRelease =
-        serde_json::from_str(&body).map_err(|error| UpdateError::Http(error.to_string()))?;
-    resolve_release(api, source, target)
+    serde_json::from_str(&body).map_err(|error| UpdateError::Http(error.to_string()))
+}
+
+/// Read a manifest to show it. It is not verified, so never install from it.
+pub(crate) fn manifest_text(
+    asset: &ApiAsset,
+    token_env: Option<&str>,
+) -> Result<String, UpdateError> {
+    let token = plugin_token(token_env);
+    get_asset_text(
+        &asset.browser_download_url,
+        Some(&asset.url),
+        token.as_deref(),
+    )
 }
 
 /// Check a downloaded manifest and return the file name its library must have.
@@ -241,7 +256,7 @@ fn validate_source(source: &PluginUpdateSource) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn resolve_release(
+pub(crate) fn resolve_release(
     api: ApiRelease,
     source: &PluginUpdateSource,
     target: PluginTarget,
@@ -538,13 +553,19 @@ fn asset_download_url<'a>(
 }
 
 #[derive(Debug, Deserialize)]
-struct SuppliedPluginManifest {
-    id: Option<String>,
-    #[serde(rename = "name")]
-    _name: String,
+pub(crate) struct SuppliedPluginManifest {
+    pub id: Option<String>,
+    pub name: String,
     version: String,
-    min_augur_version: Option<String>,
+    pub description: Option<String>,
+    pub min_augur_version: Option<String>,
     library: Option<String>,
+    pub update: Option<SuppliedUpdateConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SuppliedUpdateConfig {
+    pub asset_prefix: Option<String>,
 }
 
 fn read_supplied_manifest(path: &Path, limit: u64) -> Result<String, UpdateError> {

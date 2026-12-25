@@ -233,6 +233,95 @@ pub struct CameraParameterSchema {
     pub digital_filters: DigitalFilterCapabilities,
 }
 
+/// Value of a camera setting declared by [`CameraParameterSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CameraParameterValue {
+    Switch(bool),
+    Integer(i64),
+    Choice(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraParameterOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CameraParameterKind {
+    Switch {
+        default: bool,
+    },
+    Integer {
+        min: i64,
+        max: i64,
+        default: i64,
+        unit: Option<String>,
+    },
+    Choice {
+        options: Vec<CameraParameterOption>,
+        default: String,
+    },
+}
+
+/// A camera setting without a dedicated field in [`CameraConfig`], such as an
+/// exposure time or a readout rate. Its value lives in
+/// [`CameraConfig::parameters`] under `key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraParameterSpec {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub kind: CameraParameterKind,
+}
+
+impl CameraParameterSpec {
+    pub fn default_value(&self) -> CameraParameterValue {
+        match &self.kind {
+            CameraParameterKind::Switch { default } => CameraParameterValue::Switch(*default),
+            CameraParameterKind::Integer { default, .. } => CameraParameterValue::Integer(*default),
+            CameraParameterKind::Choice { default, .. } => {
+                CameraParameterValue::Choice(default.clone())
+            }
+        }
+    }
+
+    pub fn validate(&self, value: &CameraParameterValue) -> Result<()> {
+        let accepted = match (&self.kind, value) {
+            (CameraParameterKind::Switch { .. }, CameraParameterValue::Switch(_)) => true,
+            (
+                CameraParameterKind::Integer { min, max, .. },
+                CameraParameterValue::Integer(value),
+            ) => (min..=max).contains(&value),
+            (CameraParameterKind::Choice { options, .. }, CameraParameterValue::Choice(value)) => {
+                options.iter().any(|option| option.value == *value)
+            }
+            _ => false,
+        };
+        if accepted {
+            return Ok(());
+        }
+        let expected = match &self.kind {
+            CameraParameterKind::Switch { .. } => "true or false".to_owned(),
+            CameraParameterKind::Integer { min, max, .. } => format!("a number in [{min}..={max}]"),
+            CameraParameterKind::Choice { options, .. } => format!(
+                "one of {}",
+                options
+                    .iter()
+                    .map(|option| format!("'{}'", option.value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        Err(CameraError::Config(format!(
+            "camera setting '{}' must be {expected}, got {value:?}",
+            self.key
+        )))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraCapabilities {
     pub geometry: SensorGeometry,
@@ -243,6 +332,9 @@ pub struct CameraCapabilities {
     pub triggers_changeable_while_streaming: bool,
     pub monitoring: SensorMonitoringCapabilities,
     pub parameters: CameraParameterSchema,
+    /// Settings beyond biases, ROI, pixel mask, digital filters, and triggers.
+    #[serde(default)]
+    pub extra_parameters: Vec<CameraParameterSpec>,
 }
 
 impl Default for CameraCapabilities {
@@ -265,6 +357,7 @@ impl CameraCapabilities {
             triggers_changeable_while_streaming: false,
             monitoring: SensorMonitoringCapabilities::default(),
             parameters: CameraParameterSchema::default(),
+            extra_parameters: Vec::new(),
         }
     }
 
@@ -315,6 +408,16 @@ impl CameraCapabilities {
                     )));
                 }
             }
+        }
+
+        for (key, value) in &config.parameters {
+            self.extra_parameters
+                .iter()
+                .find(|spec| spec.key == *key)
+                .ok_or_else(|| {
+                    CameraError::Config(format!("this camera has no setting named '{key}'"))
+                })?
+                .validate(value)?;
         }
 
         let filters = &self.parameters.digital_filters;
@@ -419,6 +522,12 @@ pub trait EventCamera: Send {
         self.read_monitoring()
             .map(|values| selection.filter(values))
     }
+
+    /// Transport packets the driver knows it lost since the camera was opened,
+    /// or `None` when it keeps no such count.
+    fn dropped_packets(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// Stream-only packet reader split off a `PacketStreamCamera`, so the
@@ -496,6 +605,10 @@ impl EventCamera for Box<dyn PacketStreamCamera> {
         selection: SensorMonitoringSelection,
     ) -> Result<SensorMonitoring> {
         (**self).read_monitoring_selected(selection)
+    }
+
+    fn dropped_packets(&mut self) -> Option<u64> {
+        (**self).dropped_packets()
     }
 }
 
@@ -640,12 +753,22 @@ impl CameraDriverRegistry {
             .map(AsRef::as_ref)
     }
 
-    pub fn default_capabilities(&self) -> CameraCapabilities {
+    fn default_driver(&self) -> Option<&dyn CameraDriver> {
         self.drivers
             .iter()
             .find(|driver| !driver.is_virtual())
             .or_else(|| self.drivers.first())
-            .map(|driver| driver.default_capabilities())
+            .map(AsRef::as_ref)
+    }
+
+    /// Driver whose settings a host shows before any camera has been opened.
+    pub fn default_driver_id(&self) -> Option<&str> {
+        self.default_driver().map(CameraDriver::driver_id)
+    }
+
+    pub fn default_capabilities(&self) -> CameraCapabilities {
+        self.default_driver()
+            .map(CameraDriver::default_capabilities)
             .unwrap_or_default()
     }
 
@@ -744,6 +867,37 @@ mod tests {
                     summary: String::new(),
                 },
             },
+            extra_parameters: vec![
+                CameraParameterSpec {
+                    key: "exposure_us".into(),
+                    label: "Exposure".into(),
+                    description: String::new(),
+                    kind: CameraParameterKind::Integer {
+                        min: 1,
+                        max: 100,
+                        default: 40,
+                        unit: Some("µs".into()),
+                    },
+                },
+                CameraParameterSpec {
+                    key: "readout".into(),
+                    label: "Readout".into(),
+                    description: String::new(),
+                    kind: CameraParameterKind::Choice {
+                        options: vec![
+                            CameraParameterOption {
+                                value: "slow".into(),
+                                label: "Slow".into(),
+                            },
+                            CameraParameterOption {
+                                value: "fast".into(),
+                                label: "Fast".into(),
+                            },
+                        ],
+                        default: "slow".into(),
+                    },
+                },
+            ],
         }
     }
 
@@ -752,6 +906,22 @@ mod tests {
         let caps = test_capabilities();
         let valid = CameraConfig::for_capabilities(&caps);
         caps.validate_config(&valid).expect("valid config");
+
+        assert_eq!(
+            valid.parameters.get("exposure_us"),
+            Some(&CameraParameterValue::Integer(40))
+        );
+        for (key, value) in [
+            ("exposure_us", CameraParameterValue::Integer(101)),
+            ("exposure_us", CameraParameterValue::Switch(true)),
+            ("readout", CameraParameterValue::Choice("warp".into())),
+            ("unknown", CameraParameterValue::Integer(1)),
+        ] {
+            let mut bad = valid.clone();
+            bad.parameters.insert(key.into(), value);
+            let err = caps.validate_config(&bad).expect_err("invalid setting");
+            assert!(err.to_string().contains(key), "{err}");
+        }
 
         let mut bad_mask = valid.clone();
         bad_mask.pixel_mask.masked_pixels = vec![(0, 0), (1, 1), (2, 2)];
