@@ -1,30 +1,34 @@
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, MutexGuard,
     },
     time::Duration,
 };
 
 use augur_core::{
     camera::{
-        BiasReadback, CameraCapabilities, CameraDescriptor, CameraDriver, CameraParameterSchema,
-        CameraStream, DeviceInfo, DigitalFilterCapabilities, OpenedCamera, PixelMaskCapabilities,
-        SensorGeometry, SensorMonitoring, SensorMonitoringCapabilities, SensorMonitoringSelection,
+        BiasReadback, CameraCapabilities, CameraDescriptor, CameraDriver, CameraParameterKind,
+        CameraParameterOption, CameraParameterSchema, CameraParameterSpec, CameraParameterValue,
+        CameraStream, DeviceInfo, DigitalFilterCapabilities, EventCamera, OpenedCamera,
+        PacketStreamCamera, PacketStreamReader, PixelMaskCapabilities, SensorGeometry,
+        SensorMonitoring, SensorMonitoringCapabilities, SensorMonitoringSelection,
         TriggerChannelSpec,
     },
     config::CameraConfig,
-    pipeline::EventBatchReader,
+    pipeline::{EventBatchReader, Evt3CorePreviewDecoder},
     CameraError, Result,
 };
 use augur_event_types::EventBatch;
 use augur_plugin_api::{
     CameraConfigurationSnapshotV1, CameraDigitalFilterV1, CameraExternalTriggerV1,
-    CameraGlobalSettingsV1, CameraSourceCapabilitiesV1, CameraSourceDescriptorV1,
-    CameraSourceDeviceV1, FfiBatchReadStatus, FfiCdEvent, FfiEventBatchSink,
+    CameraGlobalSettingsV1, CameraParameterKindV1, CameraParameterValueV1,
+    CameraSourceCapabilitiesV1, CameraSourceDescriptorV1, CameraSourceDeviceV1,
+    CameraStreamFormatV1, FfiBatchReadStatus, FfiCdEvent, FfiEventBatchSink,
     FfiExternalTriggerEvent, FfiSlice, MonitoringSelectionV1, PluginSourceVTable, RoiV1,
-    SensorMonitoringV1,
+    SensorMonitoringV1, SourceLoss,
 };
 use libloading::Library;
 
@@ -89,7 +93,84 @@ pub(crate) fn capabilities_from_api(caps: &CameraSourceCapabilitiesV1) -> Camera
                 summary: caps.parameters.digital_filters.summary.clone(),
             },
         },
+        extra_parameters: caps
+            .extra_parameters
+            .iter()
+            .map(|spec| CameraParameterSpec {
+                key: spec.key.clone(),
+                label: spec.label.clone(),
+                description: spec.description.clone(),
+                kind: parameter_kind_from_api(&spec.kind),
+            })
+            .collect(),
     }
+}
+
+fn parameter_kind_from_api(kind: &CameraParameterKindV1) -> CameraParameterKind {
+    match kind {
+        CameraParameterKindV1::Switch { default } => {
+            CameraParameterKind::Switch { default: *default }
+        }
+        CameraParameterKindV1::Integer {
+            min,
+            max,
+            default,
+            unit,
+        } => CameraParameterKind::Integer {
+            min: *min,
+            max: *max,
+            default: *default,
+            unit: unit.clone(),
+        },
+        CameraParameterKindV1::Choice { options, default } => CameraParameterKind::Choice {
+            options: options
+                .iter()
+                .map(|option| CameraParameterOption {
+                    value: option.value.clone(),
+                    label: option.label.clone(),
+                })
+                .collect(),
+            default: default.clone(),
+        },
+    }
+}
+
+/// Converts the camera-specific settings for a plugin-facing snapshot.
+pub fn camera_parameters_to_api(
+    parameters: &BTreeMap<String, CameraParameterValue>,
+) -> BTreeMap<String, CameraParameterValueV1> {
+    parameters
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                CameraParameterValue::Switch(value) => CameraParameterValueV1::Switch(*value),
+                CameraParameterValue::Integer(value) => CameraParameterValueV1::Integer(*value),
+                CameraParameterValue::Choice(value) => {
+                    CameraParameterValueV1::Choice(value.clone())
+                }
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+/// Reverse of [`camera_parameters_to_api`].
+pub fn camera_parameters_from_api(
+    parameters: &BTreeMap<String, CameraParameterValueV1>,
+) -> BTreeMap<String, CameraParameterValue> {
+    parameters
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                CameraParameterValueV1::Switch(value) => CameraParameterValue::Switch(*value),
+                CameraParameterValueV1::Integer(value) => CameraParameterValue::Integer(*value),
+                CameraParameterValueV1::Choice(value) => {
+                    CameraParameterValue::Choice(value.clone())
+                }
+            };
+            (key.clone(), value)
+        })
+        .collect()
 }
 
 pub(crate) fn device_from_api(
@@ -142,6 +223,7 @@ pub(crate) fn config_to_api(config: &CameraConfig) -> CameraConfigurationSnapsho
             enabled: config.external_triggers.enabled,
             channel: config.external_triggers.channel,
         },
+        parameters: camera_parameters_to_api(&config.parameters),
         global: CameraGlobalSettingsV1 {
             nm_per_pixel: config.global.nm_per_pixel,
             pixel_scale_calibrated: config.global.pixel_scale_calibrated,
@@ -257,7 +339,12 @@ impl PartialEq for PluginCameraSourceSummary {
     }
 }
 
-pub struct PluginCameraBatchReader {
+/// Longest time one read may hold a plugin session. Control calls wait for a
+/// running read, so this also bounds how long applying a setting is delayed.
+const READ_TIMEOUT_MS: u32 = 50;
+
+/// One opened plugin camera. Stops and destroys the plugin's session on drop.
+pub(crate) struct PluginSession {
     session: *mut c_void,
     vtable: PluginSourceVTable,
     active_sessions: Arc<AtomicUsize>,
@@ -266,29 +353,12 @@ pub struct PluginCameraBatchReader {
     started: bool,
 }
 
-impl PluginCameraBatchReader {
-    pub(crate) fn new(
-        session: *mut c_void,
-        vtable: PluginSourceVTable,
-        active_sessions: Arc<AtomicUsize>,
-        lib: Arc<Library>,
-    ) -> Self {
-        Self {
-            session,
-            vtable,
-            active_sessions,
-            _lib: lib,
-            started: false,
-        }
-    }
-}
-
 // SAFETY: CameraSourceSession is Send, and the FFI session is accessed only through &mut self.
-// Moving this reader therefore transfers exclusive session access to the pipeline thread. The
+// Moving this value therefore transfers exclusive session access to the receiving thread. The
 // Arc<Library> keeps all session code loaded until Drop has stopped/destroyed the session.
-unsafe impl Send for PluginCameraBatchReader {}
+unsafe impl Send for PluginSession {}
 
-impl Drop for PluginCameraBatchReader {
+impl Drop for PluginSession {
     fn drop(&mut self) {
         if self.started {
             let mut err_ptr = std::ptr::null();
@@ -317,7 +387,22 @@ fn session_error(operation: &str, err_ptr: *const u8, err_len: usize) -> CameraE
     }
 }
 
-impl EventBatchReader for PluginCameraBatchReader {
+impl PluginSession {
+    pub(crate) fn new(
+        session: *mut c_void,
+        vtable: PluginSourceVTable,
+        active_sessions: Arc<AtomicUsize>,
+        lib: Arc<Library>,
+    ) -> Self {
+        Self {
+            session,
+            vtable,
+            active_sessions,
+            _lib: lib,
+            started: false,
+        }
+    }
+
     fn configure(&mut self, config: &CameraConfig) -> Result<()> {
         let json = serde_json::to_vec(&config_to_api(config)).map_err(|err| {
             CameraError::Config(format!(
@@ -371,11 +456,7 @@ impl EventBatchReader for PluginCameraBatchReader {
         }
     }
 
-    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
-        self.read_monitoring_selected(SensorMonitoringSelection::ALL)
-    }
-
-    fn read_monitoring_selected(
+    fn read_monitoring(
         &mut self,
         selection: SensorMonitoringSelection,
     ) -> Result<SensorMonitoring> {
@@ -406,6 +487,11 @@ impl EventBatchReader for PluginCameraBatchReader {
         Ok(monitoring_from_api(&monitoring))
     }
 
+    fn dropped_packets(&mut self) -> Option<u64> {
+        let mut loss = SourceLoss::default();
+        unsafe { (self.vtable.read_loss)(self.session, &mut loss) }.then_some(loss.dropped_packets)
+    }
+
     fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
         out.clear();
         let mut bridge = SinkBridge { out };
@@ -416,7 +502,13 @@ impl EventBatchReader for PluginCameraBatchReader {
         let mut err_ptr = std::ptr::null();
         let mut err_len = 0;
         let status = unsafe {
-            (self.vtable.read_batch)(self.session, 50, &mut sink, &mut err_ptr, &mut err_len)
+            (self.vtable.read_batch)(
+                self.session,
+                READ_TIMEOUT_MS,
+                &mut sink,
+                &mut err_ptr,
+                &mut err_len,
+            )
         };
         match status {
             FfiBatchReadStatus::Ready => Ok(true),
@@ -425,6 +517,188 @@ impl EventBatchReader for PluginCameraBatchReader {
             )),
             FfiBatchReadStatus::Eof => Ok(false),
             FfiBatchReadStatus::Error => Err(session_error("batch read", err_ptr, err_len)),
+        }
+    }
+
+    fn read_packet(&mut self, timeout_ms: u32, buf: &mut [u8]) -> Result<usize> {
+        let mut written = 0;
+        let mut err_ptr = std::ptr::null();
+        let mut err_len = 0;
+        let status = unsafe {
+            (self.vtable.read_packet)(
+                self.session,
+                timeout_ms,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+                &mut err_ptr,
+                &mut err_len,
+            )
+        };
+        match status {
+            FfiBatchReadStatus::Ready if written <= buf.len() => Ok(written),
+            FfiBatchReadStatus::Ready => Err(CameraError::Transport(format!(
+                "plugin camera source reported {written} bytes for a {}-byte buffer",
+                buf.len()
+            ))),
+            FfiBatchReadStatus::Timeout => Err(CameraError::Timeout(
+                "plugin camera source packet timed out".into(),
+            )),
+            FfiBatchReadStatus::Eof => Err(CameraError::Eof),
+            FfiBatchReadStatus::Error => Err(session_error("packet read", err_ptr, err_len)),
+        }
+    }
+}
+
+/// Plugin camera that delivers decoded events.
+pub struct PluginCameraBatchReader(PluginSession);
+
+impl EventBatchReader for PluginCameraBatchReader {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        self.0.configure(config)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        self.0.start()
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.0.stop()
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        self.0.read_monitoring(SensorMonitoringSelection::ALL)
+    }
+
+    fn read_monitoring_selected(
+        &mut self,
+        selection: SensorMonitoringSelection,
+    ) -> Result<SensorMonitoring> {
+        self.0.read_monitoring(selection)
+    }
+
+    fn dropped_packets(&mut self) -> Option<u64> {
+        self.0.dropped_packets()
+    }
+
+    fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {
+        self.0.read_batch(out)
+    }
+}
+
+/// Lets the stream thread and the control thread take turns on one session.
+///
+/// The stream thread asks for the session again right after every read, and a
+/// plain mutex may hand it back each time, which would keep a settings change
+/// waiting indefinitely. Everyone therefore first takes `turn`: while a control
+/// call waits for the running read to end, it holds `turn`, so the stream
+/// thread queues behind it.
+struct SharedSession {
+    turn: Mutex<()>,
+    session: Mutex<PluginSession>,
+}
+
+impl SharedSession {
+    fn lock(&self) -> Result<MutexGuard<'_, PluginSession>> {
+        let poisoned = || CameraError::Transport("plugin camera session lock is poisoned".into());
+        let _turn = self.turn.lock().map_err(|_| poisoned())?;
+        self.session.lock().map_err(|_| poisoned())
+    }
+}
+
+/// Plugin camera that delivers the raw camera stream. It runs in the same
+/// pipeline as the built-in cameras.
+struct PluginPacketCamera {
+    session: Arc<SharedSession>,
+    info: DeviceInfo,
+    capabilities: CameraCapabilities,
+}
+
+impl PluginPacketCamera {
+    fn new(session: PluginSession, descriptor: &CameraDescriptor) -> Self {
+        Self {
+            session: Arc::new(SharedSession {
+                turn: Mutex::new(()),
+                session: Mutex::new(session),
+            }),
+            info: descriptor.info.clone(),
+            capabilities: descriptor.capabilities.clone(),
+        }
+    }
+}
+
+impl EventCamera for PluginPacketCamera {
+    fn configure(&mut self, config: &CameraConfig) -> Result<()> {
+        self.session.lock()?.configure(config)
+    }
+
+    fn start_streaming(&mut self) -> Result<()> {
+        self.session.lock()?.start()
+    }
+
+    fn stop_streaming(&mut self) -> Result<()> {
+        self.session.lock()?.stop()
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        self.info.clone()
+    }
+
+    fn capabilities(&self) -> CameraCapabilities {
+        self.capabilities.clone()
+    }
+
+    fn read_monitoring(&mut self) -> Result<SensorMonitoring> {
+        self.read_monitoring_selected(SensorMonitoringSelection::ALL)
+    }
+
+    fn read_monitoring_selected(
+        &mut self,
+        selection: SensorMonitoringSelection,
+    ) -> Result<SensorMonitoring> {
+        self.session.lock()?.read_monitoring(selection)
+    }
+
+    fn dropped_packets(&mut self) -> Option<u64> {
+        self.session.lock().ok()?.dropped_packets()
+    }
+}
+
+impl PacketStreamCamera for PluginPacketCamera {
+    fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.session.lock()?.read_packet(READ_TIMEOUT_MS, buf)
+    }
+
+    fn split_stream_reader(&mut self) -> Option<Box<dyn PacketStreamReader>> {
+        Some(Box::new(PluginPacketReader {
+            session: Arc::clone(&self.session),
+        }))
+    }
+}
+
+struct PluginPacketReader {
+    session: Arc<SharedSession>,
+}
+
+impl PacketStreamReader for PluginPacketReader {
+    fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut session = self.session.lock()?;
+        if !session.started {
+            // The control thread configures the camera before starting it.
+            // Reading earlier would only delay that by one read timeout.
+            drop(session);
+            std::thread::sleep(Duration::from_millis(1));
+            return Err(CameraError::Timeout(
+                "plugin camera source has not started yet".into(),
+            ));
+        }
+        session.read_packet(READ_TIMEOUT_MS, buf)
+    }
+
+    fn take_buffered_packet(&mut self, out: &mut [u8]) -> Result<usize> {
+        match self.session.lock()?.read_packet(0, out) {
+            Err(CameraError::Timeout(_) | CameraError::Eof) => Ok(0),
+            result => result,
         }
     }
 }
@@ -593,11 +867,11 @@ pub(crate) fn open_camera_source_from_manager(
             descriptor.driver_id
         )));
     }
-    let default_caps = capabilities_from_api(
-        &plugin
-            .source_capabilities()
-            .map_err(CameraError::Transport)?,
-    );
+    let source_caps = plugin
+        .source_capabilities()
+        .map_err(CameraError::Transport)?;
+    let default_stream_format = source_caps.stream_format;
+    let default_caps = capabilities_from_api(&source_caps);
     let devices = plugin.source_devices().map_err(CameraError::Transport)?;
     let device = match device_id {
         Some(device_id) => devices
@@ -622,15 +896,26 @@ pub(crate) fn open_camera_source_from_manager(
         &default_caps,
         device,
     );
-    let geometry = camera_descriptor.capabilities.geometry;
-    let reader = plugin
+    let stream_format = device
+        .capabilities
+        .as_ref()
+        .map_or(default_stream_format, |caps| caps.stream_format);
+    let session = plugin
         .open_camera_source(&device.device_id)
         .map_err(CameraError::Transport)?;
+    let stream = match stream_format {
+        CameraStreamFormatV1::Decoded => CameraStream::DecodedBatches {
+            reader: Box::new(PluginCameraBatchReader(session)),
+            geometry: camera_descriptor.capabilities.geometry,
+        },
+        CameraStreamFormatV1::Evt3 => CameraStream::NativePackets {
+            camera: Box::new(PluginPacketCamera::new(session, &camera_descriptor)),
+            decoder: Box::new(Evt3CorePreviewDecoder::default()),
+            write_evt3_header: true,
+        },
+    };
     Ok(OpenedCamera {
         descriptor: camera_descriptor,
-        stream: CameraStream::DecodedBatches {
-            reader: Box::new(reader),
-            geometry,
-        },
+        stream,
     })
 }

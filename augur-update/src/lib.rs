@@ -31,15 +31,22 @@ mod checksum;
 mod feed;
 mod install;
 mod plugins;
+mod repository;
 mod target;
 mod version;
 
-pub use catalog::{downloads_enabled, install_catalog_plugin, CatalogPlugin, PLUGIN_CATALOG};
+pub use catalog::{
+    downloads_enabled, install_catalog_plugin, CatalogPlugin, FIRST_CATALOG, PLUGIN_CATALOG,
+    PLUGIN_REPOSITORY,
+};
 pub use install::{install_kind, Applied};
 pub use plugins::{
     apply_staged_plugin, check_plugin_update, current_plugin_target, discard_staged_plugin,
     download_and_stage_plugin, PluginRelease, PluginReleaseAsset, PluginTarget, PluginUpdateSource,
     PluginUpdateStatus, StagedPluginUpdate, DEFAULT_PLUGIN_TOKEN_ENV,
+};
+pub use repository::{
+    find_repository_plugins, install_repository_plugin, parse_repository, RepositoryPlugin,
 };
 pub use target::{PayloadKind, Target};
 pub use version::{ParseVersionError, Version};
@@ -162,7 +169,13 @@ pub enum UpdateError {
     },
     /// The repository has published no release, or it is private.
     NoRelease(String),
-    /// The plugin folder already exists.
+    /// The text is neither a GitHub link nor `owner/name`.
+    InvalidRepository(String),
+    /// The latest release of the repository carries no plugin manifest.
+    NoPlugins(String),
+    /// The chosen plugin does not work on this computer, with the reason.
+    Unusable(String),
+    /// The plugin is installed already, in this folder.
     AlreadyInstalled(PathBuf),
     HttpStatus(u16),
     Http(String),
@@ -222,8 +235,17 @@ impl std::fmt::Display for UpdateError {
                 write!(f, "failed to {what}")
             }
             Self::CommandFailed { what, detail } => write!(f, "failed to {what}: {detail}"),
-            Self::NoRelease(repo) => write!(f, "no release has been published yet in {repo}"),
-            Self::AlreadyInstalled(path) => write!(f, "{} already exists", path.display()),
+            Self::NoRelease(repo) => write!(f, "no public release found in {repo}"),
+            Self::InvalidRepository(text) => write!(
+                f,
+                "{text:?} is not a GitHub repository. Use a link such as https://github.com/owner/name"
+            ),
+            Self::NoPlugins(repo) => write!(
+                f,
+                "the latest release of {repo} contains no AugurRS plugin (no plugin.toml)"
+            ),
+            Self::Unusable(why) => write!(f, "{why}"),
+            Self::AlreadyInstalled(path) => write!(f, "it is already installed in {}", path.display()),
             Self::HttpStatus(status) => write!(f, "the release server answered with HTTP {status}"),
             Self::Http(message) => write!(f, "could not reach the release server: {message}"),
             Self::Io(error) => write!(f, "{error}"),

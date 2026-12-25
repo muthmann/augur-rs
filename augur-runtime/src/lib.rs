@@ -10,7 +10,10 @@ mod offline;
 mod tests;
 mod worker;
 
-pub use camera_source::{PluginCameraBatchReader, PluginCameraDriver, PluginCameraSourceSummary};
+pub use camera_source::{
+    camera_parameters_from_api, camera_parameters_to_api, PluginCameraBatchReader,
+    PluginCameraDriver, PluginCameraSourceSummary,
+};
 pub use control_plane::{LivePluginControlStatus, RoutedHostCommandRequest};
 pub use datasets::{
     decode_dataset_snapshot, HostDatasetSnapshot, HostSnapshotCache, LiveHostDatasetSnapshot,

@@ -39,7 +39,7 @@ pub use stats::{PipelineStatsSnapshot, SensorTelemetrySnapshot};
 pub use telemetry::{sensor_telemetry_path, SensorMonitoringSnapshot, SensorTelemetryOptions};
 
 use decoder::PreviewAccumulator;
-use stats::{pipeline_stats_snapshot, PipelineStatsInner};
+use stats::{pipeline_stats_snapshot, record_source_loss, PipelineStatsInner, SourceLossPoll};
 use stream_loop::{
     prepare_output_writer, receive_preview_chunk, recording_config_path, report_pipeline_error,
     run_stream_loop, DiskChunk, InlineCameraWorker, PreviewChunk, SplitStreamWorker, StreamWorker,
@@ -275,6 +275,11 @@ impl PipelineController {
                 stats_snapshot.raw_pool_starvation_max_us,
                 stats_snapshot.raw_pool_starvation_us,
             );
+            recording_sidecar.metadata.driver_packets_dropped =
+                stats_snapshot.source_packets_dropped;
+            recording_sidecar.metadata.triggers_not_recorded =
+                (stats_snapshot.triggers_not_recorded > 0)
+                    .then_some(stats_snapshot.triggers_not_recorded);
             if sensor_telemetry_snapshot.output_path.is_some() {
                 recording_sidecar.metadata.extra.insert(
                     "sensor_monitoring_samples_written".into(),
@@ -520,8 +525,12 @@ where
         let mut cd_events = Vec::<CdEvent>::with_capacity(4_096);
         let mut last_monitoring_poll = None;
         let mut configuration_generation = 0;
+        let mut loss_poll = SourceLossPoll::new();
 
         while !stop_worker.load(Ordering::Relaxed) {
+            if loss_poll.is_due() {
+                record_source_loss(stats_worker.as_ref(), reader.dropped_packets());
+            }
             {
                 let mut apply_config =
                     |config: &CameraConfig, generation: u64| match reader.configure(config) {
@@ -558,6 +567,7 @@ where
                         let write_result = writer.write_batch(&cd_events);
                         if let Ok(mut stats) = stats_worker.lock() {
                             stats.record_disk_write_time(write_started.elapsed());
+                            stats.record_triggers_not_recorded(batch.triggers.len());
                         }
                         match write_result {
                             Ok(bytes) => {
@@ -624,6 +634,7 @@ where
                 format!("batch stream stop failed: {err}"),
             );
         }
+        record_source_loss(stats_worker.as_ref(), reader.dropped_packets());
         drop(reader);
         if let Some(writer) = decoded_writer.take() {
             finish_decoded_writer(writer, stats_worker.as_ref(), &error_worker, &stop_worker);
@@ -933,6 +944,7 @@ where
                 }
                 let mut last_monitoring_poll = None;
                 let mut configuration_generation = 0;
+                let mut loss_poll = SourceLossPoll::new();
                 loop {
                     select! {
                         recv(tracked_settings_rx) -> update => match update {
@@ -989,6 +1001,9 @@ where
                             if stop_control.load(Ordering::Relaxed) {
                                 break;
                             }
+                            if loss_poll.is_due() {
+                                record_source_loss(&telemetry_stats, camera.dropped_packets());
+                            }
                             if let (Some(schedule), Some(sample_tx)) =
                                 (telemetry_schedule.as_mut(), telemetry_sample_tx.as_ref())
                             {
@@ -1021,6 +1036,7 @@ where
                         format!("camera stop_streaming failed: {e}"),
                     );
                 }
+                record_source_loss(&telemetry_stats, camera.dropped_packets());
             });
             threads.push(control_thread);
             Box::new(SplitStreamWorker { reader })
@@ -1057,6 +1073,7 @@ where
         if let Err(message) = worker.finish() {
             report_pipeline_error(&error_usb, &stop_usb, "usb", message);
         }
+        record_source_loss(&stats_usb, worker.dropped_packets());
     });
     threads.push(usb_thread);
 

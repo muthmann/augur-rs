@@ -436,6 +436,7 @@ fn replay_close_revalidates_saved_driver_and_does_not_restore_removed_source() {
         config: app.config.clone(),
         mask_file: app.mask_file.clone(),
         active_driver_id: Some(source.driver_id().to_owned()),
+        selected_device_id: None,
         active_source_is_virtual: true,
         active_source_decoded_recording: true,
         camera_info: Some(augur_core::camera::DeviceInfo::default()),
@@ -458,12 +459,14 @@ fn replay_close_revalidates_saved_driver_and_does_not_restore_removed_source() {
         config: app.config.clone(),
         mask_file: app.mask_file.clone(),
         active_driver_id: Some("prophesee-evk4".into()),
+        selected_device_id: Some("serial-7".into()),
         active_source_is_virtual: false,
         active_source_decoded_recording: false,
         camera_info: Some(augur_core::camera::DeviceInfo::default()),
     });
     app.restore_saved_live_state();
     assert_eq!(app.active_driver_id.as_deref(), Some("prophesee-evk4"));
+    assert_eq!(app.selected_device_id.as_deref(), Some("serial-7"));
     assert!(app.camera_info.is_some());
 
     drop(app);
@@ -2923,4 +2926,139 @@ fn plugins_keep_their_enabled_state_across_sessions() {
 
     app.set_plugin_enabled(0, false);
     assert!(!app.enabled_plugin_keys().contains("org.example.was-on"));
+}
+
+/// One driver with two connected cameras of different models.
+struct TwoModelDriver;
+
+impl TwoModelDriver {
+    fn descriptor(device_id: &str) -> augur_core::camera::CameraDescriptor {
+        use augur_core::camera::*;
+        let (model, bias_default) = if device_id == "serial-a" {
+            ("Model A", 5)
+        } else {
+            ("Model B", 115)
+        };
+        let mut capabilities = capabilities_with_bias_keys(&["diff_on"]);
+        capabilities.geometry = SensorGeometry::new(64, 48);
+        capabilities.parameters.biases[0].min = 0;
+        capabilities.parameters.biases[0].max = 255;
+        capabilities.parameters.biases[0].default_offset = bias_default;
+        if device_id == "serial-b" {
+            capabilities.extra_parameters = vec![CameraParameterSpec {
+                key: "exposure_us".into(),
+                label: "Exposure".into(),
+                description: String::new(),
+                kind: CameraParameterKind::Integer {
+                    min: 1,
+                    max: 100,
+                    default: 40,
+                    unit: None,
+                },
+            }];
+        }
+        CameraDescriptor {
+            driver_id: "two-models".into(),
+            display_name: "Two models".into(),
+            device_id: device_id.into(),
+            info: DeviceInfo {
+                model: model.into(),
+                serial: Some(device_id.into()),
+                ..Default::default()
+            },
+            capabilities,
+        }
+    }
+}
+
+impl augur_core::camera::CameraDriver for TwoModelDriver {
+    fn driver_id(&self) -> &str {
+        "two-models"
+    }
+
+    fn display_name(&self) -> &str {
+        "Two models"
+    }
+
+    fn default_capabilities(&self) -> augur_core::camera::CameraCapabilities {
+        Self::descriptor("serial-a").capabilities
+    }
+
+    fn enumerate(&self) -> augur_core::Result<Vec<augur_core::camera::CameraDescriptor>> {
+        Ok(vec![
+            Self::descriptor("serial-a"),
+            Self::descriptor("serial-b"),
+        ])
+    }
+
+    fn open(
+        &self,
+        device_id: Option<&str>,
+    ) -> augur_core::Result<augur_core::camera::OpenedCamera> {
+        let mut opened = augur_core::camera::CameraDriver::open(&FiniteDecodedDriver, None)?;
+        opened.descriptor = Self::descriptor(device_id.unwrap_or("serial-a"));
+        Ok(opened)
+    }
+}
+
+#[test]
+fn each_camera_model_keeps_its_own_settings_and_the_selected_device_is_opened() {
+    let (mut app, directory) = camera_app_for_test();
+    let mut registry = augur_core::camera::CameraDriverRegistry::new();
+    registry.register(Box::new(TwoModelDriver));
+    app.camera_registry = registry;
+    app.acq_time_ms = 77;
+
+    let labels: Vec<_> = app
+        .connected_cameras()
+        .iter()
+        .map(camera_selection::camera_device_label)
+        .collect();
+    assert_eq!(
+        labels,
+        ["Model A \u{00B7} serial-a", "Model B \u{00B7} serial-b"]
+    );
+
+    // The settings shown at startup belong to another camera.
+    app.config.biases.set("diff_on", -20);
+    app.probe_camera_driver(Some("two-models"), Some("serial-a"));
+    assert_eq!(app.config.biases.get("diff_on"), Some(5));
+    app.config.biases.set("diff_on", 9);
+    app.nm_per_pixel = 100.0;
+    app.pixel_scale_calibrated = true;
+
+    app.probe_camera_driver(Some("two-models"), Some("serial-b"));
+    assert_eq!(app.config.biases.get("diff_on"), Some(115));
+    assert_eq!(
+        app.config.parameters.get("exposure_us"),
+        Some(&augur_core::camera::CameraParameterValue::Integer(40))
+    );
+    assert!(
+        !app.pixel_scale_calibrated,
+        "a calibration does not carry over to another camera"
+    );
+    assert_eq!(app.acq_time_ms, 77, "display settings stay");
+
+    // Previewing reopens the selected camera, not the driver's first one.
+    app.config.biases.set("diff_on", 120);
+    app.start_preview();
+    assert_eq!(app.last_error, None);
+    assert_eq!(app.camera_info.as_ref().unwrap().model, "Model B");
+    assert_eq!(app.config.biases.get("diff_on"), Some(120));
+    app.stop_pipeline();
+
+    app.probe_camera_driver(Some("two-models"), Some("serial-a"));
+    assert_eq!(app.config.biases.get("diff_on"), Some(9));
+    assert!(app.config.parameters.is_empty());
+    assert!(app.pixel_scale_calibrated);
+    assert_eq!(app.nm_per_pixel, 100.0);
+
+    // A configuration from a file without a camera applies to the next one.
+    app.config.biases.set("diff_on", 33);
+    app.config_camera = None;
+    app.probe_camera_driver(Some("two-models"), Some("serial-b"));
+    assert_eq!(app.config.biases.get("diff_on"), Some(33));
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
 }

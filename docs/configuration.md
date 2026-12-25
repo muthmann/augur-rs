@@ -112,6 +112,22 @@ Rules:
 
 Use STC to suppress isolated noise bursts. Use Trail to keep the first event after a polarity transition and suppress redundant trailing events.
 
+## `parameters`
+
+Settings that only some cameras have, such as an exposure time. The camera
+plugin defines the names and the allowed values; AugurRS shows them under
+**Camera Settings**. A missing entry means the camera's default. An unknown name
+or a value outside the allowed range is an error.
+
+```toml
+[parameters]
+exposure_us = 4000
+low_power = true
+readout = "fast"
+```
+
+The names above are examples. The EVK4 has no such settings.
+
 ## `global`
 
 The `global` section persists host-owned GUI/runtime settings.

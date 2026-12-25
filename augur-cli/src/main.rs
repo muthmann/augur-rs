@@ -10,7 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use augur_core::{
-    camera::{BiasParameterSpec, BiasReadback, CameraDriverRegistry, CameraStream, OpenedCamera},
+    camera::{
+        BiasParameterSpec, BiasReadback, CameraDriverRegistry, CameraParameterValue, CameraStream,
+        OpenedCamera,
+    },
     config::{CameraConfig, RoiConfig},
     metadata::{RecordingAnnotations, RecordingMetadata},
     pipeline::PipelineOptions,
@@ -140,12 +143,21 @@ enum PluginsCommand {
     List,
     /// List the plugins that `install` can download.
     #[cfg(feature = "self-update")]
-    Available,
+    Available {
+        /// List the plugins of this GitHub repository (link or owner/name).
+        #[arg(long, value_name = "REPOSITORY")]
+        from: Option<String>,
+    },
     /// Download and install plugins by the name `available` shows.
     #[cfg(feature = "self-update")]
     Install {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "from")]
         names: Vec<String>,
+        /// Install from this GitHub repository (link or owner/name). Names can
+        /// be left out if it has a single plugin. Plugins can do anything your
+        /// user account can, so only use repositories you trust.
+        #[arg(long, value_name = "REPOSITORY")]
+        from: Option<String>,
     },
     /// Check configured release feeds for newer plugin versions.
     #[cfg(feature = "self-update")]
@@ -214,7 +226,9 @@ fn plugins_cmd(plugins_dir: Option<PathBuf>, cmd: PluginsCommand) -> Result<()> 
     match cmd {
         PluginsCommand::List => plugins_list(plugins_dir),
         #[cfg(feature = "self-update")]
-        PluginsCommand::Available => {
+        PluginsCommand::Available { from: Some(link) } => repository_plugins_list(&link),
+        #[cfg(feature = "self-update")]
+        PluginsCommand::Available { from: None } => {
             for plugin in augur_update::PLUGIN_CATALOG {
                 println!("{} ({})", plugin.folder(), plugin.name);
                 println!("  {}", plugin.summary);
@@ -223,7 +237,12 @@ fn plugins_cmd(plugins_dir: Option<PathBuf>, cmd: PluginsCommand) -> Result<()> 
             Ok(())
         }
         #[cfg(feature = "self-update")]
-        PluginsCommand::Install { names } => plugins_install(&plugins_dir, &names),
+        PluginsCommand::Install {
+            names,
+            from: Some(link),
+        } => repository_plugins_install(&plugins_dir, &link, &names),
+        #[cfg(feature = "self-update")]
+        PluginsCommand::Install { names, from: None } => plugins_install(&plugins_dir, &names),
         #[cfg(feature = "self-update")]
         PluginsCommand::CheckUpdates => plugins_check_updates(plugins_dir),
         #[cfg(feature = "self-update")]
@@ -309,6 +328,66 @@ fn plugins_install(plugins_dir: &Path, names: &[String]) -> Result<()> {
     if failed {
         anyhow::bail!("one or more plugins were not installed");
     }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn repository_plugins_list(link: &str) -> Result<()> {
+    for plugin in augur_update::find_repository_plugins(link)? {
+        println!("{} ({})", plugin.id, plugin.name);
+        if !plugin.summary.is_empty() {
+            println!("  {}", plugin.summary);
+        }
+        if let Some(version) = plugin.version() {
+            println!("  version: {version}");
+        }
+        if let Some(problem) = plugin.problem() {
+            println!("  not available: {problem}");
+        }
+        println!("  from: {}", plugin.github_repo);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "self-update")]
+fn repository_plugins_install(plugins_dir: &Path, link: &str, names: &[String]) -> Result<()> {
+    let found = augur_update::find_repository_plugins(link)?;
+    let ids = || {
+        let ids: Vec<_> = found.iter().map(|plugin| plugin.id.as_str()).collect();
+        ids.join(", ")
+    };
+    let chosen: Vec<_> = if names.is_empty() {
+        anyhow::ensure!(
+            found.len() == 1,
+            "the repository has several plugins, name the ones to install: {}",
+            ids()
+        );
+        found.iter().collect()
+    } else {
+        names
+            .iter()
+            .map(|name| {
+                found
+                    .iter()
+                    .find(|plugin| {
+                        plugin.id == *name || plugin.id.rsplit('.').next() == Some(name.as_str())
+                    })
+                    .with_context(|| format!("no plugin '{name}' in the repository: {}", ids()))
+            })
+            .collect::<Result<_>>()?
+    };
+
+    let mut failed = false;
+    for plugin in chosen {
+        match augur_update::install_repository_plugin(plugin, plugins_dir) {
+            Ok(version) => println!("{}: installed {version}", plugin.name),
+            Err(error) => {
+                failed = true;
+                eprintln!("{}: not installed: {error}", plugin.name);
+            }
+        }
+    }
+    anyhow::ensure!(!failed, "one or more plugins were not installed");
     Ok(())
 }
 
@@ -592,6 +671,15 @@ fn camera_registry_with_plugins(
         }
         Err(error) => return Err(error),
     };
+    // Without this, a camera plugin that needs a rebuild would simply be missing.
+    for record in manager.records() {
+        if let (true, Some(error)) = (record.provides_camera_source(), record.load_error()) {
+            eprintln!(
+                "warning: camera plugin in {} was not loaded: {error}",
+                record.entry_dir().display()
+            );
+        }
+    }
     #[allow(clippy::arc_with_non_send_sync)]
     // Direct CLI camera access stays on this command thread.
     let manager = Arc::new(Mutex::new(manager));
@@ -738,6 +826,20 @@ fn status(
         cfg.digital_filter.stc_enabled, cfg.digital_filter.trail_enabled
     );
 
+    for spec in &caps.extra_parameters {
+        let value = cfg
+            .parameters
+            .get(&spec.key)
+            .cloned()
+            .unwrap_or_else(|| spec.default_value());
+        let value = match value {
+            CameraParameterValue::Switch(value) => value.to_string(),
+            CameraParameterValue::Integer(value) => value.to_string(),
+            CameraParameterValue::Choice(value) => value,
+        };
+        println!("{}: {value}", spec.key);
+    }
+
     print_sensor_readback(&mut camera);
 
     Ok(())
@@ -826,6 +928,14 @@ fn record(
         camera.descriptor.driver_id
     );
     println!("Recording -> {}", output.display());
+    if cfg.external_triggers.enabled
+        && matches!(&camera.stream, CameraStream::DecodedBatches { .. })
+    {
+        eprintln!(
+            "WARNING: this recording will not contain the trigger edges. Its file format \
+             stores events only."
+        );
+    }
 
     let driver_id = camera.descriptor.driver_id.clone();
     let source_is_virtual = registry
@@ -899,16 +1009,10 @@ fn record(
     if let Some(err) = fatal_error {
         anyhow::bail!("pipeline failed: {err}");
     }
-    if final_stats.recording_may_have_gaps() {
-        eprintln!(
-            "WARNING: the recording path stalled {} time(s) (longest {:.1} ms, total {:.1} ms). \
-             Prolonged stalls can overflow the camera FIFO, so this file may \
-             contain event gaps.",
-            final_stats.raw_pool_starvation_events,
-            final_stats.raw_pool_starvation_max_us as f64 / 1_000.0,
-            final_stats.raw_pool_starvation_us as f64 / 1_000.0,
-        );
-    } else {
+    for warning in final_stats.recording_warnings() {
+        eprintln!("WARNING: {warning}");
+    }
+    if !final_stats.recording_may_have_gaps() {
         println!("No host buffer starvation observed.");
     }
     println!("Stopped.");

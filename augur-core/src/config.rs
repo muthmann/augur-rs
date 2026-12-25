@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CameraError, Result};
+use crate::{camera::CameraParameterValue, CameraError, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraConfig {
@@ -16,6 +16,10 @@ pub struct CameraConfig {
     pub digital_filter: DigitalFilterConfig,
     #[serde(default)]
     pub external_triggers: ExternalTriggerConfig,
+    /// Values of the settings a camera declares beyond the fields above. Keys
+    /// that are missing here keep the camera's default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, CameraParameterValue>,
     #[serde(default)]
     pub global: GlobalSettingsConfig,
 }
@@ -28,6 +32,7 @@ impl Default for CameraConfig {
             pixel_mask: PixelMaskConfig::default(),
             digital_filter: DigitalFilterConfig::default(),
             external_triggers: ExternalTriggerConfig::default(),
+            parameters: BTreeMap::new(),
             global: GlobalSettingsConfig::default(),
         }
     }
@@ -45,6 +50,11 @@ impl CameraConfig {
             RoiConfig::full_frame_for(config.global.sensor_width, config.global.sensor_height);
         for spec in &capabilities.parameters.biases {
             config.biases.set(&spec.key, spec.default_offset);
+        }
+        for spec in &capabilities.extra_parameters {
+            config
+                .parameters
+                .insert(spec.key.clone(), spec.default_value());
         }
         if let Some(ch) = capabilities.trigger_channels.first() {
             config.external_triggers.channel = ch.channel;
@@ -448,15 +458,28 @@ mod tests {
         let mut biases = BiasConfig::default();
         biases.set("diff_on", 12);
         biases.set("custom_threshold", 42);
+        let parameters = BTreeMap::from([
+            (
+                "exposure_us".to_owned(),
+                CameraParameterValue::Integer(4_000),
+            ),
+            ("low_power".to_owned(), CameraParameterValue::Switch(true)),
+            (
+                "readout".to_owned(),
+                CameraParameterValue::Choice("fast".into()),
+            ),
+        ]);
         assert_eq!(biases.get("custom_threshold"), Some(42));
         assert_eq!(biases.entries().get("custom_threshold"), Some(&42));
 
         let cfg = CameraConfig {
             biases,
+            parameters: parameters.clone(),
             ..CameraConfig::default()
         };
         let encoded = toml::to_string_pretty(&cfg).expect("encode config");
         let decoded: CameraConfig = toml::from_str(&encoded).expect("decode config");
+        assert_eq!(decoded.parameters, parameters);
         assert_eq!(decoded.biases.diff_on, 12);
         assert_eq!(decoded.biases.get("custom_threshold"), Some(42));
     }
@@ -464,8 +487,8 @@ mod tests {
     #[test]
     fn camera_config_for_capabilities_seeds_geometry_and_defaults() {
         use crate::camera::{
-            BiasParameterSpec, CameraCapabilities, CameraParameterSchema,
-            DigitalFilterCapabilities, PixelMaskCapabilities, SensorGeometry,
+            BiasParameterSpec, CameraCapabilities, CameraParameterKind, CameraParameterSchema,
+            CameraParameterSpec, DigitalFilterCapabilities, PixelMaskCapabilities, SensorGeometry,
             SensorMonitoringCapabilities, TriggerChannelSpec,
         };
 
@@ -499,12 +522,22 @@ mod tests {
                     ..Default::default()
                 },
             },
+            extra_parameters: vec![CameraParameterSpec {
+                key: "low_power".into(),
+                label: "Low power".into(),
+                description: String::new(),
+                kind: CameraParameterKind::Switch { default: true },
+            }],
         };
 
         let cfg = CameraConfig::for_capabilities(&caps);
         assert_eq!(cfg.global.sensor_width, 346);
         assert_eq!(cfg.global.sensor_height, 260);
         assert_eq!(cfg.global.nm_per_pixel, 18_500.0);
+        assert_eq!(
+            cfg.parameters.get("low_power"),
+            Some(&CameraParameterValue::Switch(true))
+        );
         assert_eq!(
             (cfg.roi.x, cfg.roi.y, cfg.roi.width, cfg.roi.height),
             (0, 0, 346, 260)

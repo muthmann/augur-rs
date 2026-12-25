@@ -1,3 +1,4 @@
+mod camera_selection;
 mod camera_session;
 mod capture_replay;
 mod host_view_dock;
@@ -71,6 +72,8 @@ pub(super) const DOCK_TABS_STORAGE_KEY: &str = "augur_gui.dock_tabs";
 pub(super) const DOCK_ACTIVE_STORAGE_KEY: &str = "augur_gui.dock_active";
 pub(super) const ENABLED_PLUGINS_STORAGE_KEY: &str = "augur_gui.enabled_plugins";
 pub(super) const PLUGIN_PICKER_SEEN_STORAGE_KEY: &str = "augur_gui.plugin_picker_seen";
+pub(super) const KNOWN_PLUGINS_STORAGE_KEY: &str = "augur_gui.known_plugins";
+pub(super) const NEW_PLUGINS_STORAGE_KEY: &str = "augur_gui.new_plugins";
 pub(super) const DOCK_DEFAULTS_SEEDED_STORAGE_KEY: &str = "augur_gui.dock_defaults_seeded";
 pub(super) const DOCK_DEFAULT_HEIGHT: f32 = 220.0;
 pub(super) const DOCK_MIN_HEIGHT: f32 = 120.0;
@@ -232,6 +235,7 @@ pub(super) struct SavedLiveState {
     pub(super) config: CameraConfig,
     pub(super) mask_file: String,
     pub(super) active_driver_id: Option<String>,
+    pub(super) selected_device_id: Option<String>,
     pub(super) active_source_is_virtual: bool,
     pub(super) active_source_decoded_recording: bool,
     pub(super) camera_info: Option<DeviceInfo>,
@@ -479,6 +483,14 @@ pub struct CameraApp {
     pub(super) camera_registry: CameraDriverRegistry,
     pub(super) camera_capabilities: CameraCapabilities,
     pub(super) active_driver_id: Option<String>,
+    /// Device the user picked in the Camera menu. `None` opens the driver's
+    /// first camera.
+    pub(super) selected_device_id: Option<String>,
+    pub(super) camera_devices: camera_selection::CameraDeviceList,
+    /// Camera model `config` belongs to. `None` for a configuration loaded
+    /// from a file that does not name its camera.
+    pub(super) config_camera: Option<camera_selection::CameraModelKey>,
+    pub(super) remembered_camera_settings: Vec<camera_selection::RememberedCameraSettings>,
     /// Provenance captured from the driver and stream that were actually
     /// opened. A catalog refresh must not rewrite an active session's origin.
     pub(super) active_source_is_virtual: bool,
@@ -621,10 +633,20 @@ impl CameraApp {
             .and_then(|s| s.get_string(ENABLED_PLUGINS_STORAGE_KEY))
             .map(|s| s.lines().map(str::to_owned).collect())
             .unwrap_or_default();
-        let plugin_picker_seen = cc
-            .storage
-            .and_then(|s| s.get_string(PLUGIN_PICKER_SEEN_STORAGE_KEY))
-            .is_some_and(|s| s == "true");
+        let stored_ids = |key| -> Option<BTreeSet<String>> {
+            let ids = cc.storage?.get_string(key)?;
+            Some(ids.lines().map(str::to_owned).collect())
+        };
+        let picker_memory = crate::plugin_picker::PickerMemory {
+            // Automated runs count as seen, so no window covers the interface.
+            seen: !automatic_update_check
+                || cc
+                    .storage
+                    .and_then(|s| s.get_string(PLUGIN_PICKER_SEEN_STORAGE_KEY))
+                    .is_some_and(|s| s == "true"),
+            known: stored_ids(KNOWN_PLUGINS_STORAGE_KEY),
+            unseen: stored_ids(NEW_PLUGINS_STORAGE_KEY).unwrap_or_default(),
+        };
 
         let camera_registry = default_camera_registry();
         let camera_capabilities = camera_registry.default_capabilities();
@@ -741,9 +763,18 @@ impl CameraApp {
             mask_y: 0,
             mask_file: String::new(),
             last_error: None,
+            config_camera: camera_registry.default_driver_id().map(|driver_id| {
+                camera_selection::CameraModelKey {
+                    driver_id: driver_id.to_owned(),
+                    model: None,
+                }
+            }),
+            remembered_camera_settings: Vec::new(),
             camera_registry,
             camera_capabilities,
             active_driver_id: None,
+            selected_device_id: None,
+            camera_devices: Default::default(),
             active_source_is_virtual: false,
             active_source_decoded_recording: false,
             camera_info: None,
@@ -778,18 +809,15 @@ impl CameraApp {
             toast_queue: crate::toast::ToastQueue::default(),
             updates: crate::updates::Updates::new(),
             plugin_updates: crate::updates::PluginUpdates::new(),
-            // Automated runs count as seen, so no window covers the interface.
-            plugin_picker: crate::plugin_picker::PluginPicker::new(
-                plugin_picker_seen || !automatic_update_check,
-            ),
+            plugin_picker: crate::plugin_picker::PluginPicker::new(picker_memory),
             plugins_to_enable,
             plugin_rescan_pending: false,
             ui_choices_changed: false,
         };
         // Runs on a background thread, at most once a day, and only if the user
         // has not turned it off. Never blocks startup.
-        if automatic_update_check {
-            app.updates.start_automatic_check();
+        if automatic_update_check && app.updates.start_automatic_check() {
+            app.plugin_picker.look_for_new_plugins(&cc.egui_ctx);
         }
         if !app.investigation_renderer.is_wgpu() {
             app.viewer.investigation.layout = InvestigationLayout::Preview2dOnly;

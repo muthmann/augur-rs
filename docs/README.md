@@ -4,7 +4,7 @@ This repository keeps user-facing documentation separate from deeper technical n
 
 ## User Guides
 
-- [Getting started](./getting-started.md): build the workspace; replay `.raw`, `.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, or optional `.h5` / `.hdf5` files; load camera-source plugins; or connect a Prophesee EVK4 for capture
+- [Getting started](./getting-started.md): build the workspace; replay `.raw`, `.dat`, `.es`, `.aedat4`, `.csv`, `.bin`, `.npy`, or optional `.h5` / `.hdf5` files; load camera-source plugins; or connect a Prophesee EVK4, or another camera through a plugin (beta), for capture
 - [Configuration reference](./configuration.md): TOML structure, field meanings, and hardware-specific limits
 - [CLI usage](./cli.md): `devices`, `status`, `record`, `analyze`, `config`, `plugins` (list/check/update), and application `update` commands with all flags and camera-selection examples
 - [GUI usage](./gui.md): live and plugin-source preview, unified replay, investigation workspace, runtime settings, ABI v7 Plugin Manager workflows, plugin update controls, and Python event ingress

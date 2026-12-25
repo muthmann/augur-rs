@@ -51,10 +51,10 @@ pub mod __private {
         ControlPlugin, EventBatchSink, EventStoreHandle, ExecutionContext, FfiBatchReadStatus,
         FfiEventBatchSink, FfiEventStoreHandle, FfiExecutionContext, FfiOutputCallbacks,
         FfiPluginContext, FfiPluginControlContext, FfiPreviewFrame, FfiSlice, FfiString,
-        HostContext, HostOutput, MonitoringSelectionV1, Plugin, PluginActionRequest,
-        PluginCapabilities, PluginControlContext, PluginControlVTable, PluginDiscontinuity,
-        PluginFrame, PluginInput, PluginServiceRequest, PluginSourceVTable, PluginVTable,
-        PLUGIN_ABI_VERSION,
+        HostContext, HostOutput, MonitoringSelectionV1, PacketReadStatus, Plugin,
+        PluginActionRequest, PluginCapabilities, PluginControlContext, PluginControlVTable,
+        PluginDiscontinuity, PluginFrame, PluginInput, PluginServiceRequest, PluginSourceVTable,
+        PluginVTable, SourceLoss, PLUGIN_ABI_VERSION,
     };
 
     pub struct ExportedPlugin<P> {
@@ -76,6 +76,15 @@ pub mod __private {
     pub struct ExportedSourceSession {
         session: Box<dyn CameraSourceSession>,
         output_bytes: RefCell<Vec<u8>>,
+    }
+
+    impl ExportedSourceSession {
+        pub(crate) fn new(session: Box<dyn CameraSourceSession>) -> Self {
+            Self {
+                session,
+                output_bytes: RefCell::new(Vec::new()),
+            }
+        }
     }
 
     impl<P: Default> ExportedPlugin<P> {
@@ -630,10 +639,7 @@ pub mod __private {
             match cell.plugin.open_source(device_id) {
                 Ok(session) => {
                     unsafe { clear_out_bytes(out_ptr, out_len) };
-                    Box::into_raw(Box::new(ExportedSourceSession {
-                        session,
-                        output_bytes: RefCell::new(Vec::new()),
-                    })) as *mut c_void
+                    Box::into_raw(Box::new(ExportedSourceSession::new(session))) as *mut c_void
                 }
                 Err(err) => {
                     unsafe {
@@ -929,6 +935,91 @@ pub mod __private {
         })
     }
 
+    unsafe extern "C" fn abi_source_read_packet(
+        session: *mut c_void,
+        timeout_ms: u32,
+        buffer: *mut u8,
+        capacity: usize,
+        written: *mut usize,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> FfiBatchReadStatus {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unsafe { clear_out_bytes(out_ptr, out_len) };
+            let Some(written) = (unsafe { written.as_mut() }) else {
+                return FfiBatchReadStatus::Error;
+            };
+            *written = 0;
+            let Some(session) = (unsafe { session_mut(session) }) else {
+                return FfiBatchReadStatus::Error;
+            };
+            let result = if buffer.is_null() {
+                Err("null packet buffer".to_owned())
+            } else {
+                // SAFETY: the host passes an exclusive, initialized buffer of
+                // `capacity` bytes that stays valid for this call.
+                let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+                session.session.read_packet(timeout_ms, buffer)
+            };
+            match result {
+                Ok(PacketReadStatus::Ready(len)) if len > capacity => {
+                    let message =
+                        format!("read_packet reported {len} bytes for a {capacity}-byte buffer");
+                    unsafe {
+                        write_bytes(
+                            &session.output_bytes,
+                            message.into_bytes(),
+                            out_ptr,
+                            out_len,
+                        )
+                    };
+                    FfiBatchReadStatus::Error
+                }
+                Ok(PacketReadStatus::Ready(len)) => {
+                    *written = len;
+                    FfiBatchReadStatus::Ready
+                }
+                Ok(PacketReadStatus::Timeout) => FfiBatchReadStatus::Timeout,
+                Ok(PacketReadStatus::Eof) => FfiBatchReadStatus::Eof,
+                Err(err) => {
+                    unsafe {
+                        write_bytes(&session.output_bytes, err.into_bytes(), out_ptr, out_len)
+                    };
+                    FfiBatchReadStatus::Error
+                }
+            }
+        }))
+        .unwrap_or_else(|_| {
+            unsafe {
+                write_session_error(
+                    session,
+                    b"camera source read_packet panicked",
+                    out_ptr,
+                    out_len,
+                )
+            };
+            FfiBatchReadStatus::Error
+        })
+    }
+
+    unsafe extern "C" fn abi_source_read_loss(session: *mut c_void, out: *mut SourceLoss) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (Some(session), Some(out)) =
+                (unsafe { session_mut(session) }, unsafe { out.as_mut() })
+            else {
+                return false;
+            };
+            match session.session.loss() {
+                Some(loss) => {
+                    *out = loss;
+                    true
+                }
+                None => false,
+            }
+        }))
+        .unwrap_or(false)
+    }
+
     pub const fn build_vtable<P: Plugin>(
         control_vtable: *const PluginControlVTable,
         source_vtable: *const PluginSourceVTable,
@@ -982,6 +1073,8 @@ pub mod __private {
             configure_session: abi_source_configure_session,
             read_batch: abi_source_read_batch,
             read_monitoring: abi_source_read_monitoring,
+            read_packet: abi_source_read_packet,
+            read_loss: abi_source_read_loss,
         }
     }
 
@@ -1068,6 +1161,7 @@ mod tests {
                 erc_enabled: Some(false),
             },
             external_trigger: crate::CameraExternalTriggerV1::default(),
+            parameters: Default::default(),
             global: crate::CameraGlobalSettingsV1 {
                 nm_per_pixel: 1_000.0,
                 pixel_scale_calibrated: false,
@@ -1122,7 +1216,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PluginVTable>(), 184);
         assert_eq!(std::mem::size_of::<PluginControlVTable>(), 32);
         assert_eq!(std::mem::size_of::<FfiPluginControlContext>(), 80);
-        assert_eq!(std::mem::size_of::<crate::PluginSourceVTable>(), 88);
+        assert_eq!(std::mem::size_of::<crate::PluginSourceVTable>(), 104);
         assert_eq!(std::mem::size_of::<crate::FfiEventBatchSink>(), 16);
         assert_eq!(std::mem::size_of::<crate::FfiBatchReadStatus>(), 4);
         assert_eq!(std::mem::size_of::<EventStoreFrameAtFn>(), 8);
@@ -1141,6 +1235,17 @@ mod tests {
         assert_eq!(std::mem::size_of::<crate::ExecutionMode>(), 4);
         assert_eq!(std::mem::size_of::<crate::FfiExecutionContext>(), 32);
         assert_eq!(PLUGIN_ABI_VERSION, 7);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn plugins_without_a_camera_source_keep_loading_after_source_changes() {
+        // ABI v7 as released with 3.0.0. A change here locks out every installed
+        // plugin and needs a new `PLUGIN_ABI_VERSION`. `PluginSourceVTable` may
+        // grow without one: only camera plugins carry it, and the host checks
+        // its size on its own.
+        assert_eq!(std::mem::size_of::<PluginVTable>(), 184);
+        assert_eq!(std::mem::size_of::<PluginControlVTable>(), 32);
     }
 
     #[test]

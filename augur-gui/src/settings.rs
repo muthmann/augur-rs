@@ -1,5 +1,5 @@
 use augur_core::{
-    camera::CameraCapabilities,
+    camera::{CameraCapabilities, CameraParameterKind, CameraParameterSpec, CameraParameterValue},
     config::{CameraConfig, RoiConfig},
     pipeline::{PipelineStatsSnapshot, SensorMonitoringSnapshot},
 };
@@ -45,6 +45,7 @@ pub fn draw_settings(
     sensor_width: u16,
     sensor_height: u16,
     pipeline_stats: Option<PipelineStatsSnapshot>,
+    recording_stores_triggers: bool,
     sensor_monitoring: Option<&SensorMonitoringSnapshot>,
     read_only: bool,
 ) -> bool {
@@ -107,6 +108,26 @@ pub fn draw_settings(
                             .on_hover_text(DEAD_TIME_TOOLTIP);
                         }
                     }
+                }
+            },
+        );
+    }
+
+    if !capabilities.extra_parameters.is_empty() {
+        if drew_section {
+            ui.separator();
+        }
+        drew_section = true;
+        section(
+            ui,
+            "settings_camera_parameters",
+            "Camera Settings",
+            true,
+            None,
+            read_only,
+            |ui| {
+                for spec in &capabilities.extra_parameters {
+                    changed |= camera_parameter(ui, cfg, spec);
                 }
             },
         );
@@ -374,6 +395,16 @@ pub fn draw_settings(
                     }
                 }
 
+                if !recording_stores_triggers && !capabilities.trigger_channels.is_empty() {
+                    ui.small(
+                        egui::RichText::new(
+                            "Recordings of this camera do not contain trigger edges. \
+                             The file format stores events only.",
+                        )
+                        .color(ui.visuals().warn_fg_color),
+                    );
+                }
+
                 // Live decode-level edge counter. Counts every decoded edge (rising
                 // and falling) before frame windowing and the rising-only filter
                 // plugins apply, so a stuck-at-zero count points upstream (wiring,
@@ -475,6 +506,57 @@ pub fn draw_settings(
     changed
 }
 
+/// Control for one camera-specific setting. Returns whether the user changed it.
+fn camera_parameter(ui: &mut egui::Ui, cfg: &mut CameraConfig, spec: &CameraParameterSpec) -> bool {
+    let value = cfg
+        .parameters
+        .entry(spec.key.clone())
+        .or_insert_with(|| spec.default_value());
+    // A file written for another camera may hold a value of the wrong type.
+    if std::mem::discriminant(value) != std::mem::discriminant(&spec.default_value()) {
+        *value = spec.default_value();
+    }
+    match (&spec.kind, value) {
+        (CameraParameterKind::Switch { .. }, CameraParameterValue::Switch(value)) => ui
+            .checkbox(value, &spec.label)
+            .on_hover_text(&spec.description)
+            .changed(),
+        (
+            CameraParameterKind::Integer { min, max, unit, .. },
+            CameraParameterValue::Integer(value),
+        ) => {
+            crate::theme::field_label(ui, &spec.label, unit.as_deref());
+            // Exposure times and rates span several orders of magnitude.
+            let logarithmic = *min >= 0 && *max / (*min).max(1) >= 1_000;
+            ui.add(egui::Slider::new(value, *min..=*max).logarithmic(logarithmic))
+                .on_hover_text(&spec.description)
+                .changed()
+        }
+        (CameraParameterKind::Choice { options, .. }, CameraParameterValue::Choice(value)) => {
+            crate::theme::field_label(ui, &spec.label, None);
+            let selected = options
+                .iter()
+                .find(|option| option.value == *value)
+                .map_or(value.as_str(), |option| option.label.as_str())
+                .to_owned();
+            let mut changed = false;
+            egui::ComboBox::from_id_salt(("camera_parameter", &spec.key))
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for option in options {
+                        changed |= ui
+                            .selectable_value(value, option.value.clone(), &option.label)
+                            .changed();
+                    }
+                })
+                .response
+                .on_hover_text(&spec.description);
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// Two-column sensor row: label left, measured value right-aligned. Hovering
 /// anywhere on the row explains what the sensor actually measured.
 fn readout_row(ui: &mut egui::Ui, label: &str, value: &str) -> egui::Response {
@@ -570,6 +652,118 @@ pub(crate) fn format_measurement(value: f32, unit: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn panel_text(
+        capabilities: &CameraCapabilities,
+        cfg: &mut CameraConfig,
+        recording_stores_triggers: bool,
+    ) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        // Sections fade in, so the first frames may not show their content.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 2_000.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                draw_settings(
+                    ui,
+                    cfg,
+                    capabilities,
+                    &mut 0,
+                    &mut 0,
+                    &mut String::new(),
+                    64,
+                    48,
+                    None,
+                    recording_stores_triggers,
+                    None,
+                    false,
+                );
+            });
+            text.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut text);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn camera_specific_settings_are_drawn_from_their_declaration() {
+        use augur_core::camera::{CameraParameterOption, SensorGeometry};
+
+        let spec = |key: &str, label: &str, kind| CameraParameterSpec {
+            key: key.into(),
+            label: label.into(),
+            description: String::new(),
+            kind,
+        };
+        let capabilities = CameraCapabilities {
+            extra_parameters: vec![
+                spec(
+                    "exposure_us",
+                    "Exposure",
+                    CameraParameterKind::Integer {
+                        min: 1,
+                        max: 1_000_000,
+                        default: 4_000,
+                        unit: Some("µs".into()),
+                    },
+                ),
+                spec(
+                    "low_power",
+                    "Low power",
+                    CameraParameterKind::Switch { default: true },
+                ),
+                spec(
+                    "readout",
+                    "Readout",
+                    CameraParameterKind::Choice {
+                        options: vec![CameraParameterOption {
+                            value: "fast".into(),
+                            label: "Fast mode".into(),
+                        }],
+                        default: "fast".into(),
+                    },
+                ),
+            ],
+            ..CameraCapabilities::generic_unknown(SensorGeometry::new(64, 48))
+        };
+        let mut cfg = CameraConfig::default();
+        // Wrong type, as in a file written for another camera.
+        cfg.parameters
+            .insert("low_power".into(), CameraParameterValue::Integer(3));
+
+        let text = panel_text(&capabilities, &mut cfg, true);
+        for expected in ["Camera Settings", "Exposure", "Low power", "Fast mode"] {
+            assert!(text.contains(expected), "'{expected}' missing in:\n{text}");
+        }
+        for spec in &capabilities.extra_parameters {
+            assert_eq!(cfg.parameters.get(&spec.key), Some(&spec.default_value()));
+        }
+
+        let text = panel_text(
+            &CameraCapabilities::generic_unknown(SensorGeometry::new(64, 48)),
+            &mut cfg,
+            true,
+        );
+        assert!(!text.contains("Camera Settings"), "{text}");
+    }
 
     #[test]
     fn measurement_precision_shrinks_with_magnitude() {

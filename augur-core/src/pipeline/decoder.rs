@@ -91,6 +91,12 @@ pub trait EventBatchReader: Send {
             .map(|values| selection.filter(values))
     }
 
+    /// Transport packets the driver knows it lost since the source was opened,
+    /// or `None` when it keeps no such count.
+    fn dropped_packets(&mut self) -> Option<u64> {
+        None
+    }
+
     /// Fill `out` with the next decoded batch. Returns `Ok(false)` at EOF, or
     /// `Err(CameraError::Timeout(_))` when paused/idle so the worker polls stop.
     fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool>;
@@ -118,6 +124,10 @@ impl EventBatchReader for Box<dyn EventBatchReader> {
         selection: SensorMonitoringSelection,
     ) -> Result<SensorMonitoring> {
         (**self).read_monitoring_selected(selection)
+    }
+
+    fn dropped_packets(&mut self) -> Option<u64> {
+        (**self).dropped_packets()
     }
 
     fn read_batch(&mut self, out: &mut EventBatch) -> Result<bool> {

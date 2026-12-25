@@ -14,7 +14,7 @@ use crossbeam_channel::{
 };
 
 use super::{
-    stats::PipelineStatsInner,
+    stats::{record_source_loss, PipelineStatsInner, SourceLossPoll},
     telemetry::{record_applied_configuration, SensorMonitoringState},
     CameraSettingsUpdate, BUF_SIZE,
 };
@@ -90,6 +90,11 @@ pub(super) trait StreamWorker: Send {
     /// Drains data the reader already received once the loop has stopped.
     /// See [`PacketStreamReader::take_buffered_packet`].
     fn take_buffered_packet(&mut self, buf: &mut [u8]) -> Result<usize>;
+    /// The driver's loss count when this worker owns the camera. In split mode
+    /// the control thread reports it instead.
+    fn dropped_packets(&mut self) -> Option<u64> {
+        None
+    }
     fn finish(&mut self) -> std::result::Result<(), String>;
 }
 
@@ -150,6 +155,10 @@ impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
 
     fn take_buffered_packet(&mut self, _buf: &mut [u8]) -> Result<usize> {
         Ok(0)
+    }
+
+    fn dropped_packets(&mut self) -> Option<u64> {
+        self.camera.dropped_packets()
     }
 
     fn finish(&mut self) -> std::result::Result<(), String> {
@@ -289,8 +298,12 @@ pub(super) fn run_stream_loop(
     preview_tx: &Sender<PreviewChunk>,
     disk_tx: Option<&Sender<DiskChunk>>,
 ) {
+    let mut loss_poll = SourceLossPoll::new();
     while !stop.load(Ordering::Relaxed) {
         worker.poll_control(error_tx);
+        if loss_poll.is_due() {
+            record_source_loss(stats, worker.dropped_packets());
+        }
 
         let mut buf = match acquire_raw_buffer(worker, stop, stats, pool_rx) {
             RawBufferWait::Buffer(buf) => buf,
@@ -325,8 +338,6 @@ pub(super) fn run_stream_loop(
             let now = Instant::now();
             s.record_packet(now, len as u64, 0);
         }
-        // PacketStreamCamera does not currently expose upstream overflow counters.
-        // Surface them here once the transport API makes them available.
 
         if !preview_tx.is_full() {
             match preview_pool_rx.try_recv() {

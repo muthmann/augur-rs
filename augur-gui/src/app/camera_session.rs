@@ -170,6 +170,7 @@ pub(super) fn camera_configuration_snapshot(
             enabled: config.external_triggers.enabled,
             channel: config.external_triggers.channel,
         },
+        parameters: augur_runtime::camera_parameters_to_api(&config.parameters),
         global: CameraGlobalSettingsV1 {
             nm_per_pixel: config.global.nm_per_pixel,
             pixel_scale_calibrated: config.global.pixel_scale_calibrated,
@@ -256,6 +257,7 @@ pub(super) fn camera_config_from_snapshot(
             enabled: snapshot.external_trigger.enabled,
             channel: snapshot.external_trigger.channel,
         },
+        parameters: augur_runtime::camera_parameters_from_api(&snapshot.parameters),
         global: GlobalSettingsConfig {
             nm_per_pixel: snapshot.global.nm_per_pixel,
             pixel_scale_calibrated: snapshot.global.pixel_scale_calibrated,
@@ -1047,7 +1049,7 @@ impl CameraApp {
                 )
             }
             CameraConfigurationSourceV1::Snapshot { snapshot } => {
-                let config = match camera_config_from_snapshot(&snapshot) {
+                let mut config = match camera_config_from_snapshot(&snapshot) {
                     Ok(config) => config,
                     Err(error) => {
                         self.reject_plugin_host_command(
@@ -1059,6 +1061,18 @@ impl CameraApp {
                         return;
                     }
                 };
+                // A plugin built before camera-specific settings existed drops
+                // them from the snapshot. Keep their current values instead of
+                // letting the camera fall back to its defaults unnoticed.
+                for spec in &self.camera_capabilities.extra_parameters {
+                    if !config.parameters.contains_key(&spec.key) {
+                        let current = self.config.parameters.get(&spec.key).cloned();
+                        config.parameters.insert(
+                            spec.key.clone(),
+                            current.unwrap_or_else(|| spec.default_value()),
+                        );
+                    }
+                }
                 (config, "inline_snapshot", None, None)
             }
         };

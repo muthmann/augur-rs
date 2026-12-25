@@ -87,9 +87,9 @@ mod tests {
         CameraSourcePlugin, CameraSourceSession, ControlPlugin, EventBatchSink, EventStoreHandle,
         ExecutionContext, ExecutionMode, FfiBatchReadStatus, FfiCdEvent, FfiEventBatchSink,
         FfiExecutionContext, FfiExternalTriggerEvent, FfiPluginControlContext, FfiSlice, FfiString,
-        HostContext, HostOutput, MonitoringSelectionV1, Plugin, PluginActionRequest,
-        PluginControlContext, PluginFrame, PluginInput, PluginServiceOutcome, PluginServiceReply,
-        PluginServiceRequest, SensorMonitoringV1,
+        HostContext, HostOutput, MonitoringSelectionV1, PacketReadStatus, Plugin,
+        PluginActionRequest, PluginControlContext, PluginFrame, PluginInput, PluginServiceOutcome,
+        PluginServiceReply, PluginServiceRequest, SensorMonitoringV1, SourceLoss,
     };
 
     #[derive(Default)]
@@ -401,6 +401,7 @@ mod tests {
                 erc_enabled: Some(false),
             },
             external_trigger: crate::CameraExternalTriggerV1::default(),
+            parameters: Default::default(),
             global: crate::CameraGlobalSettingsV1 {
                 nm_per_pixel: 4_860.0,
                 pixel_scale_calibrated: true,
@@ -622,6 +623,98 @@ mod tests {
             unsafe { &*instance.cast::<crate::__private::ExportedPlugin<ServiceCallProbe>>() };
         assert_eq!(exported.plugin.calls, 0);
         unsafe { (vt.destroy)(instance) };
+    }
+
+    struct PacketSession(u8);
+
+    impl CameraSourceSession for PacketSession {
+        fn read_packet(
+            &mut self,
+            _timeout_ms: u32,
+            buffer: &mut [u8],
+        ) -> Result<PacketReadStatus, String> {
+            self.0 += 1;
+            match self.0 {
+                1 => {
+                    buffer[..2].copy_from_slice(&[7, 8]);
+                    Ok(PacketReadStatus::Ready(2))
+                }
+                2 => Ok(PacketReadStatus::Timeout),
+                3 => Ok(PacketReadStatus::Ready(buffer.len() + 1)),
+                4 => Err("cable pulled".into()),
+                5 => Ok(PacketReadStatus::Eof),
+                _ => panic!("packet panic"),
+            }
+        }
+
+        fn loss(&mut self) -> Option<SourceLoss> {
+            Some(SourceLoss { dropped_packets: 9 })
+        }
+    }
+
+    #[test]
+    fn source_vtable_reads_packets_into_the_host_buffer_and_reports_loss() {
+        let source_vt = build_source_vtable::<DummyCombinedPlugin>();
+        let open = |session: Box<dyn CameraSourceSession>| -> *mut c_void {
+            Box::into_raw(Box::new(crate::__private::ExportedSourceSession::new(
+                session,
+            )))
+            .cast()
+        };
+        let read = |session: *mut c_void, buffer: &mut [u8]| {
+            let mut written = usize::MAX;
+            let (mut err_ptr, mut err_len) = (std::ptr::null(), 0);
+            let status = unsafe {
+                (source_vt.read_packet)(
+                    session,
+                    25,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut written,
+                    &mut err_ptr,
+                    &mut err_len,
+                )
+            };
+            let error = if err_len == 0 {
+                String::new()
+            } else {
+                String::from_utf8(unsafe { std::slice::from_raw_parts(err_ptr, err_len) }.to_vec())
+                    .unwrap()
+            };
+            (status, written, error)
+        };
+
+        let session = open(Box::new(PacketSession(0)));
+        let mut buffer = [0_u8; 4];
+        assert_eq!(
+            read(session, &mut buffer),
+            (FfiBatchReadStatus::Ready, 2, String::new())
+        );
+        assert_eq!(buffer, [7, 8, 0, 0]);
+        assert_eq!(read(session, &mut buffer).0, FfiBatchReadStatus::Timeout);
+        let (status, written, error) = read(session, &mut buffer);
+        assert_eq!((status, written), (FfiBatchReadStatus::Error, 0));
+        assert!(error.contains("5 bytes for a 4-byte buffer"), "{error}");
+        assert_eq!(
+            read(session, &mut buffer),
+            (FfiBatchReadStatus::Error, 0, "cable pulled".into())
+        );
+        assert_eq!(read(session, &mut buffer).0, FfiBatchReadStatus::Eof);
+        let (status, _, error) = read(session, &mut buffer);
+        assert_eq!(status, FfiBatchReadStatus::Error);
+        assert!(error.contains("panicked"), "{error}");
+        let mut loss = SourceLoss::default();
+        assert!(unsafe { (source_vt.read_loss)(session, &mut loss) });
+        assert_eq!(loss.dropped_packets, 9);
+        unsafe { (source_vt.destroy_session)(session) };
+
+        // A session that delivers decoded events has neither.
+        let session = open(Box::<DummySourceSession>::default());
+        let (status, _, error) = read(session, &mut buffer);
+        assert_eq!(status, FfiBatchReadStatus::Error);
+        assert!(error.contains("does not deliver raw packets"), "{error}");
+        assert!(!unsafe { (source_vt.read_loss)(session, &mut loss) });
+        unsafe { (source_vt.destroy_session)(session) };
     }
 
     #[test]

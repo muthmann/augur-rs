@@ -65,6 +65,12 @@ pub struct PipelineStatsSnapshot {
     /// Packets recovered from the reader after the stream loop stopped, i.e.
     /// data the device had already handed to the host at stop time.
     pub stop_drain_packets: u64,
+    /// Packets the camera driver reports as lost before the host read them.
+    /// `None` when the driver keeps no count, which is not the same as zero.
+    pub source_packets_dropped: Option<u64>,
+    /// Trigger edges that reached the host during a decoded recording but are
+    /// missing from the file, because its format stores no triggers.
+    pub triggers_not_recorded: u64,
 }
 
 impl PipelineStatsSnapshot {
@@ -81,10 +87,39 @@ impl PipelineStatsSnapshot {
         self.disk_write_timing_samples = samples.len();
     }
 
-    /// Whether the recording path ever failed to accept data. Any nonzero
-    /// value means the recording may have a gap.
+    /// Whether the recording path ever failed to accept data, or the camera
+    /// driver lost packets before that. Either means a possible gap.
     pub fn recording_may_have_gaps(&self) -> bool {
-        self.raw_pool_starvation_events > 0
+        self.raw_pool_starvation_events > 0 || self.source_packets_dropped.unwrap_or(0) > 0
+    }
+
+    /// One sentence for each reason why the recording may lack data. Empty when
+    /// nothing was observed.
+    pub fn recording_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.raw_pool_starvation_events > 0 {
+            warnings.push(format!(
+                "Recording path stalled {} time(s) (longest {:.1} ms, total {:.1} ms). \
+                 The camera buffer may have overflowed, so the recording may have event gaps.",
+                self.raw_pool_starvation_events,
+                self.raw_pool_starvation_max_us as f64 / 1_000.0,
+                self.raw_pool_starvation_us as f64 / 1_000.0,
+            ));
+        }
+        if let Some(dropped @ 1..) = self.source_packets_dropped {
+            warnings.push(format!(
+                "The camera driver lost {dropped} packet(s) before the host could read them. \
+                 The recording has event gaps."
+            ));
+        }
+        if self.triggers_not_recorded > 0 {
+            warnings.push(format!(
+                "{} trigger edge(s) are missing from the recording because its file format \
+                 stores events only.",
+                self.triggers_not_recorded
+            ));
+        }
+        warnings
     }
 
     pub fn preview_decode_avg_ms(self) -> f64 {
@@ -145,6 +180,8 @@ pub(super) struct PipelineStatsInner {
     pub(super) raw_pool_starvation_us: u64,
     pub(super) raw_pool_starvation_max_us: u64,
     pub(super) stop_drain_packets: u64,
+    pub(super) source_packets_dropped: Option<u64>,
+    pub(super) triggers_not_recorded: u64,
     pub(super) recent_samples: VecDeque<PipelineStatsSample>,
 }
 
@@ -184,6 +221,8 @@ impl PipelineStatsInner {
             raw_pool_starvation_us: 0,
             raw_pool_starvation_max_us: 0,
             stop_drain_packets: 0,
+            source_packets_dropped: None,
+            triggers_not_recorded: 0,
             recent_samples: VecDeque::new(),
         }
     }
@@ -197,6 +236,10 @@ impl PipelineStatsInner {
 
     pub(super) fn record_dropped_triggers(&mut self, count: usize) {
         self.triggers_dropped += count as u64;
+    }
+
+    pub(super) fn record_triggers_not_recorded(&mut self, count: usize) {
+        self.triggers_not_recorded = self.triggers_not_recorded.saturating_add(count as u64);
     }
 
     pub(super) fn record_packet(&mut self, now: Instant, bytes: u64, events: u64) {
@@ -285,6 +328,8 @@ impl PipelineStatsInner {
             raw_pool_starvation_us: self.raw_pool_starvation_us,
             raw_pool_starvation_max_us: self.raw_pool_starvation_max_us,
             stop_drain_packets: self.stop_drain_packets,
+            source_packets_dropped: self.source_packets_dropped,
+            triggers_not_recorded: self.triggers_not_recorded,
         }
     }
 
@@ -383,6 +428,41 @@ impl PipelineStatsInner {
         self.preview_frame_send_us = self
             .preview_frame_send_us
             .saturating_add(duration.as_micros() as u64);
+    }
+}
+
+/// Stores the driver's running loss count. A driver without a count leaves the
+/// field unset instead of claiming zero losses.
+pub(super) fn record_source_loss(stats: &Mutex<PipelineStatsInner>, dropped_packets: Option<u64>) {
+    let Some(dropped_packets) = dropped_packets else {
+        return;
+    };
+    if let Ok(mut stats) = stats.lock() {
+        stats.source_packets_dropped = Some(
+            stats
+                .source_packets_dropped
+                .unwrap_or(0)
+                .max(dropped_packets),
+        );
+    }
+}
+
+/// Limits how often a pipeline thread asks the driver for its loss count.
+pub(super) struct SourceLossPoll(Instant);
+
+impl SourceLossPoll {
+    const INTERVAL: Duration = Duration::from_millis(250);
+
+    pub(super) fn new() -> Self {
+        Self(Instant::now())
+    }
+
+    pub(super) fn is_due(&mut self) -> bool {
+        let due = self.0.elapsed() >= Self::INTERVAL;
+        if due {
+            self.0 = Instant::now();
+        }
+        due
     }
 }
 

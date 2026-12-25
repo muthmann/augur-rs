@@ -53,7 +53,7 @@ The main safe authoring types exported by `augur-plugin-api` are:
 - `Plugin`, `PluginFrame`, `HostOutput`, `HostContext`, and `EventStoreHandle`;
 - `export_plugin!` for ordinary analysis/vision plugins;
 - `ControlPlugin`, `PluginControlContext`, and `export_control_plugin!` for the optional control plane;
-- `CameraSourcePlugin`, `CameraSourceSession`, and `export_plugin!(Type, source)` for optional decoded camera/event sources;
+- `CameraSourcePlugin`, `CameraSourceSession`, and `export_plugin!(Type, source)` for optional cameras, with raw or decoded streams;
 - `PluginInput`, `PluginStateKind`, `PluginCapabilities`, and `PluginDiscontinuity`;
 - `ExecutionContext` and `ExecutionMode`;
 - `SettingsSchema`, `SettingItem`, `SettingKind`, and `StatusEntry`;
@@ -194,9 +194,9 @@ This attaches a `PluginControlVTable` containing `process_control`, `handle_serv
 
 ## Optional Camera Source Extension
 
-Implement `CameraSourcePlugin` and export with `augur_plugin_api::export_plugin!(Type, source)` (add `control` as well when both extensions are needed). The source descriptor identifies the generic driver, capabilities describe geometry and optional controls, and each opened `CameraSourceSession` yields decoded CD and external-trigger batches through its call-scoped sink. Sessions are `Send`, self-contained, and support configuration and selective monitoring through the same versioned API types used by the control plane.
+Implement `CameraSourcePlugin` and export with `augur_plugin_api::export_plugin!(Type, source)` (add `control` as well when both extensions are needed). The source descriptor identifies the generic driver, capabilities describe geometry and optional controls, and each opened `CameraSourceSession` delivers either decoded events or raw camera packets. [Camera Plugins](./camera-plugins.md) describes both, together with loss counts and camera-specific settings. Sessions are `Send`, self-contained, and support configuration and selective monitoring through the same versioned API types used by the control plane.
 
-The runtime validates every source callback, opens sources on the worker-owned plugin instance for the GUI bridge or under the manager mutex for direct CLI use, and adapts sessions to `augur-core`'s `EventBatchReader`. Analysis-pass enablement is independent: any loaded source plugin may provide a camera stream. Open sessions retain their dynamic library and prevent unload, reload, and rescan until the reader is dropped. The GUI lists loaded sources in the Camera menu alongside built-in drivers; CLI `devices`, `status`, and `record` discover them from the default plugin directory or an explicit `--plugins-dir`. Decoded sources record to `.es` by default or `.dat` when explicitly selected.
+The runtime validates every source callback, opens sources on the worker-owned plugin instance for the GUI bridge or under the manager mutex for direct CLI use, and adapts sessions to `augur-core`'s `EventBatchReader` or, for raw streams, `PacketStreamCamera`. Analysis-pass enablement is independent: any loaded source plugin may provide a camera stream. Open sessions retain their dynamic library and prevent unload, reload, and rescan until the reader is dropped. The GUI lists loaded sources in the Camera menu alongside built-in drivers; CLI `devices`, `status`, and `record` discover them from the default plugin directory or an explicit `--plugins-dir`. Decoded sources record to `.es` by default or `.dat` when explicitly selected; raw EVT 3.0 sources record to `.raw`.
 
 ## Lifecycle And State
 
@@ -211,7 +211,7 @@ Do not retain host borrows or cache `EventStoreHandle` frame ranges across `proc
 | `augur-plugin-api/src/ffi.rs` | ABI v7 constant, C layouts, `MarkerShape`, and `PluginVTable` |
 | `augur-plugin-api/src/helpers.rs` | `Plugin`, `HostOutput`, `HostContext`, and execution wrappers |
 | `augur-plugin-api/src/control.rs` | `ControlPlugin`, `PluginControlVTable`, services, snapshots, and host commands |
-| `augur-plugin-api/src/source.rs` | `CameraSourcePlugin`, source sessions, and decoded batch FFI |
+| `augur-plugin-api/src/source.rs` | `CameraSourcePlugin`, source sessions, stream formats, and the camera FFI |
 | `augur-plugin-api/src/context/` | stream metadata, host-view descriptors, and dataset types |
 | `augur-plugin-api/src/dataset_codec.rs` | `AGD1` binary dataset framing and JSON fallback decoding |
 | `augur-plugin-api/src/macros.rs` | `export_plugin!` and `export_control_plugin!` |

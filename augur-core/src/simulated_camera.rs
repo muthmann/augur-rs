@@ -76,6 +76,7 @@ impl CameraDriver for SimulatedCameraDriver {
                 ],
                 digital_filters: DigitalFilterCapabilities::default(),
             },
+            extra_parameters: Vec::new(),
         }
     }
 
