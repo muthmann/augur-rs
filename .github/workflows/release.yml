@@ -36,6 +36,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings # see ci.yml
 
 jobs:
   macos:
@@ -48,9 +49,11 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           target: aarch64-apple-darwin,x86_64-apple-darwin
+          build-warnings: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build DMG and CLI archive
         run: bash resources/packaging/macos/build-dmg.sh --out dist
@@ -82,7 +85,10 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install system dependencies
         run: bash .github/scripts/install-linux-deps.sh
@@ -112,7 +118,10 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build installer and portable archive
         shell: pwsh
