@@ -2026,6 +2026,56 @@ fn replay_history_step_target_stays_within_cached_frames() {
 }
 
 #[test]
+fn stepping_through_shown_images_computes_the_plugin_results_again() {
+    let (mut app, directory) = camera_app_for_test();
+    app.mode = AppMode::Replaying;
+    app.replay_paused = true;
+    for start in [0, 50, 100] {
+        let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
+            width: 4,
+            height: 4,
+            pixels: vec![0; 16],
+            pixels_on: vec![0; 16],
+            pixels_off: vec![0; 16],
+            cached_total_histogram: vec![0; 1],
+            cached_signed_histogram: vec![0; 1],
+            on_count: 0,
+            off_count: 0,
+            events: Some(Vec::new()),
+            event_range: None,
+            event_source: None,
+            external_triggers: Vec::new(),
+            window_start_us: start,
+            window_end_us: start + 50,
+        };
+        app.record_replay_frame_snapshot(&frame);
+        app.latest_frame = Some(frame);
+    }
+    let ctx = egui::Context::default();
+
+    // Results that are still on their way belong to the image left behind.
+    let before = app.current_analysis_epoch();
+    app.step_replay(&ctx, -1);
+    assert_eq!(app.latest_frame.as_ref().unwrap().window_start_us, 50);
+    assert!(app.current_analysis_epoch() > before);
+
+    // The results of an analysis run cover the whole recording and stay.
+    app.runtime_snapshot_source = Some(RuntimeSnapshotSource::Run(1));
+    let before = app.current_analysis_epoch();
+    app.step_replay(&ctx, -1);
+    assert_eq!(app.latest_frame.as_ref().unwrap().window_start_us, 0);
+    assert_eq!(app.current_analysis_epoch(), before);
+    assert_eq!(
+        app.runtime_snapshot_source,
+        Some(RuntimeSnapshotSource::Run(1))
+    );
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn replay_snapshot_keeps_upstream_events_without_inline_cache() {
     let events = vec![CdEvent {
         x: 2,

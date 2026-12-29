@@ -964,6 +964,7 @@ impl CameraApp {
             self.latest_frame.clone(),
         );
         data.texture = self.texture.clone();
+        data.plugin_pictures = self.plugin_pictures.clone();
         data.time_surface_hover_value = popup_time_surface_hover_value;
         data.overlays = self.analysis_output.overlays.clone();
         data.camera_info = self.camera_info.clone();
@@ -1103,7 +1104,9 @@ impl CameraApp {
             for dataset in &datasets {
                 let schema = match &dataset.descriptor.kind {
                     HostDatasetKind::TableV1(schema) => Some(schema),
-                    HostDatasetKind::Image2dV1 | HostDatasetKind::Series1dV1 => None,
+                    HostDatasetKind::Image2dV1
+                    | HostDatasetKind::Series1dV1
+                    | HostDatasetKind::RgbImage2dV1 => None,
                 };
                 viewer
                     .investigation

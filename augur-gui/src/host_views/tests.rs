@@ -420,3 +420,58 @@ fn reset_provider_for_dataset_targets_only_the_resolved_owner() {
 
     assert_eq!(runtime_calls, vec![2]);
 }
+
+fn preview_view(kind: HostDatasetKind) -> super::ResolvedHostViewRegistry {
+    resolve_host_view_registry([contribution(
+        HostViewProviderKey::Runtime(0),
+        "Provider",
+        HostDatasetDescriptor {
+            id: "dataset.picture".into(),
+            title: "Picture".into(),
+            kind,
+            empty_message: "No image".into(),
+            display: None,
+            relations: Vec::new(),
+        },
+        HostViewDescriptor {
+            id: "view.picture".into(),
+            title: "Picture".into(),
+            dataset_id: "dataset.picture".into(),
+            placement: HostViewPlacement::Preview,
+            kind: HostViewKind::ImageWindow,
+        },
+    )])
+}
+
+#[test]
+fn an_rgb_image_can_be_the_main_preview_and_still_opens_as_a_window() {
+    let resolved = preview_view(HostDatasetKind::RgbImage2dV1);
+    assert_eq!(resolved.preview_views().count(), 1);
+    assert_eq!(resolved.window_views().count(), 1);
+    assert!(resolved.warnings().is_empty());
+}
+
+#[test]
+fn a_scalar_image_offered_as_the_main_preview_stays_a_window() {
+    let resolved = preview_view(HostDatasetKind::Image2dV1);
+    assert_eq!(resolved.preview_views().count(), 0);
+    assert_eq!(resolved.window_views().count(), 1);
+    assert!(resolved.warnings()[0].contains("needs an RGB image"));
+}
+
+#[test]
+fn rgb_pixels_reach_the_texture_unchanged() {
+    let rgb = augur_plugin_api::RgbImage2dV1::new(2, 1, vec![10, 20, 30, 200, 100, 0]).unwrap();
+    let ctx = egui::Context::default();
+    let mut state = super::Image2dViewState::default();
+    state
+        .render_if_needed(&ctx, Some(super::ImageDatasetRef::Rgb(&rgb)), 1)
+        .unwrap();
+    assert_eq!(
+        state.image().unwrap().pixels,
+        vec![
+            egui::Color32::from_rgb(10, 20, 30),
+            egui::Color32::from_rgb(200, 100, 0)
+        ]
+    );
+}

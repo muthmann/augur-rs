@@ -1,12 +1,13 @@
 use crate::{
-    Image2dV1, Series1dLine, Series1dPoint, Series1dV1, TableColumnData, TableColumnValues,
-    TableDatasetV1,
+    Image2dV1, RgbImage2dV1, Series1dLine, Series1dPoint, Series1dV1, TableColumnData,
+    TableColumnValues, TableDatasetV1,
 };
 
 pub const DATASET_BINARY_MAGIC: &[u8; 4] = b"AGD1";
 const KIND_IMAGE2D_F32: u8 = 1;
 const KIND_TABLE_COLUMNAR: u8 = 2;
 const KIND_SERIES1D_F64: u8 = 3;
+const KIND_IMAGE2D_RGB8: u8 = 4;
 
 const COL_U64: u8 = 1;
 const COL_I64: u8 = 2;
@@ -68,6 +69,49 @@ pub fn decode_image2d(bytes: &[u8]) -> Result<Image2dV1, String> {
         pixels.push(reader.read_f32_le()?);
     }
     Image2dV1::new(width, height, pixels)
+}
+
+/// Layout after the magic and kind byte: `width: u32`, `height: u32`,
+/// `has_time_span: u8`, then `start_us: u64` and `end_us: u64` when it is 1,
+/// then `width * height * 3` bytes. All integers little-endian.
+pub fn encode_rgb_image2d_binary(image: &RgbImage2dV1) -> Result<Vec<u8>, String> {
+    image.validate()?;
+    let mut out = Vec::with_capacity(30 + image.pixels.len());
+    out.extend_from_slice(DATASET_BINARY_MAGIC);
+    out.push(KIND_IMAGE2D_RGB8);
+    out.extend_from_slice(&image.width.to_le_bytes());
+    out.extend_from_slice(&image.height.to_le_bytes());
+    out.push(u8::from(image.time_span_us.is_some()));
+    for bound in image.time_span_us.iter().flatten() {
+        out.extend_from_slice(&bound.to_le_bytes());
+    }
+    out.extend_from_slice(&image.pixels);
+    Ok(out)
+}
+
+pub fn decode_rgb_image2d(bytes: &[u8]) -> Result<RgbImage2dV1, String> {
+    if !is_binary_dataset(bytes) {
+        return serde_json::from_slice(bytes)
+            .map_err(|err| format!("RGB image dataset JSON is invalid: {err}"));
+    }
+
+    let mut reader = Reader::new(bytes);
+    reader.expect_header(KIND_IMAGE2D_RGB8, "rgb image2d")?;
+    let width = reader.read_u32_le()?;
+    let height = reader.read_u32_le()?;
+    let time_span_us = match reader.read_u8()? {
+        0 => None,
+        1 => Some([reader.read_u64_le()?, reader.read_u64_le()?]),
+        other => return Err(format!("RGB image has an unknown time span flag {other}")),
+    };
+    let image = RgbImage2dV1 {
+        width,
+        height,
+        pixels: bytes[bytes.len() - reader.remaining()..].to_vec(),
+        time_span_us,
+    };
+    image.validate()?;
+    Ok(image)
 }
 
 pub fn encode_table_binary(table: &TableDatasetV1) -> Result<Vec<u8>, String> {
@@ -409,6 +453,38 @@ mod tests {
         let json = serde_json::to_vec(&image).expect("encode json");
         assert!(!is_binary_dataset(&json));
         assert_eq!(decode_image2d(&json).expect("decode json"), image);
+    }
+
+    #[test]
+    fn rgb_image_round_trips_with_and_without_a_time_span() {
+        let plain = RgbImage2dV1::new(2, 1, vec![255, 0, 0, 0, 0, 255]).unwrap();
+        let timed = plain.clone().with_time_span_us(1_000, 11_000);
+        for image in [plain, timed] {
+            let bin = encode_rgb_image2d_binary(&image).expect("encode binary");
+            assert!(is_binary_dataset(&bin));
+            assert_eq!(decode_rgb_image2d(&bin).expect("decode binary"), image);
+            let json = serde_json::to_vec(&image).expect("encode json");
+            assert_eq!(decode_rgb_image2d(&json).expect("decode json"), image);
+        }
+    }
+
+    #[test]
+    fn rgb_image_rejects_wrong_sizes_kinds_and_reversed_time() {
+        assert!(RgbImage2dV1::new(2, 2, vec![0; 11]).is_err());
+        assert!(RgbImage2dV1::new(0, 2, Vec::new()).is_err());
+        let image = RgbImage2dV1::new(2, 2, vec![7; 12]).unwrap();
+        assert!(encode_rgb_image2d_binary(&image.clone().with_time_span_us(5, 4)).is_err());
+
+        let bin = encode_rgb_image2d_binary(&image).unwrap();
+        assert!(decode_rgb_image2d(&bin[..bin.len() - 1]).is_err());
+        assert!(decode_image2d(&bin).unwrap_err().contains("kind mismatch"));
+        let mut trailing = bin.clone();
+        trailing.push(0);
+        assert!(decode_rgb_image2d(&trailing).is_err());
+        let mut forged = bin;
+        forged[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        forged[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_rgb_image2d(&forged).is_err());
     }
 
     #[test]

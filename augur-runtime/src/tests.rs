@@ -3582,3 +3582,78 @@ fn binary_service_payloads_route_exactly_without_raw_cache_retention() {
 
     let _ = fs::remove_dir_all(plugins_dir);
 }
+
+/// A plugin whose controls depend on a setting, like a list the user extends.
+struct GrowingSchema {
+    schema: Vec<u8>,
+}
+
+fn growing_schema(steps: usize) -> Vec<u8> {
+    let schema = augur_plugin_api::SettingsSchema {
+        sections: (1..=steps)
+            .map(|step| augur_plugin_api::SettingsSection {
+                label: format!("Step {step}"),
+                description: None,
+                default_open: true,
+                items: Vec::new(),
+            })
+            .collect(),
+    };
+    serde_json::to_vec(&schema).unwrap()
+}
+
+unsafe extern "C" fn growing_schema_read(
+    instance: *const c_void,
+    ptr: *mut *const u8,
+    len: *mut usize,
+) {
+    // SAFETY: the test owns the instance for the lifetime of the plugin.
+    let state = unsafe { &*instance.cast::<GrowingSchema>() };
+    unsafe {
+        *ptr = state.schema.as_ptr();
+        *len = state.schema.len();
+    }
+}
+
+unsafe extern "C" fn growing_schema_set(
+    instance: *mut c_void,
+    _: augur_plugin_api::FfiString,
+    _: FfiSlice<u8>,
+) -> bool {
+    // SAFETY: as above; the host never calls a plugin concurrently.
+    unsafe { &mut *instance.cast::<GrowingSchema>() }.schema = growing_schema(2);
+    true
+}
+
+unsafe extern "C" fn growing_schema_destroy(instance: *mut c_void) {
+    // SAFETY: allocated once below and destroyed once by DynPlugin.
+    drop(unsafe { Box::from_raw(instance.cast::<GrowingSchema>()) });
+}
+
+#[test]
+fn a_changed_setting_refreshes_the_control_layout_at_once() {
+    let mut vtable = test_vtable();
+    vtable.settings_schema = growing_schema_read;
+    vtable.set_setting = growing_schema_set;
+    vtable.destroy = growing_schema_destroy;
+    let mut record = test_fixture_plugin(
+        "growing",
+        Box::into_raw(Box::new(GrowingSchema {
+            schema: growing_schema(1),
+        }))
+        .cast(),
+        vtable,
+        PluginInput::RawEvents,
+        Default::default(),
+    );
+    let plugin = record.plugin_mut().unwrap();
+    plugin.refresh_settings_schema_if_stale().unwrap();
+    assert_eq!(plugin.settings_schema().sections.len(), 1);
+
+    assert!(plugin
+        .set_setting_value("add", &serde_json::json!(1))
+        .unwrap());
+    // Well within the cache interval, yet the new layout has to be there.
+    plugin.refresh_settings_schema_if_stale().unwrap();
+    assert_eq!(plugin.settings_schema().sections.len(), 2);
+}

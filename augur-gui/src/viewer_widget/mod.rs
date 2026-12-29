@@ -22,10 +22,12 @@ use crate::{
 mod canvas;
 mod chrome;
 mod overlays;
+mod plugin_picture;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use chrome::{draw_replay_transport, replay_speed_matches};
+pub(crate) use plugin_picture::{PluginPicture, PluginPictureChoice, PluginPictures};
 
 use canvas::{draw_preview_canvas, PreviewCanvasOptions};
 use chrome::{
@@ -251,6 +253,8 @@ pub(crate) struct ViewerState {
     pub(crate) investigation_3d: Investigation3dState,
     pub(crate) workspace: PreviewWorkspaceState,
     pub(crate) preview_mode: PreviewMode,
+    /// View id of the plugin picture shown in place of the host's image.
+    pub(crate) plugin_picture: Option<String>,
     pub(crate) time_surface_tau_us: u64,
     pub(crate) contrast_settings: ContrastSettings,
     pub(crate) histogram_window: HistogramWindow,
@@ -273,6 +277,7 @@ impl Default for ViewerState {
             investigation_3d: Investigation3dState::default(),
             workspace: PreviewWorkspaceState::default(),
             preview_mode: PreviewMode::default(),
+            plugin_picture: None,
             time_surface_tau_us: DEFAULT_TIME_SURFACE_TAU_US,
             contrast_settings: ContrastSettings::default(),
             histogram_window: HistogramWindow::default(),
@@ -436,6 +441,7 @@ pub(crate) struct ViewerReplayState {
 
 pub(crate) struct ViewerInput<'a> {
     pub(crate) texture: Option<&'a PreviewDisplayTexture>,
+    pub(crate) plugin_pictures: &'a PluginPictures,
     pub(crate) frame: Option<&'a PreviewFrame>,
     pub(crate) time_surface_hover_value: Option<u8>,
     pub(crate) overlays: &'a [Overlay],
@@ -464,6 +470,18 @@ pub(crate) struct ViewerInput<'a> {
     pub(crate) popup_active: bool,
     pub(crate) popup_button_tooltip: &'a str,
     pub(crate) viewer_id: &'a str,
+}
+
+/// The plugin picture the viewer shows right now, when the user chose one and
+/// it can be shown.
+pub(super) fn shown_plugin_picture<'a>(
+    state: &ViewerState,
+    input: &ViewerInput<'a>,
+) -> Option<&'a PluginPicture> {
+    input
+        .plugin_pictures
+        .picture_for(state.plugin_picture.as_deref()?, input.frame?)
+        .ok()
 }
 
 pub(crate) fn draw_viewer(
@@ -554,10 +572,13 @@ pub(crate) fn draw_viewer_canvas(
         }
     } else if let (Some(texture), Some(frame)) = (input.texture, input.frame) {
         let scale_bar_settings = state.scale_bar_settings.clone();
-        let time_surface = state.preview_mode == PreviewMode::TimeSurface;
+        let plugin_texture = shown_plugin_picture(state, input)
+            .map(|picture| PreviewDisplayTexture::Managed(picture.texture.clone()));
+        let time_surface =
+            state.preview_mode == PreviewMode::TimeSurface && plugin_texture.is_none();
         output.merge(draw_preview_canvas(
             ui,
-            texture,
+            plugin_texture.as_ref().unwrap_or(texture),
             frame,
             input.overlays,
             input.config,

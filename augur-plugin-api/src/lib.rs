@@ -10,12 +10,12 @@ pub mod source;
 pub use context::{
     ActionScopePayload, HostActionDescriptor, HostActionScope, HostDatasetDescriptor,
     HostDatasetDisplayMetadata, HostDatasetKind, HostDatasetRelation, HostViewDescriptor,
-    HostViewKind, HostViewPlacement, HostViewRegistry, Image2dV1, PluginActionRequest, RoiV1,
-    SensorMonitoringV1, Series1dLine, Series1dPoint, Series1dV1, StreamMetadata, TableColumn,
-    TableColumnData, TableColumnDisplayEntry, TableColumnDisplayFormat, TableColumnDisplayMetadata,
-    TableColumnValues, TableColumnWidthPriority, TableCoordinateSpace2d, TableCoordinateSpace3d,
-    TableDatasetV1, TableRowProvenance, TableSchema, TableValueType, CTX_SENSOR_MONITORING,
-    CTX_STREAM_METADATA,
+    HostViewKind, HostViewPlacement, HostViewRegistry, Image2dV1, PluginActionRequest,
+    RgbImage2dV1, RoiV1, SensorMonitoringV1, Series1dLine, Series1dPoint, Series1dV1,
+    StreamMetadata, TableColumn, TableColumnData, TableColumnDisplayEntry,
+    TableColumnDisplayFormat, TableColumnDisplayMetadata, TableColumnValues,
+    TableColumnWidthPriority, TableCoordinateSpace2d, TableCoordinateSpace3d, TableDatasetV1,
+    TableRowProvenance, TableSchema, TableValueType, CTX_SENSOR_MONITORING, CTX_STREAM_METADATA,
 };
 pub use control::{
     BiasCodeReadbackV1, CameraConfigurationProvenanceV1, CameraConfigurationSnapshotV1,
@@ -1465,6 +1465,19 @@ mod tests {
         assert_eq!(phase, "\"derived_data\"");
         assert_eq!(severity, "\"warning\"");
         assert!(status.contains("\"text\""));
+    }
+
+    #[test]
+    fn preview_image_descriptors_have_stable_names() {
+        // Hosts and plugins of different builds exchange these as JSON.
+        assert_eq!(
+            serde_json::to_value(HostDatasetKind::RgbImage2dV1).unwrap(),
+            serde_json::json!({ "kind": "rgb_image2d_v1" })
+        );
+        assert_eq!(
+            serde_json::to_value(HostViewPlacement::Preview).unwrap(),
+            serde_json::json!("preview")
+        );
     }
 
     #[test]

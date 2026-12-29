@@ -49,7 +49,7 @@ use crate::{
     render_backend::ActiveRendererInfo,
     statistics::{RecordingReport, Statistics},
     viewer_tools::PixelScale,
-    viewer_widget::{AppMode, ViewerOutput, ViewerReplayState, ViewerState},
+    viewer_widget::{AppMode, PluginPictures, ViewerOutput, ViewerReplayState, ViewerState},
 };
 
 pub(crate) use camera_session::remember_local_time_zone;
@@ -256,6 +256,7 @@ pub(super) struct PopupSharedData {
     pub(super) investigation_points_2d: Vec<Investigation2dPoint>,
     pub(super) investigation_scene_3d: Arc<Investigation3dScene>,
     pub(super) texture: Option<PreviewDisplayTexture>,
+    pub(super) plugin_pictures: PluginPictures,
     pub(super) frame: Option<PreviewFrame>,
     pub(super) time_surface_hover_value: Option<u8>,
     pub(super) overlays: Vec<Overlay>,
@@ -292,6 +293,7 @@ impl Default for PopupSharedData {
             investigation_points_2d: Vec::new(),
             investigation_scene_3d: Arc::default(),
             texture: None,
+            plugin_pictures: PluginPictures::default(),
             frame: None,
             time_surface_hover_value: None,
             overlays: Vec::new(),
@@ -417,6 +419,9 @@ pub struct CameraApp {
     camera_configuration_session: Option<CameraConfigurationSession>,
     pending_camera_configuration: Option<PendingCameraConfiguration>,
     pub(super) live_host_snapshots: Vec<LivePluginHostSnapshot>,
+    pub(super) plugin_pictures: PluginPictures,
+    /// Since when the chosen plugin picture is missing.
+    pub(super) plugin_picture_missing_since: Option<Instant>,
     /// Highest worker host-view sequence applied from either the analysis or
     /// control result channel.
     pub(super) live_host_snapshot_sequence: u64,
@@ -714,6 +719,8 @@ impl CameraApp {
             camera_configuration_session: None,
             pending_camera_configuration: None,
             live_host_snapshots: Vec::new(),
+            plugin_pictures: PluginPictures::default(),
+            plugin_picture_missing_since: None,
             live_host_snapshot_sequence: 0,
             runtime_snapshot_source: None,
             cached_stream_metadata: None,

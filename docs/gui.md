@@ -209,6 +209,11 @@ value in `Time Surface` mode. The toolbar above the image offers:
 | Signed Count | ON minus OFF, from blue over white to red |
 | Time Surface | How recently each pixel fired. `decay` next to the mode sets the time constant |
 | Intensity | ON plus OFF in one of eight colormaps |
+| From plugins | Images of the active plugins, in the colors of the plugin. Listed only if a plugin offers one |
+
+For a plugin image, the line below the preview names the plugin and says if the image is older than
+the events shown. A warning sign next to the mode means that the plugin has no fitting image right
+now; the preview then shows Augur's own image.
 
 The **Contrast** panel shows the histogram of the current frame:
 

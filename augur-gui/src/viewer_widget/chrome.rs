@@ -10,8 +10,9 @@ use crate::{
 };
 
 use super::{
-    draw_text_placeholder, AppMode, PreviewTool, PreviewWorkspaceState, ViewerInput, ViewerOutput,
-    ViewerReplayState, ViewerState, PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN, REPLAY_SPEED_OPTIONS,
+    draw_text_placeholder, shown_plugin_picture, AppMode, PluginPicture, PreviewTool,
+    PreviewWorkspaceState, ViewerInput, ViewerOutput, ViewerReplayState, ViewerState,
+    PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN, REPLAY_SPEED_OPTIONS,
 };
 
 pub(super) fn replay_transport_reserve(replay: ViewerReplayState) -> f32 {
@@ -30,35 +31,83 @@ fn draw_display_controls(
     output: &mut ViewerOutput,
 ) {
     let previous_preview_mode = state.preview_mode;
+    let previous_plugin_picture = state.plugin_picture.clone();
+    let mut plugin_picture = state.plugin_picture.take();
     egui::ComboBox::from_id_salt((input.viewer_id, "preview_mode"))
         .width(128.0)
         .height(360.0)
-        .selected_text(match state.preview_mode {
-            PreviewMode::Intensity(colormap) => format!("Intensity / {}", colormap.label()),
-            mode => mode.label().to_owned(),
+        .selected_text(match (&plugin_picture, state.preview_mode) {
+            (Some(view_id), _) => input
+                .plugin_pictures
+                .choice(view_id)
+                .map_or_else(|| "Plugin image".to_owned(), |choice| choice.title.clone()),
+            (None, PreviewMode::Intensity(colormap)) => {
+                format!("Intensity / {}", colormap.label())
+            }
+            (None, mode) => mode.label().to_owned(),
         })
         .show_ui(ui, |ui| {
+            let mut host_mode = |ui: &mut egui::Ui, mode: PreviewMode, label: &str| {
+                let selected = plugin_picture.is_none() && state.preview_mode == mode;
+                if ui.selectable_label(selected, label).clicked() {
+                    state.preview_mode = mode;
+                    plugin_picture = None;
+                }
+            };
             for mode in [
                 PreviewMode::RedBlue,
                 PreviewMode::SignedCount,
                 PreviewMode::TimeSurface,
             ] {
-                ui.selectable_value(&mut state.preview_mode, mode, mode.label());
+                host_mode(ui, mode, mode.label());
             }
             ui.separator();
             for colormap in Colormap::ALL {
-                ui.selectable_value(
-                    &mut state.preview_mode,
+                host_mode(
+                    ui,
                     PreviewMode::Intensity(colormap),
-                    format!("Intensity / {}", colormap.label()),
+                    &format!("Intensity / {}", colormap.label()),
                 );
+            }
+            if !input.plugin_pictures.choices.is_empty() {
+                ui.separator();
+                ui.weak("From plugins");
+            }
+            for choice in &input.plugin_pictures.choices {
+                let selected = plugin_picture.as_deref() == Some(choice.view_id.as_str());
+                if ui
+                    .selectable_label(selected, &choice.title)
+                    .on_hover_text(format!("Image from the plugin {}", choice.plugin))
+                    .clicked()
+                {
+                    plugin_picture = Some(choice.view_id.clone());
+                }
             }
         })
         .response
         .on_hover_text("Preview mode: how events become pixel colours");
+    state.plugin_picture = plugin_picture;
     if state.preview_mode != previous_preview_mode {
         output.preview_mode_changed = true;
         reset_preview_render_cache();
+    }
+    output.preview_mode_changed |= state.plugin_picture != previous_plugin_picture;
+
+    if let Some(view_id) = state.plugin_picture.as_deref() {
+        let problem = match input.frame {
+            Some(frame) => input.plugin_pictures.picture_for(view_id, frame).err(),
+            None => None,
+        };
+        if let Some(problem) = problem {
+            ui.colored_label(ui.visuals().warn_fg_color, phosphor::WARNING)
+                .on_hover_text(format!(
+                    "{problem} Until then the preview shows the {} image.",
+                    state.preview_mode.label()
+                ));
+        } else {
+            // Contrast and decay act on the host's own image only.
+            return;
+        }
     }
 
     if state.preview_mode == PreviewMode::TimeSurface {
@@ -113,7 +162,7 @@ pub(super) fn draw_status_footer(
             .auto_shrink([true, true])
             .show(ui, |ui| {
                 crate::theme::constrain_section_width(ui);
-                draw_status_line(ui, input);
+                draw_status_line(ui, input, shown_plugin_picture(state, input));
                 if state.workspace.tool == PreviewTool::Ruler {
                     if let Some(measurement) = state.ruler_tool.measurement(input.pixel_scale) {
                         let reading = ui.small(measurement.label());
@@ -183,7 +232,11 @@ fn draw_messages(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
 
 /// The line below the image: the state of a recording and the numbers one
 /// follows while working. The Statistics window has the rest.
-fn draw_status_line(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
+fn draw_status_line(
+    ui: &mut egui::Ui,
+    input: &ViewerInput<'_>,
+    plugin_picture: Option<&PluginPicture>,
+) {
     let button_width = crate::theme::button_width(ui, "Statistics");
     let line_width = (ui.available_width() - button_width - crate::theme::sp::SP_3).max(80.0);
     ui.horizontal_top(|ui| {
@@ -192,7 +245,7 @@ fn draw_status_line(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_width(line_width);
-                ui.horizontal_wrapped(|ui| draw_status_values(ui, input));
+                ui.horizontal_wrapped(|ui| draw_status_values(ui, input, plugin_picture));
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -207,7 +260,11 @@ fn draw_status_line(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
     });
 }
 
-fn draw_status_values(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
+fn draw_status_values(
+    ui: &mut egui::Ui,
+    input: &ViewerInput<'_>,
+    plugin_picture: Option<&PluginPicture>,
+) {
     let palette = crate::theme::palette_for_visuals(ui.visuals());
     ui.spacing_mut().item_spacing.x = crate::theme::sp::SP_2;
     let mut first = true;
@@ -222,6 +279,32 @@ fn draw_status_values(ui: &mut egui::Ui, input: &ViewerInput<'_>) {
         )
         .on_hover_text(tip);
     };
+
+    if let Some(picture) = plugin_picture {
+        if let Some(choice) = input.plugin_pictures.choice(&picture.view_id) {
+            value(
+                ui,
+                format!("Image from {}", choice.plugin),
+                palette.fg_1,
+                &format!(
+                    "{}. {}. The numbers beside it count the events of the preview itself.",
+                    choice.title,
+                    crate::host_views::rgb_image_note(picture.time_span_us)
+                ),
+            );
+        }
+        if let Some(note) = input
+            .frame
+            .and_then(|frame| picture.lag_note(frame.window_end_us))
+        {
+            value(
+                ui,
+                note,
+                ui.visuals().warn_fg_color,
+                "The plugin's image shows a different moment than the marks, the ruler and the event counts.",
+            );
+        }
+    }
 
     let live_stats = input
         .pipeline_stats

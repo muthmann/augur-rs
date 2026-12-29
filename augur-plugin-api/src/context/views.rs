@@ -52,8 +52,13 @@ pub struct HostViewDescriptor {
 #[serde(tag = "kind", content = "schema", rename_all = "snake_case")]
 pub enum HostDatasetKind {
     TableV1(TableSchema),
+    /// Scalar image; the host applies contrast and a colour map.
     Image2dV1,
     Series1dV1,
+    /// Finished colour image; the host shows and exports the pixels unchanged.
+    /// Payload: [`RgbImage2dV1`](crate::RgbImage2dV1).
+    #[serde(rename = "rgb_image2d_v1")]
+    RgbImage2dV1,
 }
 
 impl Default for HostDatasetKind {
@@ -66,7 +71,7 @@ impl HostDatasetKind {
     pub fn table_schema(&self) -> Option<&TableSchema> {
         match self {
             Self::TableV1(schema) => Some(schema),
-            Self::Image2dV1 | Self::Series1dV1 => None,
+            Self::Image2dV1 | Self::Series1dV1 | Self::RgbImage2dV1 => None,
         }
     }
 }
@@ -77,6 +82,11 @@ pub enum HostViewPlacement {
     #[default]
     AnalysisPanel,
     Window,
+    /// Like [`Window`](Self::Window), and also offered in the mode menu of the
+    /// main preview, where the user can choose it instead of the host's own
+    /// picture. Needs [`HostViewKind::ImageWindow`] on a
+    /// [`HostDatasetKind::RgbImage2dV1`] dataset that covers the whole sensor.
+    Preview,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

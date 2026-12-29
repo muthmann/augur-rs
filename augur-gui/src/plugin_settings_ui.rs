@@ -3,6 +3,10 @@ use augur_runtime::PluginUiDescriptor;
 use egui::Color32;
 use serde_json::{json, Value};
 
+/// Choices with more options than this open as a list instead of filling the
+/// panel with radio buttons.
+const MAX_RADIO_VARIANTS: usize = 6;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PluginSettingAction {
     SetValue { key: String, value: Value },
@@ -36,9 +40,21 @@ pub fn render_plugin_settings(
                 if let Some(description) = &section.description {
                     ui.weak(description);
                 }
-                for item in &section.items {
-                    if let Some(action) = render_setting_item(ui, descriptor, item, &id_source) {
-                        actions.push(action);
+                // Buttons that follow each other share a row.
+                let both_buttons = |a: &SettingItem, b: &SettingItem| {
+                    matches!(a.kind, SettingKind::Button { .. })
+                        && matches!(b.kind, SettingKind::Button { .. })
+                };
+                for group in section.items.chunk_by(both_buttons) {
+                    let mut render_group = |ui: &mut egui::Ui| {
+                        for item in group {
+                            actions.extend(render_setting_item(ui, descriptor, item, &id_source));
+                        }
+                    };
+                    if group.len() > 1 {
+                        crate::theme::wrap_row(ui, render_group);
+                    } else {
+                        render_group(ui);
                     }
                 }
             },
@@ -174,6 +190,18 @@ fn render_setting_item(
             crate::theme::field_label(ui, &item.label, None);
             let response = ui
                 .push_id(widget_id, |ui| {
+                    if variants.len() > MAX_RADIO_VARIANTS {
+                        return egui::ComboBox::from_id_salt("choice")
+                            .width(ui.available_width().min(260.0))
+                            .height(420.0)
+                            .selected_text(variants.get(value).map_or("", String::as_str))
+                            .show_ui(ui, |ui| {
+                                for (index, variant) in variants.iter().enumerate() {
+                                    ui.selectable_value(&mut value, index, variant);
+                                }
+                            })
+                            .response;
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         for (index, variant) in variants.iter().enumerate() {
@@ -272,11 +300,9 @@ fn render_setting_item(
             }
         }
         SettingKind::Button { enabled } => {
-            let response = ui
-                .push_id(widget_id, |ui| {
-                    ui.add_enabled(*enabled, egui::Button::new(&item.label))
-                })
-                .inner;
+            // No `push_id`: a scope inside a wrapping row never moves down to
+            // the next line.
+            let response = ui.add_enabled(*enabled, egui::Button::new(&item.label));
             maybe_add_tooltip(&response, item.tooltip.as_deref());
             if response.clicked() {
                 return Some(PluginSettingAction::TriggerButton {

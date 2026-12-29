@@ -98,7 +98,14 @@ impl ResolvedHostViewRegistry {
     pub fn window_views(&self) -> impl Iterator<Item = &ResolvedHostView> {
         self.views
             .iter()
-            .filter(|view| view.descriptor.placement == HostViewPlacement::Window)
+            .filter(|view| view.descriptor.placement != HostViewPlacement::AnalysisPanel)
+    }
+
+    /// Views the user can choose as the picture of the main preview.
+    pub fn preview_views(&self) -> impl Iterator<Item = &ResolvedHostView> {
+        self.views
+            .iter()
+            .filter(|view| view.descriptor.placement == HostViewPlacement::Preview)
     }
 
     pub fn window_views_for_provider(
@@ -106,7 +113,8 @@ impl ResolvedHostViewRegistry {
         provider: HostViewProviderKey,
     ) -> impl Iterator<Item = &ResolvedHostView> {
         self.views.iter().filter(move |view| {
-            view.provider == provider && view.descriptor.placement == HostViewPlacement::Window
+            view.provider == provider
+                && view.descriptor.placement != HostViewPlacement::AnalysisPanel
         })
     }
 
@@ -128,8 +136,10 @@ pub(super) fn host_view_kind_matches_dataset(
                 | HostViewKind::Scatter2dFromTable { .. }
                 | HostViewKind::Scatter3dFromTable { .. },
             HostDatasetKind::TableV1(_)
-        ) | (HostViewKind::ImageWindow, HostDatasetKind::Image2dV1)
-            | (HostViewKind::LineSeriesWindow, HostDatasetKind::Series1dV1)
+        ) | (
+            HostViewKind::ImageWindow,
+            HostDatasetKind::Image2dV1 | HostDatasetKind::RgbImage2dV1
+        ) | (HostViewKind::LineSeriesWindow, HostDatasetKind::Series1dV1)
     )
 }
 
@@ -262,7 +272,7 @@ pub fn resolve_host_view_registry(
 
     let mut filtered_views = Vec::with_capacity(resolved.views.len());
     let mut filtered_indices = HashMap::new();
-    for view in resolved.views.drain(..) {
+    for mut view in resolved.views.drain(..) {
         let Some(dataset_index) = resolved
             .dataset_indices
             .get(&view.descriptor.dataset_id)
@@ -277,6 +287,15 @@ pub fn resolve_host_view_registry(
 
         let dataset = &resolved.datasets[dataset_index];
         if host_view_kind_matches_dataset(&view.descriptor.kind, &dataset.descriptor.kind) {
+            if view.descriptor.placement == HostViewPlacement::Preview
+                && dataset.descriptor.kind != HostDatasetKind::RgbImage2dV1
+            {
+                resolved.warnings.push(format!(
+                    "View id {} from {} opens as a window only, because the main preview needs an RGB image dataset.",
+                    view.descriptor.id, view.provider_name
+                ));
+                view.descriptor.placement = HostViewPlacement::Window;
+            }
             filtered_indices.insert(view.descriptor.id.clone(), filtered_views.len());
             filtered_views.push(view);
         } else {
