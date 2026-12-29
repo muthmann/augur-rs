@@ -987,22 +987,30 @@ pub fn layer_row(
                                 .size(11.0)
                                 .color(p.fg_1),
                         )
+                        // Selectable text would take the clicks of the row.
+                        .selectable(false)
                         .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(count)
-                                .monospace()
-                                .size(11.0)
-                                .color(p.fg_3),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(count)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.fg_3),
+                            )
+                            .selectable(false),
                         );
                     });
                 },
             )
             .response
             .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
         })
         .inner;
+    row_response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
     LayerRowResponse {
         row: row_response,
         visible_changed,

@@ -573,6 +573,13 @@ pub trait PacketStreamCamera: EventCamera {
     fn split_stream_reader(&mut self) -> Option<Box<dyn PacketStreamReader>> {
         None
     }
+
+    /// Whether the data stays where it is until it is read, as in a file.
+    /// The pipeline then waits for a slow preview instead of leaving packets
+    /// out. A camera goes on sending and must not wait.
+    fn can_wait(&self) -> bool {
+        false
+    }
 }
 
 impl EventCamera for Box<dyn PacketStreamCamera> {
@@ -619,6 +626,10 @@ impl PacketStreamCamera for Box<dyn PacketStreamCamera> {
 
     fn split_stream_reader(&mut self) -> Option<Box<dyn PacketStreamReader>> {
         (**self).split_stream_reader()
+    }
+
+    fn can_wait(&self) -> bool {
+        (**self).can_wait()
     }
 }
 

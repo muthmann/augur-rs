@@ -19,7 +19,8 @@ The registry has two plugin-facing layers:
 Current dataset kinds:
 
 - `HostDatasetKind::TableV1`
-- `HostDatasetKind::Image2dV1`
+- `HostDatasetKind::Image2dV1` — one number per pixel, coloured by the host
+- `HostDatasetKind::RgbImage2dV1` — finished 8-bit colours with the time span they cover
 - `HostDatasetKind::Series1dV1`
 
 Current view kinds:
@@ -31,6 +32,23 @@ Current view kinds:
 - `HostViewKind::Scatter3dFromTable`
 - `HostViewKind::ImageWindow`
 - `HostViewKind::LineSeriesWindow`
+
+Placements:
+
+- `HostViewPlacement::AnalysisPanel` — on the plugin's card
+- `HostViewPlacement::Window` — a tab in the dock or a window of its own
+- `HostViewPlacement::Preview` — like `Window`, and also a choice in the mode menu of the main preview
+
+## Plugin Images In The Main Preview
+
+A view with the placement `Preview`, the kind `ImageWindow`, and an `RgbImage2dV1` dataset appears
+under "From plugins" in the preview's mode menu ([ADR 045](../adr/045-plugin-images-in-the-main-preview.md)).
+
+- The image must have the sensor's size. Otherwise the preview shows Augur's own image and a warning with the reason, and the plugin's image stays available as a tab.
+- The status line names the plugin. If the image covers another time than the events on screen, it says how far the image is behind or ahead.
+- The last image stays for up to one second while a changed setting is being computed.
+- Contrast and colour map belong to the plugin, so the host hides its own controls.
+- A `Preview` view with another dataset kind is treated as `Window`, with a warning.
 
 ## Resolution Rules
 

@@ -76,7 +76,9 @@ metadata. Plugin-specific research semantics are still outside this repository.
   - `Results from`, the origin of the results on screen, only while there are results
   - the linked selection, only while something is selected
   - compact `Layers` controls with stable per-row widget identities, truncated single-line labels,
-    and raw-event ON/OFF point-cloud styling next to extra analysis layers
+    and raw-event ON/OFF point-cloud styling next to extra analysis layers. A click on a row opens
+    its style editor. Only datasets that the 2D or 3D view can draw are listed: tables with 2D
+    coordinates or a 3D scatter view, not images, curves, or plain tables
   - one collapsed line at the bottom that opens to all runtime analysis warnings, host-view
     registry warnings, notices, and errors; it is absent when there is nothing to say
   - `Extensions` cards for installed plugins, with local eye toggles

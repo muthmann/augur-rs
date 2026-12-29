@@ -458,6 +458,9 @@ impl DynPlugin {
     pub fn invalidate_ui_cache(&mut self) {
         self.cached_setting_values.clear();
         self.cached_status_entries = None;
+        // A change may also add, remove or reorder controls. Values read for
+        // the old layout would land on the wrong ones.
+        self.schema_fetched_at = None;
     }
 
     pub(crate) fn call_optional_bytes(

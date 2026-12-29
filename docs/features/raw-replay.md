@@ -161,6 +161,6 @@ Some `.raw` files may differ from the standard header convention in these ways:
 
 1. **Non-UTF-8 header bytes** — the header parser uses lossy text conversion for header lines so stray non-UTF-8 bytes do not immediately reject older files.
 2. **Missing `% end` terminator** — Augur follows Prophesee's RAW parsing rule that `% end` is optional and the payload begins as soon as the next line no longer starts with `% `.
-3. **Missing `% format` line** — if only `% geometry WxH` is present, the parser proceeds and assumes EVT3. A `% format` line that declares a non-EVT3 codec is still rejected.
+3. **Missing `% format` line** — if only `% geometry WxH` is present, the parser proceeds and assumes EVT3. A `% format` line that declares a non-EVT3 codec is still rejected. The size on that line is optional; without it, `% geometry` counts.
 4. **Missing geometry** — Augur first tries known Prophesee plugin-family fallbacks such as `hal_plugin_gen41_*`, `hal_plugin_imx636_*`, `hal_plugin_gen31_*`, and `hal_plugin_genx320_*`; if that still fails, it decodes an initial payload window and derives a best-effort geometry from the observed event bounds.
 5. **Single trailing padding byte** — replay EOF uses `finish_stream_lenient()` to discard one benign trailing byte while retaining genuine preview error reporting.

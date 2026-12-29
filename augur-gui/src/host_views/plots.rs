@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use augur_plugin_api::{Image2dV1, Series1dV1, TableDatasetV1, TableSchema};
+use augur_plugin_api::{Image2dV1, RgbImage2dV1, Series1dV1, TableDatasetV1, TableSchema};
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use egui_plot::{CoordinatesFormatter, Corner, Legend, Line, Plot, PlotPoints, Points, VLine};
 use image::{ImageFormat, RgbaImage};
@@ -150,6 +150,15 @@ impl Density2dViewState {
     }
 }
 
+/// Either kind of image dataset an image view can show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageDatasetRef<'a> {
+    /// Coloured here, with the contrast and colour map the user picks.
+    Scalar(&'a Image2dV1),
+    /// Shown exactly as the plugin rendered it.
+    Rgb(&'a RgbImage2dV1),
+}
+
 #[derive(Default)]
 pub struct Image2dViewState {
     pub(super) image: Option<ColorImage>,
@@ -199,7 +208,7 @@ impl Image2dViewState {
     pub fn render_if_needed(
         &mut self,
         ctx: &egui::Context,
-        dataset: Option<&Image2dV1>,
+        dataset: Option<ImageDatasetRef<'_>>,
         dataset_generation: u64,
     ) -> Result<(), String> {
         if !self.dirty && self.rendered_generation == Some(dataset_generation) {
@@ -211,11 +220,17 @@ impl Image2dViewState {
             return Ok(());
         };
 
-        let image = render_image2d_dataset(
-            dataset,
-            self.settings.contrast_percentile,
-            self.settings.colormap,
-        )?;
+        let image = match dataset {
+            ImageDatasetRef::Scalar(dataset) => render_image2d_dataset(
+                dataset,
+                self.settings.contrast_percentile,
+                self.settings.colormap,
+            )?,
+            ImageDatasetRef::Rgb(dataset) => {
+                dataset.validate()?;
+                ColorImage::from_rgb(dataset.size(), &dataset.pixels)
+            }
+        };
         self.rendered_size = image.size;
         if let Some(texture) = &mut self.texture {
             texture.set(image.clone(), TextureOptions::LINEAR);
@@ -336,7 +351,8 @@ pub fn render_image2d_view(
     ui: &mut egui::Ui,
     view_id: &str,
     state: &mut Image2dViewState,
-    dataset: Option<&Image2dV1>,
+    dataset: Option<ImageDatasetRef<'_>>,
+    coloured_by_plugin: bool,
     empty_message: &str,
     allow_clear: bool,
 ) -> HostViewUiActions {
@@ -359,18 +375,20 @@ pub fn render_image2d_view(
         ui.separator();
 
         let mut settings = state.settings();
-        ui.label("Contrast");
-        ui.add(egui::Slider::new(
-            &mut settings.contrast_percentile,
-            90.0..=100.0,
-        ));
-        egui::ComboBox::from_id_salt(format!("{view_id}_image_colormap"))
-            .selected_text(settings.colormap.label())
-            .show_ui(ui, |ui| {
-                for colormap in Colormap::ALL {
-                    ui.selectable_value(&mut settings.colormap, colormap, colormap.label());
-                }
-            });
+        if !coloured_by_plugin {
+            ui.label("Contrast");
+            ui.add(egui::Slider::new(
+                &mut settings.contrast_percentile,
+                90.0..=100.0,
+            ));
+            egui::ComboBox::from_id_salt(format!("{view_id}_image_colormap"))
+                .selected_text(settings.colormap.label())
+                .show_ui(ui, |ui| {
+                    for colormap in Colormap::ALL {
+                        ui.selectable_value(&mut settings.colormap, colormap, colormap.label());
+                    }
+                });
+        }
         ui.label("Zoom");
         ui.add(egui::Slider::new(&mut settings.zoom, 0.5..=8.0).logarithmic(true));
         let zoom = settings.zoom;
@@ -399,19 +417,24 @@ pub fn render_image2d_view(
 
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("Pixels: {}", dataset.pixels.len()));
-        ui.separator();
         ui.label(format!(
             "Image: {} x {} px",
             state.rendered_size[0], state.rendered_size[1]
         ));
         ui.separator();
-        ui.label(format!(
-            "Contrast: {:.1}th percentile",
-            state.settings.contrast_percentile
-        ));
-        ui.separator();
-        ui.label(format!("Colormap: {}", state.settings.colormap.label()));
+        match dataset {
+            ImageDatasetRef::Scalar(_) => {
+                ui.label(format!(
+                    "Contrast: {:.1}th percentile",
+                    state.settings.contrast_percentile
+                ));
+                ui.separator();
+                ui.label(format!("Colormap: {}", state.settings.colormap.label()));
+            }
+            ImageDatasetRef::Rgb(dataset) => {
+                ui.label(rgb_image_note(dataset.time_span_us));
+            }
+        }
     });
 
     actions
@@ -717,6 +740,18 @@ pub fn export_image_to_path(path: &Path, image: &ColorImage) -> Result<(), Strin
 pub(super) struct RenderedDensityImage {
     pub(super) image: ColorImage,
     pub(super) size: [usize; 2],
+}
+
+/// What the reader needs to know about a picture the plugin coloured itself.
+pub fn rgb_image_note(time_span_us: Option<[u64; 2]>) -> String {
+    match time_span_us {
+        Some([start, end]) => format!(
+            "Colours from the plugin, {:.3} ms of events up to {:.6} s",
+            end.saturating_sub(start) as f64 / 1e3,
+            end as f64 / 1e6
+        ),
+        None => "Colours from the plugin".into(),
+    }
 }
 
 pub(super) fn render_image2d_dataset(

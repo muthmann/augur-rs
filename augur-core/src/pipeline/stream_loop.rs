@@ -81,6 +81,9 @@ pub(super) fn receive_preview_chunk(
     }
 }
 
+/// How long a file waits before it looks for a free preview buffer again.
+const PREVIEW_WAIT_SLICE: Duration = Duration::from_micros(500);
+
 /// The stream thread's packet source. Inline mode owns the camera and pumps
 /// runtime reconfiguration between reads; split mode reads from a detached
 /// stream reader while a dedicated control thread owns the camera, so
@@ -99,6 +102,10 @@ pub(super) trait StreamWorker: Send {
     /// the control thread reports it instead.
     fn dropped_packets(&mut self) -> Option<u64> {
         None
+    }
+    /// See [`PacketStreamCamera::can_wait`].
+    fn can_wait(&self) -> bool {
+        false
     }
     fn finish(&mut self) -> std::result::Result<(), String>;
 }
@@ -168,6 +175,10 @@ impl<C: PacketStreamCamera> StreamWorker for InlineCameraWorker<C> {
 
     fn dropped_packets(&mut self) -> Option<u64> {
         self.camera.dropped_packets()
+    }
+
+    fn can_wait(&self) -> bool {
+        self.camera.can_wait()
     }
 
     fn finish(&mut self) -> std::result::Result<(), String> {
@@ -346,10 +357,21 @@ pub(super) fn run_stream_loop(
     mut tally: Option<Box<dyn StreamTally>>,
 ) {
     let mut loss_poll = SourceLossPoll::new();
+    // A file waits for the preview, so that its images are complete. A
+    // recording never waits for it.
+    let waits_for_preview = worker.can_wait() && disk_tx.is_none();
     while !stop.load(Ordering::Relaxed) {
         worker.poll_control(warning_tx);
         if loss_poll.is_due() {
             record_source_loss(stats, worker.dropped_packets());
+        }
+
+        // There are as many preview buffers as places in the queue, and only
+        // this loop takes them: a free buffer stays free until the packet below
+        // is handed over.
+        if waits_for_preview && preview_pool_rx.is_empty() {
+            thread::sleep(PREVIEW_WAIT_SLICE);
+            continue;
         }
 
         let mut buf = match acquire_raw_buffer(worker, stop, stats, pool) {

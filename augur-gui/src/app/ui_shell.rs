@@ -1985,6 +1985,7 @@ impl eframe::App for CameraApp {
             self.analysis_panel_open = !self.analysis_panel_open;
         }
 
+        self.update_plugin_pictures(ctx);
         if self.popup_open {
             self.sync_popup_shared(
                 settings_locked,
@@ -2045,6 +2046,7 @@ impl eframe::App for CameraApp {
                     let pixel_scale = self.pixel_scale();
                     let make_input = |viewer_id: &'static str| ViewerInput {
                         texture: self.texture.as_ref(),
+                        plugin_pictures: &self.plugin_pictures,
                         frame: self.latest_frame.as_ref(),
                         time_surface_hover_value: main_time_surface_hover_value,
                         overlays: &self.analysis_output.overlays,
@@ -2268,6 +2270,7 @@ impl eframe::App for CameraApp {
                                         investigation_points_2d,
                                         investigation_scene_3d,
                                         texture,
+                                        plugin_pictures,
                                         frame,
                                         time_surface_hover_value,
                                         overlays,
@@ -2298,6 +2301,7 @@ impl eframe::App for CameraApp {
                                         viewer.investigation.primary_selection().cloned();
                                     let make_input = |viewer_id: &'static str| ViewerInput {
                                         texture: texture.as_ref(),
+                                        plugin_pictures,
                                         frame: frame.as_ref(),
                                         time_surface_hover_value: *time_surface_hover_value,
                                         overlays,
@@ -2476,6 +2480,7 @@ impl eframe::App for CameraApp {
                                             investigation_points_2d,
                                             investigation_scene_3d,
                                             texture,
+                                            plugin_pictures,
                                             frame,
                                             time_surface_hover_value,
                                             overlays,
@@ -2506,6 +2511,7 @@ impl eframe::App for CameraApp {
                                             viewer.investigation.primary_selection().cloned();
                                         let make_input = |viewer_id: &'static str| ViewerInput {
                                             texture: texture.as_ref(),
+                                            plugin_pictures,
                                             frame: frame.as_ref(),
                                             time_surface_hover_value: *time_surface_hover_value,
                                             overlays,

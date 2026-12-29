@@ -1924,6 +1924,50 @@ fn host_managed_enable_toggle_delivers_disabled_discontinuity_once() {
 }
 
 #[test]
+fn an_image_without_its_events_is_not_analyzed_as_an_empty_one() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (record, _, _) = make_dag_record(
+        None,
+        "Counter",
+        PluginInput::RawEvents,
+        &[],
+        Arc::clone(&log),
+        true,
+    );
+    let plugins_dir = unique_temp_dir("image-without-events");
+    let mut state = WorkerState::new(plugins_dir, 1024 * 1024);
+    state.manager.records.push(record);
+    let mut analyze = |frame: PreviewFrame| {
+        process_live_analysis_job(
+            &mut state.manager,
+            &mut state.event_store,
+            &mut HashMap::new(),
+            &mut state.host_snapshot_cache,
+            &mut state.host_snapshot_sequence,
+            &LiveAnalysisJob {
+                epoch: 1,
+                frame,
+                execution: ExecutionContext::fail_closed(),
+                stream_metadata_json: None,
+                sensor_monitoring_json: None,
+                persistent_seed: None,
+                persistent_updates: HashMap::new(),
+            },
+        )
+    };
+
+    let mut shown_only = empty_preview_frame();
+    shown_only.on_count = 3;
+    let result = analyze(shown_only);
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(result.output.warnings.len(), 1);
+
+    let result = analyze(empty_preview_frame());
+    assert_eq!(*log.lock().unwrap(), vec![("Counter", 0)]);
+    assert!(result.output.warnings.is_empty());
+}
+
+#[test]
 fn unload_plugin_releases_the_plugin_and_marks_it_unloaded() {
     let (record, discontinuities, _) = make_dag_record(
         Some("test.unload"),
@@ -3581,4 +3625,79 @@ fn binary_service_payloads_route_exactly_without_raw_cache_retention() {
     ));
 
     let _ = fs::remove_dir_all(plugins_dir);
+}
+
+/// A plugin whose controls depend on a setting, like a list the user extends.
+struct GrowingSchema {
+    schema: Vec<u8>,
+}
+
+fn growing_schema(steps: usize) -> Vec<u8> {
+    let schema = augur_plugin_api::SettingsSchema {
+        sections: (1..=steps)
+            .map(|step| augur_plugin_api::SettingsSection {
+                label: format!("Step {step}"),
+                description: None,
+                default_open: true,
+                items: Vec::new(),
+            })
+            .collect(),
+    };
+    serde_json::to_vec(&schema).unwrap()
+}
+
+unsafe extern "C" fn growing_schema_read(
+    instance: *const c_void,
+    ptr: *mut *const u8,
+    len: *mut usize,
+) {
+    // SAFETY: the test owns the instance for the lifetime of the plugin.
+    let state = unsafe { &*instance.cast::<GrowingSchema>() };
+    unsafe {
+        *ptr = state.schema.as_ptr();
+        *len = state.schema.len();
+    }
+}
+
+unsafe extern "C" fn growing_schema_set(
+    instance: *mut c_void,
+    _: augur_plugin_api::FfiString,
+    _: FfiSlice<u8>,
+) -> bool {
+    // SAFETY: as above; the host never calls a plugin concurrently.
+    unsafe { &mut *instance.cast::<GrowingSchema>() }.schema = growing_schema(2);
+    true
+}
+
+unsafe extern "C" fn growing_schema_destroy(instance: *mut c_void) {
+    // SAFETY: allocated once below and destroyed once by DynPlugin.
+    drop(unsafe { Box::from_raw(instance.cast::<GrowingSchema>()) });
+}
+
+#[test]
+fn a_changed_setting_refreshes_the_control_layout_at_once() {
+    let mut vtable = test_vtable();
+    vtable.settings_schema = growing_schema_read;
+    vtable.set_setting = growing_schema_set;
+    vtable.destroy = growing_schema_destroy;
+    let mut record = test_fixture_plugin(
+        "growing",
+        Box::into_raw(Box::new(GrowingSchema {
+            schema: growing_schema(1),
+        }))
+        .cast(),
+        vtable,
+        PluginInput::RawEvents,
+        Default::default(),
+    );
+    let plugin = record.plugin_mut().unwrap();
+    plugin.refresh_settings_schema_if_stale().unwrap();
+    assert_eq!(plugin.settings_schema().sections.len(), 1);
+
+    assert!(plugin
+        .set_setting_value("add", &serde_json::json!(1))
+        .unwrap());
+    // Well within the cache interval, yet the new layout has to be there.
+    plugin.refresh_settings_schema_if_stale().unwrap();
+    assert_eq!(plugin.settings_schema().sections.len(), 2);
 }

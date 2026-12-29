@@ -718,6 +718,10 @@ impl EventCamera for RawFileCamera {
 }
 
 impl PacketStreamCamera for RawFileCamera {
+    fn can_wait(&self) -> bool {
+        true
+    }
+
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.pacer.check_paused(&self.controls)?;
         self.throttle_to_current_progress()?;
@@ -815,7 +819,7 @@ fn parse_evt3_header(file: &File) -> Result<(u64, u16, u16, RecordingMetadata)> 
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = trimmed.strip_prefix("% format ") {
             match parse_format_line(rest) {
-                Ok(geom) => format_geometry = Some(geom),
+                Ok(geom) => format_geometry = geom,
                 Err(_) => format_rejected = true,
             }
         } else if let Some(rest) = trimmed.strip_prefix("% geometry ") {
@@ -848,7 +852,9 @@ fn parse_metadata_header_line(line: &str) -> Option<(String, String)> {
     Some((key.to_owned(), value.to_owned()))
 }
 
-fn parse_format_line(rest: &str) -> Result<(u16, u16)> {
+/// The size on the format line is optional: other writers, EventCV for example,
+/// give it only on the `% geometry` line.
+fn parse_format_line(rest: &str) -> Result<Option<(u16, u16)>> {
     let mut parts = rest.split(';');
     let format = parts.next().unwrap_or_default().trim();
     if format != "EVT3" {
@@ -870,9 +876,7 @@ fn parse_format_line(rest: &str) -> Result<(u16, u16)> {
         }
     }
 
-    let width = width.ok_or_else(|| CameraError::Config("format line missing width".into()))?;
-    let height = height.ok_or_else(|| CameraError::Config("format line missing height".into()))?;
-    Ok((width, height))
+    Ok(width.zip(height))
 }
 
 fn parse_geometry_line(rest: &str) -> Result<(u16, u16)> {
@@ -1617,6 +1621,23 @@ mod tests {
         bytes.extend_from_slice(body);
         fs::write(path, bytes).expect("sample raw file must be written");
         header.len() as u64
+    }
+
+    #[test]
+    fn a_format_line_without_a_size_takes_it_from_the_geometry_line() {
+        let path = temp_path("other-writer");
+        let mut bytes = b"% format EVT3\n% geometry 640x480\n% generator other\n% end\n".to_vec();
+        bytes.extend_from_slice(&sample_raw_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let (_, width, height, _) = parse_evt3_header(&file).unwrap();
+        assert_eq!((width, height), (640, 480));
+
+        let evt2 = b"% format EVT2\n% geometry 640x480\n% end\n";
+        fs::write(&path, evt2).unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(parse_evt3_header(&file).is_err());
+        let _ = fs::remove_file(path);
     }
 
     fn write_sample_raw(path: &Path) -> (u64, Vec<u8>) {

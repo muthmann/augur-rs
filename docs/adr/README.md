@@ -60,3 +60,4 @@ The numbers 019 and 036 are unused.
 - [ADR 042: Plugin Cameras Match The Built-in Camera](./042-native-plugin-cameras.md)
 - [ADR 043: Help Inside The Application Comes From The Guides](./043-embedded-help.md)
 - [ADR 044: Data Safety During A Recording](./044-recording-data-safety.md)
+- [ADR 045: Plugin Images In The Main Preview](./045-plugin-images-in-the-main-preview.md)

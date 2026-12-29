@@ -59,7 +59,7 @@ The main safe authoring types exported by `augur-plugin-api` are:
 - `SettingsSchema`, `SettingItem`, `SettingKind`, and `StatusEntry`;
 - `HostViewRegistry`, `HostDatasetDescriptor`, `HostViewDescriptor`, and `HostActionDescriptor`;
 - `PluginActionRequest`, delivered to `Plugin::on_action`;
-- `TableDatasetV1`, `Image2dV1`, and `Series1dV1`;
+- `TableDatasetV1`, `Image2dV1`, `RgbImage2dV1`, and `Series1dV1`;
 - `StreamMetadata`, `SensorMonitoringV1`, and `SensorBiasReadbackV1`; and
 - `CTX_STREAM_METADATA` and `CTX_SENSOR_MONITORING`.
 
@@ -156,7 +156,18 @@ Plugins describe host-rendered outputs through:
 - `host_view_dataset(dataset_id)`; and
 - `host_view_dataset_generation(dataset_id)`.
 
-Dataset kinds are `HostDatasetKind::TableV1`, `Image2dV1`, and `Series1dV1`. View kinds are `CompactTable`, `TableWindow`, `Density2dFromTable`, `Scatter2dFromTable`, `Scatter3dFromTable`, `ImageWindow`, and `LineSeriesWindow`, placed in `HostViewPlacement::AnalysisPanel` or `Window`. The host owns rendering, selection, exports, caching, and window state; plugins do not render `egui` directly.
+Dataset kinds are `HostDatasetKind::TableV1`, `Image2dV1`, `RgbImage2dV1`, and `Series1dV1`. View kinds are `CompactTable`, `TableWindow`, `Density2dFromTable`, `Scatter2dFromTable`, `Scatter3dFromTable`, `ImageWindow`, and `LineSeriesWindow`, placed in `HostViewPlacement::AnalysisPanel`, `Window`, or `Preview`. The host owns rendering, selection, exports, caching, and window state; plugins do not render `egui` directly.
+
+To offer a finished colour image as the main preview, return an `RgbImage2dV1` with the sensor's size and place its `ImageWindow` view in `HostViewPlacement::Preview`:
+
+```rust
+let image = RgbImage2dV1::new(width, height, rgb_bytes)?
+    .with_time_span_us(window_start_us, window_end_us);
+```
+
+The time span lets the host say when the image is older than the events on screen. Older hosts do not know these two values, so set `min_augur_version = "3.3.0"` in `plugin.toml`.
+
+The host reads the settings schema again after every change, so controls may depend on other settings. While a replay is paused, a changed setting makes the host send the frame on screen again. A plugin that adds up over time must recognize the repeated window. A pressed button does not send the frame again.
 
 For bulk numeric data, return binary framing instead of large JSON arrays:
 
@@ -170,7 +181,7 @@ fn host_view_dataset(&self, dataset_id: &str) -> Option<Vec<u8>> {
 }
 ```
 
-`TableDatasetV1::to_binary` and `Image2dV1::to_binary` produce the `AGD1` binary format implemented in `dataset_codec`. `Series1dV1` has the same binary helpers. Their `from_bytes` methods accept that binary representation and retain JSON decoding as a compatibility path. Tables support `U64`, `I64`, `F64`, `String`, and `Bool` columns; images contain `f32` pixels with explicit `width` and `height`. The runtime validates table payloads against the declared `TableSchema` and decodes datasets on the worker before sharing them with the GUI.
+`TableDatasetV1::to_binary` and `Image2dV1::to_binary` produce the `AGD1` binary format implemented in `dataset_codec`. `Series1dV1` has the same binary helpers. Their `from_bytes` methods accept that binary representation and retain JSON decoding as a compatibility path. Tables support `U64`, `I64`, `F64`, `String`, and `Bool` columns; `Image2dV1` contains `f32` pixels, `RgbImage2dV1` three bytes per pixel, both with explicit `width` and `height`. The runtime validates table payloads against the declared `TableSchema` and decodes datasets on the worker before sharing them with the GUI.
 
 A nonzero `host_view_dataset_generation` lets the worker skip fetching an unchanged dataset. Generation `0` means no provider counter: bytes are fetched each collection pass and content-hashed, so unchanged payloads still avoid repeated decode/publication work. Clear or change generations whenever instance contents change; the host snapshot cache is cleared on reconfiguration, reload, and reset.
 

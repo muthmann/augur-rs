@@ -328,6 +328,7 @@ impl CameraApp {
 
         let mut options = PipelineOptions::preview_only(replay_info.width, replay_info.height);
         options.plugin_event_history = false;
+        options.raw_events = self.raw_events_required();
         let config = python_ingress_pipeline_config(&info, self.acq_time_ms, self.nm_per_pixel);
         let (controller, controls) = source
             .open_batch_pipeline(self.acq_time_ms, options)
@@ -1334,6 +1335,18 @@ impl CameraApp {
             ));
             return false;
         };
+
+        // A plugin that was switched on just now needs the events, but the
+        // paused image was built without them.
+        if self.plugins_need_raw_events()
+            && !frame.raw_events_available()
+            && self.mode == AppMode::Replaying
+            && self.replay_paused
+            && !self.replay_has_display_override()
+        {
+            self.reopen_replay_at_fraction(self.current_replay_fraction(), true);
+            return true;
+        }
 
         self.run_analysis(&frame);
         self.analysis_notice = Some(format!(

@@ -4,8 +4,8 @@ use std::{
 };
 
 use augur_plugin_api::{
-    ActionScopePayload, HostActionScope, HostDatasetKind, HostViewKind, Image2dV1, Series1dV1,
-    SettingsSchema, TableColumnValues, TableDatasetV1,
+    ActionScopePayload, HostActionScope, HostDatasetKind, HostViewKind, Series1dV1, SettingsSchema,
+    TableColumnValues, TableDatasetV1,
 };
 use augur_runtime::{LiveHostDatasetSnapshot, LivePluginHostSnapshot};
 
@@ -16,16 +16,21 @@ use crate::{
         render_line_series_view, render_linked_table_view, render_scatter2d_view,
         render_scatter_window_viewport, render_series_window_viewport, render_summary_card,
         render_table_window_viewport, reset_provider_for_dataset, resolve_host_view_registry,
-        DensityWindowViewportData, HostDatasetSnapshot, HostRegistryContribution,
+        rgb_image_note, DensityWindowViewportData, HostDatasetSnapshot, HostRegistryContribution,
         HostViewImageFormat, HostViewProviderKey, HostViewRenderState, HostViewUiActions,
-        HostWindowFrameData, ImageWindowViewportData, LinkedTableViewOptions, ResolvedHostView,
-        Scatter2dViewOptions, ScatterWindowViewportData, SeriesWindowViewportData,
-        SummaryCardOptions, TableCellFormatOptions, TableWindowViewportData,
+        HostWindowFrameData, ImageDatasetRef, ImageWindowViewportData, LinkedTableViewOptions,
+        ResolvedHostView, Scatter2dViewOptions, ScatterWindowViewportData,
+        SeriesWindowViewportData, SummaryCardOptions, TableCellFormatOptions,
+        TableWindowViewportData,
     },
     investigation::{filtered_row_indices, stable_row_id_value, StableRowKey},
+    viewer_widget::{PluginPicture, PluginPictureChoice},
 };
 
 use super::*;
+
+/// How long the last plugin picture stays while a new one is on its way.
+const PLUGIN_PICTURE_GRACE: Duration = Duration::from_millis(1_000);
 
 pub(super) type CachedHostDataset = Result<Option<HostDatasetSnapshot>, String>;
 
@@ -163,7 +168,12 @@ pub(super) fn cached_table(
             snapshot: Err(err), ..
         }) => Err(err.as_str()),
         Some(HostDatasetCacheEntry {
-            snapshot: Ok(Some(HostDatasetSnapshot::Image2d(_) | HostDatasetSnapshot::Series1d(_))),
+            snapshot:
+                Ok(Some(
+                    HostDatasetSnapshot::Image2d(_)
+                    | HostDatasetSnapshot::Series1d(_)
+                    | HostDatasetSnapshot::RgbImage2d(_),
+                )),
             ..
         }) => Err("cached dataset is not a table dataset"),
     }
@@ -171,12 +181,16 @@ pub(super) fn cached_table(
 
 pub(super) fn cached_image(
     entry: Option<&HostDatasetCacheEntry>,
-) -> Result<Option<&Image2dV1>, &str> {
+) -> Result<Option<ImageDatasetRef<'_>>, &str> {
     match entry {
         Some(HostDatasetCacheEntry {
             snapshot: Ok(Some(HostDatasetSnapshot::Image2d(image))),
             ..
-        }) => Ok(Some(image.as_ref())),
+        }) => Ok(Some(ImageDatasetRef::Scalar(image))),
+        Some(HostDatasetCacheEntry {
+            snapshot: Ok(Some(HostDatasetSnapshot::RgbImage2d(image))),
+            ..
+        }) => Ok(Some(ImageDatasetRef::Rgb(image))),
         Some(HostDatasetCacheEntry {
             snapshot: Ok(None), ..
         })
@@ -207,7 +221,12 @@ pub(super) fn cached_series(
             snapshot: Err(err), ..
         }) => Err(err.as_str()),
         Some(HostDatasetCacheEntry {
-            snapshot: Ok(Some(HostDatasetSnapshot::Table(_) | HostDatasetSnapshot::Image2d(_))),
+            snapshot:
+                Ok(Some(
+                    HostDatasetSnapshot::Table(_)
+                    | HostDatasetSnapshot::Image2d(_)
+                    | HostDatasetSnapshot::RgbImage2d(_),
+                )),
             ..
         }) => Err("cached dataset is not a line-series dataset"),
     }
@@ -756,6 +775,100 @@ impl CameraApp {
         );
     }
 
+    /// Collects the pictures plugins offer for the main preview and uploads the
+    /// chosen one.
+    pub(super) fn update_plugin_pictures(&mut self, ctx: &egui::Context) {
+        let chosen = self.with_active_viewer(|viewer| viewer.plugin_picture.clone());
+        let choices: Vec<PluginPictureChoice> = self
+            .host_view_registry
+            .preview_views()
+            .map(|view| PluginPictureChoice {
+                view_id: view.descriptor.id.clone(),
+                title: view.descriptor.title.clone(),
+                plugin: view.provider_name.clone(),
+            })
+            .collect();
+        let picture = chosen
+            .as_deref()
+            .map(|view_id| self.render_plugin_picture(ctx, view_id));
+        let problem = match picture {
+            None => {
+                self.plugin_pictures = PluginPictures {
+                    choices,
+                    ..PluginPictures::default()
+                };
+                self.plugin_picture_missing_since = None;
+                return;
+            }
+            Some(Ok(picture)) => {
+                self.plugin_pictures = PluginPictures {
+                    choices,
+                    shown: Some(picture),
+                    problem: None,
+                };
+                self.plugin_picture_missing_since = None;
+                return;
+            }
+            Some(Err(problem)) => problem,
+        };
+
+        // Every settings change clears the plugin results until the next pass.
+        // Falling back at once would flash the host's image each time.
+        let since = *self
+            .plugin_picture_missing_since
+            .get_or_insert_with(Instant::now);
+        let keeps_last = self
+            .plugin_pictures
+            .shown
+            .as_ref()
+            .is_some_and(|picture| Some(picture.view_id.as_str()) == chosen.as_deref())
+            && since.elapsed() < PLUGIN_PICTURE_GRACE;
+        if keeps_last {
+            ctx.request_repaint_after(PLUGIN_PICTURE_GRACE);
+            return;
+        }
+        self.plugin_pictures = PluginPictures {
+            choices,
+            shown: None,
+            problem: Some(problem),
+        };
+    }
+
+    fn render_plugin_picture(
+        &mut self,
+        ctx: &egui::Context,
+        view_id: &str,
+    ) -> Result<PluginPicture, String> {
+        let dataset_id = self
+            .host_view_registry
+            .preview_views()
+            .find(|view| view.descriptor.id == view_id)
+            .map(|view| view.descriptor.dataset_id.clone())
+            .ok_or("The plugin that draws this image is off.")?;
+        self.ensure_host_view_dataset_cached(&dataset_id);
+        let entry = self.host_view_dataset_cache.get(&dataset_id);
+        let generation = entry.map_or(0, |entry| entry.effective_generation);
+        let Some(image @ ImageDatasetRef::Rgb(rgb)) = cached_image(entry)? else {
+            return Err("The plugin has not sent an image yet.".into());
+        };
+        let state = self
+            .host_view_render_state
+            .entry(view_id.to_owned())
+            .or_default()
+            .image_state();
+        state.render_if_needed(ctx, Some(image), generation)?;
+        let texture = state
+            .texture()
+            .cloned()
+            .ok_or("The image could not be uploaded.")?;
+        Ok(PluginPicture {
+            view_id: view_id.to_owned(),
+            texture,
+            size: rgb.size(),
+            time_span_us: rgb.time_span_us,
+        })
+    }
+
     pub(super) fn export_host_view_csv(&mut self, view: &ResolvedHostView) {
         let Some(dataset) = self
             .host_view_registry
@@ -1243,7 +1356,10 @@ impl CameraApp {
                 };
                 self.handle_host_view_actions(view, actions);
             }
-            (HostViewKind::ImageWindow, HostDatasetKind::Image2dV1) => {
+            (
+                HostViewKind::ImageWindow,
+                HostDatasetKind::Image2dV1 | HostDatasetKind::RgbImage2dV1,
+            ) => {
                 let actions = {
                     let state = self
                         .host_view_render_state
@@ -1266,6 +1382,7 @@ impl CameraApp {
                         &view.descriptor.id,
                         state,
                         image,
+                        dataset.descriptor.kind == HostDatasetKind::RgbImage2dV1,
                         &dataset.descriptor.empty_message,
                         true,
                     )
@@ -2293,8 +2410,11 @@ impl CameraApp {
                         self.toggle_host_view_dataset_frozen(&view.descriptor.dataset_id);
                     }
                 }
-                (HostViewKind::ImageWindow, HostDatasetKind::Image2dV1) => {
-                    let (settings, texture, rendered_size, error_message) = {
+                (
+                    HostViewKind::ImageWindow,
+                    HostDatasetKind::Image2dV1 | HostDatasetKind::RgbImage2dV1,
+                ) => {
+                    let (settings, texture, rendered_size, rgb_note, error_message) = {
                         let state = self
                             .host_view_render_state
                             .entry(view.descriptor.id.clone())
@@ -2305,6 +2425,13 @@ impl CameraApp {
                             .map(|entry| entry.effective_generation)
                             .unwrap_or(0);
                         let image_result = cached_image(cache_entry.as_ref());
+                        let rgb_note = (dataset.descriptor.kind == HostDatasetKind::RgbImage2dV1)
+                            .then(|| {
+                                rgb_image_note(match image_result {
+                                    Ok(Some(ImageDatasetRef::Rgb(image))) => image.time_span_us,
+                                    _ => None,
+                                })
+                            });
                         let render_result = match image_result {
                             Ok(image) => state.render_if_needed(ctx, image, dataset_generation),
                             Err(err) => Err(err.to_owned()),
@@ -2323,6 +2450,7 @@ impl CameraApp {
                             state.settings(),
                             state.texture().cloned(),
                             state.rendered_size(),
+                            rgb_note,
                             error_message,
                         )
                     };
@@ -2331,6 +2459,7 @@ impl CameraApp {
                         texture,
                         rendered_width: rendered_size[0],
                         rendered_height: rendered_size[1],
+                        rgb_note,
                         settings,
                         empty_message: dataset.descriptor.empty_message.clone(),
                         error_message,

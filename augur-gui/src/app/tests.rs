@@ -879,6 +879,99 @@ fn natural_decoded_eof_finalizes_recording_and_preview_without_reopening() {
     let _ = fs::remove_dir_all(directory);
 }
 
+/// One event in every microsecond for 40 ms.
+fn write_replay_fixture(path: &Path) {
+    let mut bytes =
+        b"% format EVT3;width=64;height=48\n% geometry 64x48\n% evt 3.0\n% end\n".to_vec();
+    let mut push = |word: u16| bytes.extend_from_slice(&word.to_le_bytes());
+    push(0x7);
+    for time_us in 0..40_000_u32 {
+        if time_us % 4_096 == 0 {
+            push((0x8 << 12) | (time_us / 4_096) as u16);
+        }
+        push((0x6 << 12) | (time_us % 4_096) as u16);
+        push((0x2 << 12) | (time_us % 64) as u16);
+    }
+    fs::write(path, bytes).expect("fixture is written");
+}
+
+fn wait_for_image(
+    app: &mut CameraApp,
+    ctx: &egui::Context,
+    wanted: impl Fn(&PreviewFrame) -> bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        app.poll_replay_open_task();
+        app.update_preview_texture(ctx);
+        if app.latest_frame.as_ref().is_some_and(&wanted) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no such image: {:?}",
+            app.last_error
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn the_first_image_of_an_opened_recording_has_all_events() {
+    let (mut app, directory) = camera_app_for_test();
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("first.raw");
+    write_replay_fixture(&path);
+    app.acq_time_ms = 5;
+    app.plugin_ui_descriptors = vec![plugin_ui_descriptor("needs-events")];
+    let ctx = egui::Context::default();
+    app.open_replay_path(path);
+    // The replay runs before the window has looked at it.
+    thread::sleep(Duration::from_millis(200));
+    wait_for_image(&mut app, &ctx, |_| true);
+    let frame = app.latest_frame.clone().unwrap();
+    assert_eq!(
+        frame.event_count(),
+        Some((frame.on_count + frame.off_count) as usize)
+    );
+    app.stop_pipeline();
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_plugin_switched_on_in_a_paused_replay_gets_the_events_of_the_image() {
+    let (mut app, directory) = camera_app_for_test();
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("paused.raw");
+    write_replay_fixture(&path);
+    app.acq_time_ms = 5;
+    app.viewer.investigation.layout = InvestigationLayout::Preview2dOnly;
+    let ctx = egui::Context::default();
+    app.open_replay_path(path);
+    wait_for_image(&mut app, &ctx, |_| true);
+    app.set_replay_paused(true);
+    // Whatever the display itself needs: this image has no events.
+    let shown_us = {
+        let frame = app.latest_frame.as_mut().unwrap();
+        frame.events = None;
+        frame.event_range = None;
+        frame.window_end_us
+    };
+    app.replay_history_cursor = None;
+
+    app.plugin_ui_descriptors = vec![plugin_ui_descriptor("needs-events")];
+    app.note_analysis_change(&ctx, "Active plugins");
+    wait_for_image(&mut app, &ctx, PreviewFrame::raw_events_available);
+    assert!(app.replay_paused);
+    let frame = app.latest_frame.clone().unwrap();
+    assert!(
+        (frame.window_start_us..=frame.window_end_us).contains(&shown_us),
+        "another moment is shown"
+    );
+    app.stop_pipeline();
+    let _ = fs::remove_dir_all(directory);
+}
+
 #[test]
 fn natural_live_eof_releases_throttled_final_frame_before_stopping() {
     let (mut app, directory) = camera_app_for_test();
@@ -2026,6 +2119,56 @@ fn replay_history_step_target_stays_within_cached_frames() {
 }
 
 #[test]
+fn stepping_through_shown_images_computes_the_plugin_results_again() {
+    let (mut app, directory) = camera_app_for_test();
+    app.mode = AppMode::Replaying;
+    app.replay_paused = true;
+    for start in [0, 50, 100] {
+        let frame = PreviewFrame {
+            produced_at: std::time::Instant::now(),
+            width: 4,
+            height: 4,
+            pixels: vec![0; 16],
+            pixels_on: vec![0; 16],
+            pixels_off: vec![0; 16],
+            cached_total_histogram: vec![0; 1],
+            cached_signed_histogram: vec![0; 1],
+            on_count: 0,
+            off_count: 0,
+            events: Some(Vec::new()),
+            event_range: None,
+            event_source: None,
+            external_triggers: Vec::new(),
+            window_start_us: start,
+            window_end_us: start + 50,
+        };
+        app.record_replay_frame_snapshot(&frame);
+        app.latest_frame = Some(frame);
+    }
+    let ctx = egui::Context::default();
+
+    // Results that are still on their way belong to the image left behind.
+    let before = app.current_analysis_epoch();
+    app.step_replay(&ctx, -1);
+    assert_eq!(app.latest_frame.as_ref().unwrap().window_start_us, 50);
+    assert!(app.current_analysis_epoch() > before);
+
+    // The results of an analysis run cover the whole recording and stay.
+    app.runtime_snapshot_source = Some(RuntimeSnapshotSource::Run(1));
+    let before = app.current_analysis_epoch();
+    app.step_replay(&ctx, -1);
+    assert_eq!(app.latest_frame.as_ref().unwrap().window_start_us, 0);
+    assert_eq!(app.current_analysis_epoch(), before);
+    assert_eq!(
+        app.runtime_snapshot_source,
+        Some(RuntimeSnapshotSource::Run(1))
+    );
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn replay_snapshot_keeps_upstream_events_without_inline_cache() {
     let events = vec![CdEvent {
         x: 2,
@@ -3169,4 +3312,155 @@ fn a_recording_that_was_cut_off_says_so_when_it_is_opened() {
     assert_eq!(notice(None), None);
     assert!(notice(Some(false)).unwrap().contains("not closed properly"));
     fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Position of the first text on screen that equals `text`.
+fn find_text(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+    fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| find(&clipped.shape, text))
+}
+
+#[test]
+fn clicking_the_name_of_a_layer_opens_its_style_editor() {
+    let (mut app, directory) = camera_app_for_test();
+    app.sync_investigation_layers();
+    let ctx = egui::Context::default();
+    let mut frame = |events: Vec<egui::Event>| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.render_investigation_inspector(ui),
+        )
+    };
+    let mut click = |pos: egui::Pos2, button: egui::PointerButton| {
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        // A menu is measured in its first frame and painted in the next one.
+        frame(Vec::new());
+        frame(Vec::new())
+    };
+
+    let nowhere = egui::pos2(390.0, 590.0);
+    let output = click(nowhere, egui::PointerButton::Primary);
+    let name = find_text(&output, "Raw Events ON").expect("the layer is listed");
+    assert!(find_text(&output, "Shape").is_none());
+
+    let output = click(name, egui::PointerButton::Primary);
+    assert!(find_text(&output, "Shape").is_some(), "a click opens it");
+    let output = click(name, egui::PointerButton::Primary);
+    assert!(find_text(&output, "Shape").is_none(), "a click closes it");
+
+    let output = click(name, egui::PointerButton::Secondary);
+    assert!(
+        find_text(&output, "Isolate").is_some(),
+        "a right-click on the name opens the menu"
+    );
+    let output = click(nowhere, egui::PointerButton::Primary);
+    let eye = find_text(&output, egui_phosphor::regular::EYE).expect("the layers have an eye");
+    let output = click(eye, egui::PointerButton::Primary);
+    assert!(find_text(&output, egui_phosphor::regular::EYE_SLASH).is_some());
+    assert!(
+        find_text(&output, "Shape").is_none(),
+        "the eye does not open the editor"
+    );
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn only_datasets_with_points_are_listed_as_layers() {
+    use augur_plugin_api::{
+        HostDatasetDescriptor, HostDatasetKind, HostViewDescriptor, HostViewKind, HostViewRegistry,
+        TableCoordinateSpace2d, TableSchema,
+    };
+
+    let dataset = |id: &str, kind| HostDatasetDescriptor {
+        id: id.into(),
+        title: id.into(),
+        kind,
+        ..Default::default()
+    };
+    let (mut app, directory) = camera_app_for_test();
+    app.live_host_snapshots = vec![LivePluginHostSnapshot {
+        index: 0,
+        name: "plugin".into(),
+        warning: None,
+        registry: Some(HostViewRegistry {
+            datasets: vec![
+                dataset("image", HostDatasetKind::RgbImage2dV1),
+                dataset("curve", HostDatasetKind::Series1dV1),
+                dataset("rows", HostDatasetKind::TableV1(TableSchema::default())),
+                dataset(
+                    "points",
+                    HostDatasetKind::TableV1(TableSchema {
+                        coordinate_space_2d: Some(TableCoordinateSpace2d {
+                            x_column: "x".into(),
+                            y_column: "y".into(),
+                            x_min: 0.0,
+                            x_max: 1.0,
+                            y_min: 0.0,
+                            y_max: 1.0,
+                        }),
+                        ..Default::default()
+                    }),
+                ),
+                dataset("scatter", HostDatasetKind::TableV1(TableSchema::default())),
+            ],
+            views: vec![HostViewDescriptor {
+                id: "scatter.view".into(),
+                title: "Scatter".into(),
+                dataset_id: "scatter".into(),
+                kind: HostViewKind::Scatter3dFromTable {
+                    x_column: "x".into(),
+                    y_column: "y".into(),
+                    z_column: "t".into(),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        datasets: Vec::new(),
+    }];
+    app.runtime_snapshot_source = Some(super::RuntimeSnapshotSource::Worker);
+    app.refresh_host_view_registry();
+    assert_eq!(app.host_view_registry.datasets().count(), 5);
+
+    let ids: Vec<_> = app.drawable_layer_ids().into_iter().collect();
+    assert_eq!(
+        ids,
+        [
+            RAW_EVENTS_OFF_LAYER_ID,
+            RAW_EVENTS_ON_LAYER_ID,
+            "points",
+            "scatter"
+        ]
+    );
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
 }

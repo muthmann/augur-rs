@@ -230,6 +230,10 @@ impl EventCamera for DecodedEventFileCamera {
 }
 
 impl PacketStreamCamera for DecodedEventFileCamera {
+    fn can_wait(&self) -> bool {
+        true
+    }
+
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.pacer.check_paused(&self.controls)?;
 

@@ -59,6 +59,9 @@ pub struct ImageWindowViewportData {
     pub texture: Option<TextureHandle>,
     pub rendered_width: usize,
     pub rendered_height: usize,
+    /// Set for a picture the plugin coloured itself: replaces the contrast and
+    /// colour map controls, which would do nothing.
+    pub rgb_note: Option<String>,
     pub settings: Image2dRenderSettings,
     pub empty_message: String,
     pub error_message: Option<String>,
@@ -444,7 +447,15 @@ pub fn render_image_window_viewport(
     view_id: &str,
     shared: &Arc<Mutex<ImageWindowViewportData>>,
 ) {
-    let (texture, rendered_width, rendered_height, settings, empty_message, error_message) = {
+    let (
+        texture,
+        rendered_width,
+        rendered_height,
+        rgb_note,
+        settings,
+        empty_message,
+        error_message,
+    ) = {
         let mut data = shared.lock().expect("image viewport mutex poisoned");
 
         crate::theme::wrap_row(ui, |ui| {
@@ -465,22 +476,24 @@ pub fn render_image_window_viewport(
                 data.clear_requested = true;
             }
             ui.separator();
-            ui.label("Contrast");
-            ui.add(egui::Slider::new(
-                &mut data.settings.contrast_percentile,
-                90.0..=100.0,
-            ));
-            egui::ComboBox::from_id_salt(format!("{view_id}_image_viewport_colormap"))
-                .selected_text(data.settings.colormap.label())
-                .show_ui(ui, |ui| {
-                    for colormap in Colormap::ALL {
-                        ui.selectable_value(
-                            &mut data.settings.colormap,
-                            colormap,
-                            colormap.label(),
-                        );
-                    }
-                });
+            if data.rgb_note.is_none() {
+                ui.label("Contrast");
+                ui.add(egui::Slider::new(
+                    &mut data.settings.contrast_percentile,
+                    90.0..=100.0,
+                ));
+                egui::ComboBox::from_id_salt(format!("{view_id}_image_viewport_colormap"))
+                    .selected_text(data.settings.colormap.label())
+                    .show_ui(ui, |ui| {
+                        for colormap in Colormap::ALL {
+                            ui.selectable_value(
+                                &mut data.settings.colormap,
+                                colormap,
+                                colormap.label(),
+                            );
+                        }
+                    });
+            }
             ui.label("Zoom");
             ui.add(egui::Slider::new(&mut data.settings.zoom, 0.5..=8.0).logarithmic(true));
         });
@@ -489,6 +502,7 @@ pub fn render_image_window_viewport(
             data.texture.clone(),
             data.rendered_width,
             data.rendered_height,
+            data.rgb_note.clone(),
             data.settings,
             data.empty_message.clone(),
             data.error_message.clone(),
@@ -519,6 +533,10 @@ pub fn render_image_window_viewport(
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Image: {rendered_width} x {rendered_height} px"));
         ui.separator();
+        if let Some(note) = rgb_note {
+            ui.label(note);
+            return;
+        }
         ui.label(format!(
             "Contrast: {:.1}th percentile",
             settings.contrast_percentile

@@ -17,8 +17,8 @@ use augur_core::{
 };
 use augur_event_types::{CompactEvent, ExternalTriggerEvent, FetchError};
 use augur_plugin_api::{
-    ExecutionContext, ExecutionMode, HostDatasetKind, Image2dV1, Series1dV1, StreamMetadata,
-    TableColumnValues, TableDatasetV1, TableSchema, CTX_STREAM_METADATA,
+    ExecutionContext, ExecutionMode, HostDatasetKind, Image2dV1, RgbImage2dV1, Series1dV1,
+    StreamMetadata, TableColumnValues, TableDatasetV1, TableSchema, CTX_STREAM_METADATA,
 };
 use image::{ImageFormat, RgbaImage};
 use serde::Deserialize;
@@ -676,6 +676,14 @@ fn export_outputs_to_tmp(
                     export_image_to_path(&path, &dataset)?;
                     path
                 }
+                HostDatasetKind::RgbImage2dV1 => {
+                    let dataset = RgbImage2dV1::from_bytes(&bytes).map_err(|err| {
+                        format!("RGB image dataset {} is invalid: {err}", descriptor.id)
+                    })?;
+                    let path = output_dir.join(format!("{plugin_slug}__{dataset_slug}.png"));
+                    export_rgb_image_to_path(&path, &dataset)?;
+                    path
+                }
                 HostDatasetKind::Series1dV1 => {
                     let dataset = Series1dV1::from_bytes(&bytes).map_err(|err| {
                         format!("series dataset {} is invalid: {err}", descriptor.id)
@@ -731,18 +739,35 @@ pub fn export_table_csv_to_path(
 pub fn export_image_to_path(path: &Path, image: &Image2dV1) -> Result<(), String> {
     image.validate()?;
     let rgba = image_to_rgba(image)?;
-    let format = match path
+    rgba.save_with_format(path, image_format_for(path)?)
+        .map_err(|err| format!("saving {} failed: {err}", path.display()))
+}
+
+/// Writes the plugin's colours unchanged, without contrast or colour map.
+pub fn export_rgb_image_to_path(path: &Path, image: &RgbImage2dV1) -> Result<(), String> {
+    image.validate()?;
+    image::save_buffer_with_format(
+        path,
+        &image.pixels,
+        image.width,
+        image.height,
+        image::ColorType::Rgb8,
+        image_format_for(path)?,
+    )
+    .map_err(|err| format!("saving {} failed: {err}", path.display()))
+}
+
+fn image_format_for(path: &Path) -> Result<ImageFormat, String> {
+    match path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
         .as_deref()
     {
-        Some("png") => ImageFormat::Png,
-        Some("tif") | Some("tiff") => ImageFormat::Tiff,
-        _ => return Err("image export path must end in .png, .tif, or .tiff".into()),
-    };
-    rgba.save_with_format(path, format)
-        .map_err(|err| format!("saving {} failed: {err}", path.display()))
+        Some("png") => Ok(ImageFormat::Png),
+        Some("tif") | Some("tiff") => Ok(ImageFormat::Tiff),
+        _ => Err("image export path must end in .png, .tif, or .tiff".into()),
+    }
 }
 
 fn image_to_rgba(image: &Image2dV1) -> Result<RgbaImage, String> {
@@ -1203,6 +1228,20 @@ mod tests {
         );
         record.set_enabled(true);
         record
+    }
+
+    #[test]
+    fn rgb_images_are_exported_with_the_plugins_colours() {
+        let root = unique_temp_dir("rgb-image-export");
+        fs::create_dir_all(&root).unwrap();
+        let image = RgbImage2dV1::new(2, 1, vec![10, 20, 30, 200, 100, 0]).unwrap();
+        let path = root.join("picture.png");
+        export_rgb_image_to_path(&path, &image).unwrap();
+        let read = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(read.dimensions(), (2, 1));
+        assert_eq!(read.into_raw(), image.pixels);
+        assert!(export_rgb_image_to_path(&root.join("picture.bmp"), &image).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

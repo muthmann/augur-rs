@@ -1033,6 +1033,70 @@ mod tests {
         controller.shutdown().expect("shutdown");
     }
 
+    /// Eight events in every microsecond, more than 60 packets in all.
+    fn write_dense_raw(path: &Path, duration_us: u16) {
+        let mut bytes =
+            b"% format EVT3;width=64;height=48\n% geometry 64x48\n% evt 3.0\n% end\n".to_vec();
+        let mut push = |word: u16| bytes.extend_from_slice(&word.to_le_bytes());
+        push(0x7);
+        for time_us in 0..u32::from(duration_us) {
+            if time_us % 4_096 == 0 {
+                push((0x8 << 12) | (time_us / 4_096) as u16);
+            }
+            push((0x6 << 12) | (time_us % 4_096) as u16);
+            for x in 0..8 {
+                push((0x2 << 12) | x);
+            }
+        }
+        fs::write(path, bytes).expect("write");
+    }
+
+    #[test]
+    fn a_raw_replay_shows_every_event_after_a_jump() {
+        let path = temp_path("raw");
+        // Shorter than one turn of the time counter in this fixture.
+        write_dense_raw(&path, 60_000);
+        let (_, _, info) = RawFileCamera::open(&path).expect("open");
+        let source = ReplaySourceHandle::RawEvt3 {
+            path: path.clone(),
+            info,
+        };
+        let mut options = PipelineOptions::preview_only(64, 48);
+        options.raw_events = true;
+        options.preview_jump = Some(PreviewJump {
+            target_us: 0,
+            then_wait: true,
+        });
+        let (controller, controls) = source.reopen_at_fraction(0.0, 5, options).expect("open");
+        controls
+            .speed_bits
+            .store(f32::INFINITY.to_bits(), Ordering::Relaxed);
+        controls.speed_epoch.fetch_add(1, Ordering::Relaxed);
+
+        let mut next_start_us = 0;
+        for step in 0..8 {
+            let frame = controller
+                .frame_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("an image");
+            assert_eq!(frame.window_start_us, next_start_us, "image {step}");
+            // The image ends with the first event that is late enough.
+            let expected = (frame.window_end_us - frame.window_start_us) * 8 + u64::from(step == 0);
+            assert_eq!(frame.on_count + frame.off_count, expected, "image {step}");
+            assert_eq!(frame.event_count(), Some(expected as usize));
+            next_start_us = frame.window_end_us;
+            // Long enough to read the whole file in the meantime.
+            std::thread::sleep(Duration::from_millis(30));
+            controller.jump_preview(PreviewJump {
+                target_us: next_start_us + 1,
+                then_wait: true,
+            });
+        }
+        assert_eq!(controller.stats_snapshot().preview_packet_drops, 0);
+        controller.shutdown().expect("shutdown");
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     fn a_jump_to_the_end_shows_the_last_events() {
         let windows = jump(0.9995, 999_990);

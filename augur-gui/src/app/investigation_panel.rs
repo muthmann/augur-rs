@@ -587,18 +587,18 @@ impl CameraApp {
         self.render_results_source(ui);
         self.render_selection(ui);
 
-        let (focused_layers, mut layer_ids) = self.with_active_viewer(|viewer| {
+        let drawable = self.drawable_layer_ids();
+        // A layer gets its style with the first events.
+        let (focused_layers, layer_ids) = self.with_active_viewer(|viewer| {
+            let investigation = &viewer.investigation;
             (
-                viewer.investigation.focused_layers.clone(),
-                viewer
-                    .investigation
-                    .layer_styles
-                    .keys()
-                    .cloned()
+                investigation.focused_layers.clone(),
+                drawable
+                    .into_iter()
+                    .filter(|id| investigation.layer_styles.contains_key(id))
                     .collect::<Vec<_>>(),
             )
         });
-        layer_ids.sort();
 
         // Raw events and analysis layers share one ordered list; the counter
         // on the right of the header shows visible/total.
@@ -762,6 +762,39 @@ impl CameraApp {
             });
     }
 
+    /// The layers that the 2D and 3D views can draw, sorted by id: the raw
+    /// events, tables with 2D coordinates, and tables with a 3D scatter view.
+    /// Images, curves, and plain tables have views of their own, so an eye or
+    /// a color here would do nothing for them.
+    pub(super) fn drawable_layer_ids(&self) -> BTreeSet<String> {
+        let scatter_datasets: BTreeSet<&str> = self
+            .host_view_registry
+            .views()
+            .filter(|view| {
+                matches!(
+                    view.descriptor.kind,
+                    HostViewKind::Scatter3dFromTable { .. }
+                )
+            })
+            .map(|view| view.descriptor.dataset_id.as_str())
+            .collect();
+        let mut ids: BTreeSet<String> = [RAW_EVENTS_ON_LAYER_ID, RAW_EVENTS_OFF_LAYER_ID]
+            .map(str::to_owned)
+            .into();
+        for dataset in self.host_view_registry.datasets() {
+            let descriptor = &dataset.descriptor;
+            let HostDatasetKind::TableV1(schema) = &descriptor.kind else {
+                continue;
+            };
+            if schema.coordinate_space_2d.is_some()
+                || scatter_datasets.contains(descriptor.id.as_str())
+            {
+                ids.insert(dataset_layer_id(descriptor, Some(schema)));
+            }
+        }
+        ids
+    }
+
     pub(super) fn render_investigation_layer_cards(
         &mut self,
         ui: &mut egui::Ui,
@@ -784,8 +817,8 @@ impl CameraApp {
             // swatch + layer title + right-aligned count. The whole row is
             // a fixed-width strip so the right-aligned count anchors right
             // without the parent SidePanel growing to fit content.
-            // Right-click opens the colour / shape / size / isolate detail
-            // panel below the row.
+            // A click opens or closes the colour / shape / size / isolate
+            // editor below the row; a right-click offers the same as a menu.
             let layer_response = crate::theme::layer_row(
                 ui,
                 ("layer_row", layer_id),
@@ -800,7 +833,13 @@ impl CameraApp {
             }
             let row_response = layer_response.row;
             let detail_key = ui.id().with(("layer_expand", layer_id));
-            row_response.clone().context_menu(|ui| {
+            if row_response.clicked() {
+                ui.memory_mut(|mem| {
+                    let open = mem.data.get_temp_mut_or_default::<bool>(detail_key);
+                    *open = !*open;
+                });
+            }
+            row_response.context_menu(|ui| {
                 if ui.button("Layer style…").clicked() {
                     ui.memory_mut(|mem| {
                         mem.data.insert_temp(detail_key, true);
@@ -815,7 +854,6 @@ impl CameraApp {
                 }
             });
 
-            // Detail editor: only visible when the … toggle is on.
             let detail_open =
                 ui.memory(|mem| mem.data.get_temp::<bool>(detail_key).unwrap_or(false));
             if detail_open {
@@ -851,11 +889,13 @@ impl CameraApp {
                                         HostMarkerShape::Point,
                                         HostMarkerShape::Ellipse,
                                     ] {
-                                        ui.selectable_value(
-                                            &mut style.marker_shape,
-                                            shape,
-                                            host_marker_shape_label(shape),
-                                        );
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut style.marker_shape,
+                                                shape,
+                                                host_marker_shape_label(shape),
+                                            )
+                                            .changed();
                                     }
                                 });
                         }
@@ -964,6 +1004,7 @@ impl CameraApp {
             self.latest_frame.clone(),
         );
         data.texture = self.texture.clone();
+        data.plugin_pictures = self.plugin_pictures.clone();
         data.time_surface_hover_value = popup_time_surface_hover_value;
         data.overlays = self.analysis_output.overlays.clone();
         data.camera_info = self.camera_info.clone();
@@ -1080,7 +1121,7 @@ impl CameraApp {
     pub(super) fn sync_investigation_layers(&mut self) {
         let datasets: Vec<_> = self.host_view_registry.datasets().cloned().collect();
         self.with_active_viewer_mut(|viewer| {
-            viewer.investigation.upsert_authoritative_layer(
+            viewer.investigation.seed_layer(
                 RAW_EVENTS_ON_LAYER_ID,
                 crate::investigation::InvestigationLayerStyle {
                     title: "Raw Events ON".into(),
@@ -1090,7 +1131,7 @@ impl CameraApp {
                     size: 2.0,
                 },
             );
-            viewer.investigation.upsert_authoritative_layer(
+            viewer.investigation.seed_layer(
                 RAW_EVENTS_OFF_LAYER_ID,
                 crate::investigation::InvestigationLayerStyle {
                     title: "Raw Events OFF".into(),
@@ -1103,7 +1144,9 @@ impl CameraApp {
             for dataset in &datasets {
                 let schema = match &dataset.descriptor.kind {
                     HostDatasetKind::TableV1(schema) => Some(schema),
-                    HostDatasetKind::Image2dV1 | HostDatasetKind::Series1dV1 => None,
+                    HostDatasetKind::Image2dV1
+                    | HostDatasetKind::Series1dV1
+                    | HostDatasetKind::RgbImage2dV1 => None,
                 };
                 viewer
                     .investigation

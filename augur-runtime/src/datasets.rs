@@ -1,7 +1,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use augur_plugin_api::{
-    HostDatasetDescriptor, HostDatasetKind, HostViewRegistry, Image2dV1, Series1dV1, TableDatasetV1,
+    HostDatasetDescriptor, HostDatasetKind, HostViewRegistry, Image2dV1, RgbImage2dV1, Series1dV1,
+    TableDatasetV1,
 };
 
 /// A host-view dataset decoded once on the worker thread. Payloads are
@@ -13,6 +14,7 @@ pub enum HostDatasetSnapshot {
     Table(Arc<TableDatasetV1>),
     Image2d(Arc<Image2dV1>),
     Series1d(Arc<Series1dV1>),
+    RgbImage2d(Arc<RgbImage2dV1>),
 }
 
 /// Decodes and validates a plugin-provided dataset payload against its
@@ -34,6 +36,10 @@ pub fn decode_dataset_snapshot(
         HostDatasetKind::Series1dV1 => {
             let dataset = Series1dV1::from_bytes(bytes)?;
             Ok(HostDatasetSnapshot::Series1d(Arc::new(dataset)))
+        }
+        HostDatasetKind::RgbImage2dV1 => {
+            let dataset = RgbImage2dV1::from_bytes(bytes)?;
+            Ok(HostDatasetSnapshot::RgbImage2d(Arc::new(dataset)))
         }
     }
 }

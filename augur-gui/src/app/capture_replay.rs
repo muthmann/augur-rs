@@ -919,6 +919,7 @@ impl CameraApp {
         };
 
         let replay_acq_time_ms = self.acq_time_ms;
+        let raw_events = self.raw_events_required();
         let (tx, rx) = mpsc::channel();
         let path_for_thread = path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -926,6 +927,7 @@ impl CameraApp {
         thread::spawn(move || {
             let mut options = PipelineOptions::preview_only(1, 1);
             options.plugin_event_history = false;
+            options.raw_events = raw_events;
             let result = EventFormatRegistry::default_registry()
                 .open_replay_session(
                     &path_for_thread,
@@ -1280,6 +1282,7 @@ impl CameraApp {
             (opts, Some(output_path))
         };
         options.plugin_event_history = false;
+        options.raw_events = self.raw_events_required();
         if !preview_only {
             let mut metadata = RecordingMetadata::from_context(&camera_info, &self.config)
                 .with_driver_provenance(&driver_id, source_is_virtual)
@@ -1322,6 +1325,14 @@ impl CameraApp {
             self.reopen_replay_at_fraction(0.0, false);
         } else {
             self.set_replay_paused(!self.replay_paused);
+            // Pausing dropped the plugins' results, and no further image comes
+            // to replace them. Not in `set_replay_paused`: showing an analysis
+            // run pauses too, and must keep the results of the run.
+            if self.replay_paused {
+                if let Some(frame) = self.latest_frame.clone() {
+                    self.run_analysis(&frame);
+                }
+            }
         }
     }
 
@@ -1353,6 +1364,9 @@ impl CameraApp {
             // Resuming can interrupt a seek sprint; make sure playback runs at
             // the user's speed, not the sprint's unthrottled speed.
             self.set_replay_speed_internal(controls, self.replay_speed);
+            // Time counts from here. The reader may have waited for the paused
+            // preview and would catch up with a burst.
+            controls.speed_epoch.fetch_add(1, Ordering::Relaxed);
         }
         self.replay_paused = paused;
         if !paused {
@@ -1558,6 +1572,7 @@ impl CameraApp {
         ) {
             if let Some(snapshot) = self.replay_frame_history.get(target_cursor).cloned() {
                 self.apply_replay_frame_snapshot(ctx, snapshot, target_cursor);
+                self.analyze_revisited_frame();
                 return;
             }
         }
@@ -1598,6 +1613,23 @@ impl CameraApp {
         }
 
         self.seek_replay(target_fraction);
+    }
+
+    /// An image from the frame history skips the pipeline, so the plugins would
+    /// keep showing the results of the image before it. The results of an
+    /// analysis run cover the whole recording and stay.
+    pub(super) fn analyze_revisited_frame(&mut self) {
+        if matches!(
+            self.runtime_snapshot_source,
+            Some(RuntimeSnapshotSource::Run(_))
+        ) {
+            return;
+        }
+        let Some(frame) = self.latest_frame.clone() else {
+            return;
+        };
+        self.notify_live_discontinuity(PluginDiscontinuity::Seek);
+        self.run_analysis(&frame);
     }
 
     pub(super) fn step_replay_forward_from_current(

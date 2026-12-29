@@ -9,8 +9,9 @@ pub use augur_runtime::HostDatasetSnapshot;
 
 pub use plots::{
     export_image_to_path, render_density2d_view, render_image2d_view, render_line_series_view,
-    render_scatter2d_view, Density2dRenderSettings, Density2dViewState, HostViewImageFormat,
-    Image2dRenderSettings, Image2dViewState, Scatter2dViewOptions,
+    render_scatter2d_view, rgb_image_note, Density2dRenderSettings, Density2dViewState,
+    HostViewImageFormat, Image2dRenderSettings, Image2dViewState, ImageDatasetRef,
+    Scatter2dViewOptions,
 };
 pub use registry::{
     reset_provider_for_dataset, resolve_host_view_registry, HostRegistryContribution,
