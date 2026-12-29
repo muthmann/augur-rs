@@ -289,16 +289,12 @@ impl InvestigationState {
         }
     }
 
-    pub fn upsert_authoritative_layer(
-        &mut self,
-        layer_id: impl Into<String>,
-        mut style: InvestigationLayerStyle,
-    ) {
-        let layer_id = layer_id.into();
-        if let Some(existing) = self.layer_styles.get(&layer_id) {
-            style.visible = existing.visible;
-        }
-        self.layer_styles.insert(layer_id, style);
+    /// Adds a host-owned layer with its default style. An existing style stays,
+    /// because the user may have changed it.
+    pub fn seed_layer(&mut self, layer_id: &str, default: InvestigationLayerStyle) {
+        self.layer_styles
+            .entry(layer_id.to_owned())
+            .or_insert(default);
     }
 
     pub fn sync_dataset_layer(
@@ -693,49 +689,29 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_layer_overwrites_color_but_preserves_visibility() {
+    fn seeding_a_layer_keeps_the_style_the_user_chose() {
+        let default = InvestigationLayerStyle {
+            title: "Raw Events ON".into(),
+            visible: true,
+            color: [255, 186, 92, 240],
+            marker_shape: HostMarkerShape::Point,
+            size: 2.0,
+        };
         let mut state = InvestigationState::default();
+        state.seed_layer("host.raw_events.on", default.clone());
+        assert_eq!(state.layer_styles["host.raw_events.on"], default);
 
-        // Simulate a prior frame where a dataset-derived sync (or a stale
-        // entry) wrote a default-coloured style into the raw ON layer id
-        // and the user had toggled the raw ON layer off.
-        state.layer_styles.insert(
-            "host.raw_events.on".into(),
-            InvestigationLayerStyle {
-                title: "stale".into(),
-                visible: false,
-                color: DEFAULT_LAYER_COLOR,
-                marker_shape: HostMarkerShape::Circle,
-                size: 1.0,
-            },
-        );
-
-        let raw_on_color = [255, 186, 92, 240];
-        state.upsert_authoritative_layer(
-            "host.raw_events.on",
-            InvestigationLayerStyle {
-                title: "Raw Events ON".into(),
-                visible: true,
-                color: raw_on_color,
-                marker_shape: HostMarkerShape::Point,
-                size: 2.0,
-            },
-        );
-
-        let style = state
+        let edited = InvestigationLayerStyle {
+            color: [1, 2, 3, 255],
+            size: 7.0,
+            ..default.clone()
+        };
+        state
             .layer_styles
-            .get("host.raw_events.on")
-            .expect("raw ON style must exist");
-        assert_eq!(
-            style.color, raw_on_color,
-            "raw ON color must not fall back to DEFAULT_LAYER_COLOR"
-        );
-        assert_ne!(style.color, DEFAULT_LAYER_COLOR);
-        assert_eq!(style.marker_shape, HostMarkerShape::Point);
-        assert!(
-            !style.visible,
-            "prior user-chosen visibility must be preserved across authoritative seeding"
-        );
+            .insert("host.raw_events.on".into(), edited.clone());
+        // The host seeds its layers again on every frame.
+        state.seed_layer("host.raw_events.on", default);
+        assert_eq!(state.layer_styles["host.raw_events.on"], edited);
     }
 
     #[test]

@@ -305,7 +305,11 @@ folder. See [Analysis Runs](./features/analysis-runs.md).
 ### Layers
 
 A layer is one group of points in the 2D and 3D views, such as the ON events or the results of a plugin.
-Click a layer to set its style, size, and color. The eye shows or hides it.
+Click a layer to set its color, shape, and size. The eye shows or hides it. The settings of the two raw
+event layers apply to the 3D view.
+
+Plugin results without points, such as images, curves, and plain tables, have their own views and are not
+listed here.
 
 ---
 

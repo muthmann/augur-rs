@@ -3220,3 +3220,154 @@ fn a_recording_that_was_cut_off_says_so_when_it_is_opened() {
     assert!(notice(Some(false)).unwrap().contains("not closed properly"));
     fs::remove_dir_all(&directory).unwrap();
 }
+
+/// Position of the first text on screen that equals `text`.
+fn find_text(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+    fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| find(&clipped.shape, text))
+}
+
+#[test]
+fn clicking_the_name_of_a_layer_opens_its_style_editor() {
+    let (mut app, directory) = camera_app_for_test();
+    app.sync_investigation_layers();
+    let ctx = egui::Context::default();
+    let mut frame = |events: Vec<egui::Event>| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.render_investigation_inspector(ui),
+        )
+    };
+    let mut click = |pos: egui::Pos2, button: egui::PointerButton| {
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        // A menu is measured in its first frame and painted in the next one.
+        frame(Vec::new());
+        frame(Vec::new())
+    };
+
+    let nowhere = egui::pos2(390.0, 590.0);
+    let output = click(nowhere, egui::PointerButton::Primary);
+    let name = find_text(&output, "Raw Events ON").expect("the layer is listed");
+    assert!(find_text(&output, "Shape").is_none());
+
+    let output = click(name, egui::PointerButton::Primary);
+    assert!(find_text(&output, "Shape").is_some(), "a click opens it");
+    let output = click(name, egui::PointerButton::Primary);
+    assert!(find_text(&output, "Shape").is_none(), "a click closes it");
+
+    let output = click(name, egui::PointerButton::Secondary);
+    assert!(
+        find_text(&output, "Isolate").is_some(),
+        "a right-click on the name opens the menu"
+    );
+    let output = click(nowhere, egui::PointerButton::Primary);
+    let eye = find_text(&output, egui_phosphor::regular::EYE).expect("the layers have an eye");
+    let output = click(eye, egui::PointerButton::Primary);
+    assert!(find_text(&output, egui_phosphor::regular::EYE_SLASH).is_some());
+    assert!(
+        find_text(&output, "Shape").is_none(),
+        "the eye does not open the editor"
+    );
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn only_datasets_with_points_are_listed_as_layers() {
+    use augur_plugin_api::{
+        HostDatasetDescriptor, HostDatasetKind, HostViewDescriptor, HostViewKind, HostViewRegistry,
+        TableCoordinateSpace2d, TableSchema,
+    };
+
+    let dataset = |id: &str, kind| HostDatasetDescriptor {
+        id: id.into(),
+        title: id.into(),
+        kind,
+        ..Default::default()
+    };
+    let (mut app, directory) = camera_app_for_test();
+    app.live_host_snapshots = vec![LivePluginHostSnapshot {
+        index: 0,
+        name: "plugin".into(),
+        warning: None,
+        registry: Some(HostViewRegistry {
+            datasets: vec![
+                dataset("image", HostDatasetKind::RgbImage2dV1),
+                dataset("curve", HostDatasetKind::Series1dV1),
+                dataset("rows", HostDatasetKind::TableV1(TableSchema::default())),
+                dataset(
+                    "points",
+                    HostDatasetKind::TableV1(TableSchema {
+                        coordinate_space_2d: Some(TableCoordinateSpace2d {
+                            x_column: "x".into(),
+                            y_column: "y".into(),
+                            x_min: 0.0,
+                            x_max: 1.0,
+                            y_min: 0.0,
+                            y_max: 1.0,
+                        }),
+                        ..Default::default()
+                    }),
+                ),
+                dataset("scatter", HostDatasetKind::TableV1(TableSchema::default())),
+            ],
+            views: vec![HostViewDescriptor {
+                id: "scatter.view".into(),
+                title: "Scatter".into(),
+                dataset_id: "scatter".into(),
+                kind: HostViewKind::Scatter3dFromTable {
+                    x_column: "x".into(),
+                    y_column: "y".into(),
+                    z_column: "t".into(),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        datasets: Vec::new(),
+    }];
+    app.runtime_snapshot_source = Some(super::RuntimeSnapshotSource::Worker);
+    app.refresh_host_view_registry();
+    assert_eq!(app.host_view_registry.datasets().count(), 5);
+
+    let ids: Vec<_> = app.drawable_layer_ids().into_iter().collect();
+    assert_eq!(
+        ids,
+        [
+            RAW_EVENTS_OFF_LAYER_ID,
+            RAW_EVENTS_ON_LAYER_ID,
+            "points",
+            "scatter"
+        ]
+    );
+
+    drop(app);
+    let _ = fs::remove_dir_all(directory);
+}
