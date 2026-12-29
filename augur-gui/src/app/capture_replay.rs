@@ -919,6 +919,7 @@ impl CameraApp {
         };
 
         let replay_acq_time_ms = self.acq_time_ms;
+        let raw_events = self.raw_events_required();
         let (tx, rx) = mpsc::channel();
         let path_for_thread = path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -926,6 +927,7 @@ impl CameraApp {
         thread::spawn(move || {
             let mut options = PipelineOptions::preview_only(1, 1);
             options.plugin_event_history = false;
+            options.raw_events = raw_events;
             let result = EventFormatRegistry::default_registry()
                 .open_replay_session(
                     &path_for_thread,
@@ -1280,6 +1282,7 @@ impl CameraApp {
             (opts, Some(output_path))
         };
         options.plugin_event_history = false;
+        options.raw_events = self.raw_events_required();
         if !preview_only {
             let mut metadata = RecordingMetadata::from_context(&camera_info, &self.config)
                 .with_driver_provenance(&driver_id, source_is_virtual)
@@ -1361,6 +1364,9 @@ impl CameraApp {
             // Resuming can interrupt a seek sprint; make sure playback runs at
             // the user's speed, not the sprint's unthrottled speed.
             self.set_replay_speed_internal(controls, self.replay_speed);
+            // Time counts from here. The reader may have waited for the paused
+            // preview and would catch up with a burst.
+            controls.speed_epoch.fetch_add(1, Ordering::Relaxed);
         }
         self.replay_paused = paused;
         if !paused {

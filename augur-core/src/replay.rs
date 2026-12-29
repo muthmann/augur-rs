@@ -718,6 +718,10 @@ impl EventCamera for RawFileCamera {
 }
 
 impl PacketStreamCamera for RawFileCamera {
+    fn can_wait(&self) -> bool {
+        true
+    }
+
     fn read_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
         self.pacer.check_paused(&self.controls)?;
         self.throttle_to_current_progress()?;

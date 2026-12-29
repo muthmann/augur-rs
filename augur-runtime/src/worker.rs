@@ -1190,25 +1190,35 @@ pub(crate) fn process_live_analysis_job(
     }
 
     let raw_events = if raw_events_needed {
-        job.frame.compact_events_snapshot().unwrap_or_default()
+        job.frame.compact_events_snapshot()
     } else {
-        Vec::new()
+        Some(Vec::new())
     };
+    let image_is_empty = job.frame.on_count == 0 && job.frame.off_count == 0;
 
-    let history_cache = EventHistoryMaterializationCache::default();
-    let pass = AnalysisPassContext {
-        event_store,
-        history_cache: &history_cache,
-        execution: &job.execution,
-    };
-    manager.execute_pass(
-        &job.frame,
-        &raw_events,
-        &pass,
-        &mut output,
-        &mut context_data,
-        persistent_data,
-    );
+    if raw_events.is_some() || image_is_empty {
+        let history_cache = EventHistoryMaterializationCache::default();
+        let pass = AnalysisPassContext {
+            event_store,
+            history_cache: &history_cache,
+            execution: &job.execution,
+        };
+        manager.execute_pass(
+            &job.frame,
+            &raw_events.unwrap_or_default(),
+            &pass,
+            &mut output,
+            &mut context_data,
+            persistent_data,
+        );
+    } else {
+        // To a plugin, no events would mean that nothing happened.
+        output.warnings.push(AnalysisWarning {
+            source: "plugin-runtime".into(),
+            severity: CoreSeverity::Warning,
+            message: "This image was not analyzed: its events were not kept.".into(),
+        });
+    }
 
     let (host_snapshot_sequence, host_snapshots) =
         collect_sequenced_live_host_snapshots(manager, host_snapshot_cache, host_snapshot_sequence);

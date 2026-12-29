@@ -75,6 +75,20 @@ next frame boundary, the thread drops that frame before constructing a
 thread avoids building a frame object and reallocating/recycling image buffers
 for work the GUI cannot consume anyway.
 
+Images that are shown have all of their events:
+
+- **A file waits for the preview.** The reader takes the next packet only when
+  the preview thread has a free buffer (`PacketStreamCamera::can_wait`). A
+  sprint or a paused image therefore never leaves packets out. Cameras cannot
+  wait, and a recording never waits for its preview: both still leave out
+  preview packets and count them (`preview_packet_drops`).
+- **An image keeps all of its events or none.** Whether events are needed is
+  decided at the start of an image. A plugin that is switched on in the middle
+  of one starts with the next.
+- **An image without events is not analyzed as an empty one.** Live analysis
+  skips it with a warning. A paused replay builds the image again, with its
+  events.
+
 ## Scope
 
 - Recording stays unchanged.
@@ -88,7 +102,9 @@ for work the GUI cannot consume anyway.
 |---|---|
 | `augur-core/src/replay.rs` | raw EVT3 timestamp-based replay pacing |
 | `augur-core/src/decoded_replay.rs` | decoded-event timestamp-based replay pacing |
-| `augur-core/src/pipeline/decoder.rs` | queue-aware preview-frame drops |
+| `augur-core/src/pipeline/decoder.rs` | queue-aware preview-frame drops, images with all or none of their events |
+| `augur-core/src/pipeline/stream_loop.rs` | files wait for the preview |
+| `augur-runtime/src/worker.rs` | no live analysis of images without their events |
 | `augur-gui/src/app/capture_replay.rs` | replay pipeline wiring, effective replay display cadence, settings UI note |
 
 ## Verification

@@ -789,6 +789,9 @@ pub(super) struct PreviewAccumulator {
     pub(super) recording_event_cursor: Option<CursorId>,
     pub(super) acq_preview: Arc<AtomicU64>,
     pub(super) raw_events_preview: Arc<AtomicBool>,
+    /// Whether the image that is being built keeps its events. Decided at its
+    /// start: an image has all of its events or none.
+    pub(super) keeps_events: bool,
     pub(super) gate: PreviewGate,
 }
 
@@ -823,6 +826,7 @@ impl PreviewAccumulator {
             recording_event_cursor,
             acq_preview,
             raw_events_preview,
+            keeps_events: false,
             gate,
         }
     }
@@ -859,12 +863,14 @@ impl PreviewAccumulator {
             }
         }
         let accumulate_started = Instant::now();
-        let capture_raw_events = self.raw_events_preview.load(Ordering::Relaxed);
         for ev in events {
             if ev.x >= self.width || ev.y >= self.height {
                 continue;
             }
-            if capture_raw_events {
+            if self.frame_start_ts.is_none() {
+                self.keeps_events = self.raw_events_preview.load(Ordering::Relaxed);
+            }
+            if self.keeps_events {
                 self.frame_events.push(*ev);
             }
             let idx = ev.y as usize * self.width as usize + ev.x as usize;
@@ -906,7 +912,7 @@ impl PreviewAccumulator {
                     &mut self.frame_buffers,
                     &mut self.frame_events,
                     &mut self.pending_triggers,
-                    capture_raw_events,
+                    self.keeps_events,
                     &mut self.on_count,
                     &mut self.off_count,
                     &mut self.frame_start_ts,
@@ -928,6 +934,7 @@ impl PreviewAccumulator {
     pub(super) fn flush_eof(&mut self, trailing_triggers: &[ExternalTriggerEvent]) {
         self.pending_triggers.extend_from_slice(trailing_triggers);
         if self.frame_start_ts.is_none() {
+            self.keeps_events = self.raw_events_preview.load(Ordering::Relaxed);
             self.frame_start_ts = self.pending_triggers.first().map(|t| t.timestamp_us);
         }
         // The rest of a file is shorter than one image. It is shown when it
@@ -951,7 +958,7 @@ impl PreviewAccumulator {
                 &mut self.frame_buffers,
                 &mut self.frame_events,
                 &mut self.pending_triggers,
-                self.raw_events_preview.load(Ordering::Relaxed),
+                self.keeps_events,
                 &mut self.on_count,
                 &mut self.off_count,
                 &mut self.frame_start_ts,

@@ -1819,6 +1819,48 @@ fn live_event_source_drains_lossless_cursor_by_frame() {
 }
 
 #[test]
+fn an_image_has_all_of_its_events_or_none() {
+    let (frame_tx, frame_rx) = bounded(8);
+    let wanted = Arc::new(AtomicBool::new(false));
+    let mut accumulator = PreviewAccumulator::new(
+        8,
+        1,
+        frame_tx,
+        Arc::new(Mutex::new(test_stats(Instant::now()))),
+        LiveEventSource::default(),
+        None,
+        Arc::new(AtomicU64::new(100)),
+        Arc::clone(&wanted),
+        PreviewGate::new(None),
+    );
+    let events_of = |frame: PreviewFrame| {
+        frame.events.as_ref().map(|events| {
+            events
+                .iter()
+                .map(|event| event.timestamp)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // A plugin is switched on in the middle of an image, and off again in the
+    // middle of a later one.
+    accumulator.push_cd_and_triggers(&[test_event(0, 1)], &[]);
+    wanted.store(true, Ordering::Relaxed);
+    accumulator.push_cd_and_triggers(&[test_event(50, 1), test_event(100, 1)], &[]);
+    accumulator.push_cd_and_triggers(&[test_event(110, 1)], &[]);
+    wanted.store(false, Ordering::Relaxed);
+    accumulator.push_cd_and_triggers(&[test_event(210, 1), test_event(220, 1)], &[]);
+    accumulator.push_cd_and_triggers(&[test_event(320, 1)], &[]);
+
+    assert_eq!(events_of(frame_rx.try_recv().unwrap()), None);
+    assert_eq!(
+        events_of(frame_rx.try_recv().unwrap()),
+        Some(vec![110, 210])
+    );
+    assert_eq!(events_of(frame_rx.try_recv().unwrap()), None);
+}
+
+#[test]
 fn preview_frame_drop_skips_archival_when_raw_events_are_not_required() {
     let (frame_tx, frame_rx) = bounded(1);
     let mut buffers = take_preview_frame_buffers(4);

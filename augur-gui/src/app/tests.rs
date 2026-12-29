@@ -879,6 +879,99 @@ fn natural_decoded_eof_finalizes_recording_and_preview_without_reopening() {
     let _ = fs::remove_dir_all(directory);
 }
 
+/// One event in every microsecond for 40 ms.
+fn write_replay_fixture(path: &Path) {
+    let mut bytes =
+        b"% format EVT3;width=64;height=48\n% geometry 64x48\n% evt 3.0\n% end\n".to_vec();
+    let mut push = |word: u16| bytes.extend_from_slice(&word.to_le_bytes());
+    push(0x7);
+    for time_us in 0..40_000_u32 {
+        if time_us % 4_096 == 0 {
+            push((0x8 << 12) | (time_us / 4_096) as u16);
+        }
+        push((0x6 << 12) | (time_us % 4_096) as u16);
+        push((0x2 << 12) | (time_us % 64) as u16);
+    }
+    fs::write(path, bytes).expect("fixture is written");
+}
+
+fn wait_for_image(
+    app: &mut CameraApp,
+    ctx: &egui::Context,
+    wanted: impl Fn(&PreviewFrame) -> bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        app.poll_replay_open_task();
+        app.update_preview_texture(ctx);
+        if app.latest_frame.as_ref().is_some_and(&wanted) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no such image: {:?}",
+            app.last_error
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn the_first_image_of_an_opened_recording_has_all_events() {
+    let (mut app, directory) = camera_app_for_test();
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("first.raw");
+    write_replay_fixture(&path);
+    app.acq_time_ms = 5;
+    app.plugin_ui_descriptors = vec![plugin_ui_descriptor("needs-events")];
+    let ctx = egui::Context::default();
+    app.open_replay_path(path);
+    // The replay runs before the window has looked at it.
+    thread::sleep(Duration::from_millis(200));
+    wait_for_image(&mut app, &ctx, |_| true);
+    let frame = app.latest_frame.clone().unwrap();
+    assert_eq!(
+        frame.event_count(),
+        Some((frame.on_count + frame.off_count) as usize)
+    );
+    app.stop_pipeline();
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_plugin_switched_on_in_a_paused_replay_gets_the_events_of_the_image() {
+    let (mut app, directory) = camera_app_for_test();
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("paused.raw");
+    write_replay_fixture(&path);
+    app.acq_time_ms = 5;
+    app.viewer.investigation.layout = InvestigationLayout::Preview2dOnly;
+    let ctx = egui::Context::default();
+    app.open_replay_path(path);
+    wait_for_image(&mut app, &ctx, |_| true);
+    app.set_replay_paused(true);
+    // Whatever the display itself needs: this image has no events.
+    let shown_us = {
+        let frame = app.latest_frame.as_mut().unwrap();
+        frame.events = None;
+        frame.event_range = None;
+        frame.window_end_us
+    };
+    app.replay_history_cursor = None;
+
+    app.plugin_ui_descriptors = vec![plugin_ui_descriptor("needs-events")];
+    app.note_analysis_change(&ctx, "Active plugins");
+    wait_for_image(&mut app, &ctx, PreviewFrame::raw_events_available);
+    assert!(app.replay_paused);
+    let frame = app.latest_frame.clone().unwrap();
+    assert!(
+        (frame.window_start_us..=frame.window_end_us).contains(&shown_us),
+        "another moment is shown"
+    );
+    app.stop_pipeline();
+    let _ = fs::remove_dir_all(directory);
+}
+
 #[test]
 fn natural_live_eof_releases_throttled_final_frame_before_stopping() {
     let (mut app, directory) = camera_app_for_test();

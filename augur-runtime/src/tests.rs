@@ -1924,6 +1924,50 @@ fn host_managed_enable_toggle_delivers_disabled_discontinuity_once() {
 }
 
 #[test]
+fn an_image_without_its_events_is_not_analyzed_as_an_empty_one() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (record, _, _) = make_dag_record(
+        None,
+        "Counter",
+        PluginInput::RawEvents,
+        &[],
+        Arc::clone(&log),
+        true,
+    );
+    let plugins_dir = unique_temp_dir("image-without-events");
+    let mut state = WorkerState::new(plugins_dir, 1024 * 1024);
+    state.manager.records.push(record);
+    let mut analyze = |frame: PreviewFrame| {
+        process_live_analysis_job(
+            &mut state.manager,
+            &mut state.event_store,
+            &mut HashMap::new(),
+            &mut state.host_snapshot_cache,
+            &mut state.host_snapshot_sequence,
+            &LiveAnalysisJob {
+                epoch: 1,
+                frame,
+                execution: ExecutionContext::fail_closed(),
+                stream_metadata_json: None,
+                sensor_monitoring_json: None,
+                persistent_seed: None,
+                persistent_updates: HashMap::new(),
+            },
+        )
+    };
+
+    let mut shown_only = empty_preview_frame();
+    shown_only.on_count = 3;
+    let result = analyze(shown_only);
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(result.output.warnings.len(), 1);
+
+    let result = analyze(empty_preview_frame());
+    assert_eq!(*log.lock().unwrap(), vec![("Counter", 0)]);
+    assert!(result.output.warnings.is_empty());
+}
+
+#[test]
 fn unload_plugin_releases_the_plugin_and_marks_it_unloaded() {
     let (record, discontinuities, _) = make_dag_record(
         Some("test.unload"),
