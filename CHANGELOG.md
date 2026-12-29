@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.3.0](https://github.com/muthmann/augur-rs/compare/v3.2.0...v3.3.0) (2026-12-29)
+
+
+### Features
+
+* ✨ plugin images in the main preview ([b294520](https://github.com/muthmann/augur-rs/commit/b294520dd0130633271aa515bf19dac914355380))
+* ✨ plugin images in the main preview, a working Layers list, and complete replay events ([ab0370b](https://github.com/muthmann/augur-rs/commit/ab0370b1ed701d08c96c4320da29440fa6e25914))
+
+
+### Bug Fixes
+
+* 🐛 give plugins every event of a replayed image ([611da57](https://github.com/muthmann/augur-rs/commit/611da57aa18601708f6507ece4bf43fe8bc8f6ee))
+* **gui:** 🐛 make layers clickable and list only drawable ones ([0ac41a6](https://github.com/muthmann/augur-rs/commit/0ac41a69c3a49d222d580183af762959ca2b5cc1))
+
 ## [3.2.0](https://github.com/muthmann/augur-rs/compare/v3.1.0...v3.2.0) (2026-12-25)
 
 
